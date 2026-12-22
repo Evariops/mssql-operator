@@ -143,10 +143,6 @@ spec:
               value: {{ .Values.breakout.maxConcurrentFencing | quote }}
             - name: FailoverBreakout__RelocationDelaySeconds
               value: {{ .Values.breakout.relocationDelaySeconds | quote }}
-            {{- range $i, $driver := .Values.breakout.trustedFencingCsiDrivers }}
-            - name: FailoverBreakout__TrustedFencingCsiDrivers__{{ $i }}
-              value: {{ $driver | quote }}
-            {{- end }}
             {{- end }}
             {{- with .Values.sqlConnection }}
             # Operator -> SQL TLS. Defaults: encrypted but server cert not validated.
