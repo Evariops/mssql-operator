@@ -46,6 +46,25 @@
         "patch"
       ],
       "groupName": "nuget (minor/patch)"
+    },
+    {
+      "description": "The Prometheus exporter, only published as a prerelease, uses internal types of the OpenTelemetry SDK: with another version than the SDK, /metrics answers 200 with an empty body. One pull request updates all of them, prereleases of the exporter included.",
+      "matchManagers": [
+        "nuget"
+      ],
+      "matchPackageNames": [
+        "OpenTelemetry**"
+      ],
+      "groupName": "OpenTelemetry"
+    },
+    {
+      "matchManagers": [
+        "nuget"
+      ],
+      "matchPackageNames": [
+        "OpenTelemetry.Exporter.Prometheus.AspNetCore"
+      ],
+      "ignoreUnstable": false
     }
   ],
   "customManagers": [
