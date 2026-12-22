@@ -277,6 +277,18 @@ public sealed class FakeKubernetesClient : FakeBase, IKubernetesClient
             return _applyReturns.TryGetValue(typeof(T).Name, out var v) ? (T)v : entity;
         }, ct);
 
+    /// <summary>The applies the real client is free to skip when nothing changed. They are in
+    /// <see cref="ApplyCalls"/> too: this fake skips none.</summary>
+    public readonly List<object> EnsureAppliedCalls = [];
+
+    public Task EnsureAppliedAsync<T>(T entity, CancellationToken ct = default)
+        where T : class, IKubernetesObject<V1ObjectMeta>
+        => Reply([typeof(T).Name, entity], () =>
+        {
+            EnsureAppliedCalls.Add(entity);
+            ApplyCalls.Add(entity);
+        }, ct);
+
     public readonly List<object> DryRunApplyCalls = [];
 
     /// <summary>What a dry-run apply returns; null ⇒ the entity itself.</summary>
