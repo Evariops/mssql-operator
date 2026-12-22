@@ -12,6 +12,8 @@ public sealed class FakeS3Client : FakeBase, IS3Client
 
     public byte[] GetObjectResult { get; set; } = [];
     public bool ObjectExistsResult { get; set; }
+    /// <summary>The next answers of ObjectExistsAsync; then <see cref="ObjectExistsResult"/>.</summary>
+    public readonly Queue<bool> ObjectExistsSequence = [];
     public List<string> ListObjectsResult { get; set; } = [];
     public Exception? PutThrows { get; set; }
 
@@ -34,7 +36,7 @@ public sealed class FakeS3Client : FakeBase, IS3Client
         => Reply<bool>([key], () =>
         {
             ExistsKeys.Add(key);
-            return ObjectExistsResult;
+            return ObjectExistsSequence.TryDequeue(out var next) ? next : ObjectExistsResult;
         }, ct);
 
 }

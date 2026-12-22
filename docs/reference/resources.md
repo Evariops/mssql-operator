@@ -429,7 +429,15 @@ The annotation `mssql-operator.evariops.com/rotate: "true"` starts a rotation. T
 
 ### Status
 
-`kubectl get sqltdecertificate` shows the encrypted and pending counts. `status.rotationPhase` is one of `Idle`, `Preparing`, `Rotating`, `RetentionWaiting` or `Failed`. The conditions `CertificateExpiry` and `CertificateAge` warn before the certificate expires or gets old. `kubectl get tdedatabasestates` shows the state of each database.
+`kubectl get sqltdecertificate` shows the encrypted and pending counts. `status.rotationPhase` is one of:
+
+- `Idle`: nothing to do.
+- `Preparing`: a target is not ready — unreachable, a replica without the certificate, or a missing backup of the key. No database is written there.
+- `Rotating`: databases still wait for the new certificate or for the regeneration of their key.
+- `RetentionWaiting`: the rotation is done. Keep the previous certificate until `status.retireNotBefore`.
+- `Failed`: the operation failed on a database.
+
+The conditions `CertificateExpiry` and `CertificateAge` warn before the certificate expires or gets old. `kubectl get tdedatabasestates` shows the state of each database.
 
 ## SqlControlRecord
 

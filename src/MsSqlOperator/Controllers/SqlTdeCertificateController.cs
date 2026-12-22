@@ -3,6 +3,7 @@ using System.Text;
 using k8s.Models;
 using MsSqlOperator.Operator.Abstractions;
 using MsSqlOperator.Operator.Client;
+using MsSqlOperator.Operator.Runtime;
 using Microsoft.Extensions.Logging;
 using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
@@ -27,7 +28,8 @@ public class SqlTdeCertificateController(
     IBackupEncryptor backupEncryptor,
     OperatorMetrics metrics,
     TimeProvider? timeProvider = null,
-    TargetLimiter? targetLimiter = null) : IEntityController<SqlTdeCertificate>
+    TargetLimiter? targetLimiter = null,
+    IResourceCache? resourceCache = null) : IEntityController<SqlTdeCertificate>
 {
     // The clock is injected (TimeProvider.System by default) — time-dependent logic is testable.
     private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
@@ -126,6 +128,7 @@ public class SqlTdeCertificateController(
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 outcome.TargetsFailed++;
+                outcome.NoteRotationPhase("Preparing"); // not ready for a rotation
                 logger.LogWarning(ex, "Error deploying TDE on {Kind}/{Name}", target.Kind, target.Name);
                 await eventPublisher.PublishAsync(entity, "TargetUnreachable",
                     $"Failed deploying TDE on {target.Kind}/{target.Name}: {ex.Message}", "Warning", ct);
@@ -418,6 +421,7 @@ public class SqlTdeCertificateController(
                     SqlCertificateName = ResolveTemplate(managed.SqlCertificateNameTemplate,
                         cert.LogicalName, versionLabel, null, null),
                     SourceSecretName = secretName,
+                    SourceSecretSeen = true,
                     CertBytes = existingSecret.Data.TryGetValue("certificate.cer", out var c) ? c : null,
                     KeyBytes = existingSecret.Data.TryGetValue("private-key.pvk", out var k) ? k : null,
                     Password = existingSecret.Data.TryGetValue("password", out var p)
@@ -504,6 +508,7 @@ public class SqlTdeCertificateController(
                 Version = versionValue,
                 SqlCertificateName = sqlName,
                 SourceSecretName = activeSecret.Metadata.Name,
+                SourceSecretSeen = true,
                 CertBytes = activeSecret.Data.TryGetValue(certKey, out var cb) ? cb : null,
                 KeyBytes = activeSecret.Data.TryGetValue(keyKey, out var kb) ? kb : null,
                 Password = activeSecret.Data.TryGetValue(pwdKey, out var pb)
@@ -527,8 +532,6 @@ public class SqlTdeCertificateController(
     private async Task<TargetResult> ProvisionInstanceTdeAsync(ResolvedTarget target, SqlTdeCertificate entity,
         CertificateVersionInfo version, RotationGate rotation, ReconcileOutcome outcome, CancellationToken ct)
     {
-        outcome.NoteRotationPhase("Preparing");
-
         await using var conn = await connectionFactory.CreateConnectionAsync(target.Host, target.Port, target.SaPassword, "master", ct);
 
         // Master key: opened with the target's own DMK password; an
@@ -542,47 +545,48 @@ public class SqlTdeCertificateController(
         // Candidate identity is derived live from the certificate now present on the instance.
         outcome.NoteCandidate(version, thumbprint);
 
-        // Evidence gating (live: source secret + archive Secret + S3 object existence)
-        var evidenceOk = await VerifyEvidenceBeforeRotationAsync(entity, version, conn, thumbprint, password, ct);
-        if (!evidenceOk)
+        // Evidence gating (source secret + archive Secret + S3 object existence)
+        if (!await VerifyEvidenceBeforeRotationAsync(entity, version, conn, thumbprint, password, live: false, ct))
+            return EvidenceMissing();
+
+        // Databases. Encryption of new databases always runs; moving existing DEK
+        // protectors is the rotation, subject to the trigger and to the per-pass target budget.
+        var plan = await PlanDatabasesAsync(conn, entity, version, rotation, $"{target.Kind}/{target.Name}", outcome, ct);
+        if (plan.MayWriteAny && !await VerifyEvidenceBeforeRotationAsync(entity, version, conn, thumbprint, password, live: true, ct))
+            return EvidenceMissing();
+
+        var dbOutcome = await ProcessDatabasesAsync(conn, entity, version, rotation, plan, outcome, ct);
+        ConcludeTarget(entity, version, thumbprint, dbOutcome, outcome);
+
+        // Check old certificate retirement (approval gating only; live evidence already verified)
+        if (dbOutcome.AnyProtectorChanged)
+            await TryRetireOldCertificateAsync(conn, entity, outcome, ct);
+        return new TargetResult(Ok: true, dbOutcome.AnyProtectorChanged);
+
+        TargetResult EvidenceMissing()
         {
             outcome.NoteRotationPhase("Preparing");
             logger.LogWarning("Evidence requirements not satisfied for {LogicalName}, rotation blocked",
                 entity.Spec.Certificate.LogicalName);
             return new TargetResult(Ok: true, ProtectorChanged: false);
         }
-
-        // Databases. Encryption of new databases always runs; moving existing DEK
-        // protectors is the rotation, subject to the trigger and to the per-pass target budget.
-        var dbOutcome = await ProcessDatabasesAsync(conn, entity, version, rotation, $"{target.Kind}/{target.Name}", outcome, ct);
-        ConcludeTarget(entity, version, thumbprint, rotation, dbOutcome, outcome);
-
-        // Check old certificate retirement (approval gating only; live evidence already verified)
-        if (dbOutcome.AnyProtectorChanged)
-            await TryRetireOldCertificateAsync(conn, entity, outcome, ct);
-        return new TargetResult(Ok: true, dbOutcome.AnyProtectorChanged);
     }
 
     /// <summary>Folds the per-database result of one target into the roll-up.</summary>
     private void ConcludeTarget(SqlTdeCertificate entity, CertificateVersionInfo version, string? thumbprint,
-        RotationGate rotation, DatabaseOutcome dbOutcome, ReconcileOutcome outcome)
+        DatabaseOutcome dbOutcome, ReconcileOutcome outcome)
     {
-        if (dbOutcome.AnyWaiting)
-        {
-            outcome.IsRotating = true;
-            outcome.NoteRotationPhase("RetentionWaiting");
-        }
-        else if (dbOutcome.AnyFailed)
-        {
+        if (dbOutcome.AnyFailed)
             outcome.NoteRotationPhase("Failed");
-        }
-        else if (dbOutcome.AnyPending)
+
+        if (dbOutcome.AnyWaiting || (dbOutcome.AnyPending && !dbOutcome.AnyFailed))
         {
-            // Protector moves deferred by the target budget or DEK regenerations still queued.
+            // Protector moves deferred by the target budget, DEK regenerations still queued or waiting
+            // for a log backup.
             outcome.IsRotating = true;
             outcome.NoteRotationPhase("Rotating");
         }
-        else
+        else if (!dbOutcome.AnyFailed)
         {
             outcome.NoteActive(version, thumbprint);
             // Only stamp completion when real rotation work happened this reconcile; otherwise this is a
@@ -593,7 +597,8 @@ public class SqlTdeCertificateController(
                 var retireDays = entity.Spec.Rotation?.Retirement.NotBeforeDays ?? 90;
                 outcome.RetireNotBefore = _clock.GetUtcNow().UtcDateTime.AddDays(retireDays);
             }
-            outcome.NoteRotationPhase(rotation.Triggered ? "RetentionWaiting" : "Idle");
+            // The certificate superseded by the last rotation is to be kept until that date.
+            outcome.NoteRotationPhase(outcome.RetireNotBefore > _clock.GetUtcNow().UtcDateTime ? "RetentionWaiting" : "Idle");
         }
     }
 
@@ -606,120 +611,139 @@ public class SqlTdeCertificateController(
     private async Task<TargetResult> ProvisionAgTdeAsync(ResolvedTarget target, SqlTdeCertificate entity,
         CertificateVersionInfo version, RotationGate rotation, ReconcileOutcome outcome, CancellationToken ct)
     {
-        outcome.NoteRotationPhase("Preparing");
-
         var replicaCount = target.ReplicaCount ?? 3;
-        byte[]? certBytes = null;
-        byte[]? keyBytes = null;
-        string? thumbprint = null;
-        string? password = null;
-        var replicaFailures = new List<(string Replica, string Error)>();
 
         // Deploy cert on ALL replicas before any database operation. Per-replica state is no
         // longer persisted; cert presence is verified live via CertificateExistsAsync per replica.
-        for (var i = 0; i < replicaCount; i++)
+        // Replica 0 comes first, and its failure fails the target: it is the source the others are
+        // given the certificate from.
+        string? thumbprint;
+        string? password;
+        await using (var source = await OpenReplicaAsync(target, 0, ct))
         {
-            var replicaName = $"{target.Name}-{i}";
-            var host = SqlQuoting.BuildAgPodFqdn(target.Name, i, target.Namespace);
-
-            try
-            {
-                // One replica after the other: with the default profile (30 s × 5 attempts) a dead
-                // replica held the pass more than two minutes before the next one was tried.
-                await using var conn = await connectionFactory.OpenAsync(host, 1433, target.SaPassword, SqlProfile.DdlFanout, "master", ct);
-
-                // The DMK must be open in this session to export/import a certificate's private key
-                // (it is not auto-opened across sessions on SQL Server for Linux).
-                await EnsureMasterKeyOpenAsync(conn, target, ct);
-
-                if (i == 0)
-                {
-                    (thumbprint, password) = await EnsureCertificateOnTargetAsync(conn, entity, version, ct);
-                    if (string.IsNullOrEmpty(password))
-                        throw new InvalidOperationException($"No encryption password resolved for TDE certificate {version.SqlCertificateName}; cannot export private key safely.");
-                }
-                else if (!string.IsNullOrEmpty(password)
-                         && !await sqlTdeManager.CertificateExistsAsync(conn, version.SqlCertificateName, ct))
-                {
-                    // Exported from replica 0 with the resolved password — so every replica
-                    // restores the same key material — once, and only when a replica lacks the
-                    // certificate: it used to be exported on every pass.
-                    if (certBytes is null || keyBytes is null)
-                        (certBytes, keyBytes) = await ExportFromSourceReplicaAsync(target, version.SqlCertificateName, password, ct);
-                    await sqlTdeManager.RestoreCertificateWithPasswordAsync(conn, version.SqlCertificateName, certBytes, keyBytes, password, ct);
-                }
-            }
-            catch (Exception ex) when (i > 0)
-            {
-                // Secondary failure: keep going (the cert can still reach the other replicas)
-                // but remember it — rotation is blocked below until every replica has the cert.
-                logger.LogWarning(ex, "Error deploying TDE cert on replica {Replica}", replicaName);
-                replicaFailures.Add((replicaName, ex.Message));
-            }
-            // i == 0 failing means no export source at all: let it propagate — the caller
-            // marks the whole target failed immediately.
+            (thumbprint, password) = await EnsureCertificateOnTargetAsync(source, entity, version, ct);
+            if (string.IsNullOrEmpty(password))
+                throw new InvalidOperationException($"No encryption password resolved for TDE certificate {version.SqlCertificateName}; cannot export private key safely.");
         }
+
+        // Exported from replica 0 with the resolved password — so every replica restores the same
+        // key material — once, and only when a replica lacks the certificate.
+        var export = new Lazy<Task<(byte[] CertBytes, byte[] KeyBytes)>>(
+            () => ExportFromSourceReplicaAsync(target, version.SqlCertificateName, password, ct));
+        var errors = await Task.WhenAll(Enumerable.Range(1, Math.Max(0, replicaCount - 1))
+            .Select(i => EnsureCertificateOnReplicaAsync(target, i, version.SqlCertificateName, password, export, ct)));
 
         outcome.NoteCandidate(version, thumbprint);
 
-        foreach (var (replica, error) in replicaFailures)
+        var replicaFailed = false;
+        for (var i = 0; i < errors.Length; i++)
+        {
+            if (errors[i] is not { } error)
+                continue;
+            replicaFailed = true;
             await eventPublisher.PublishAsync(entity, "ReplicaCertDeployFailed",
-                $"TDE certificate {version.SqlCertificateName} not deployed on {replica}: {error}", "Warning", ct);
+                $"TDE certificate {version.SqlCertificateName} not deployed on {target.Name}-{i + 1}: {error}", "Warning", ct);
+        }
 
         if (thumbprint == null)
-            return new TargetResult(Ok: false, ProtectorChanged: false);
+            return NotReady();
 
         // Evidence + S3 on primary
         var primary = await targetResolver.FindPrimaryReplicaAsync(target.Name, target.Namespace, target.SaPassword, replicaCount, ct);
         if (primary == null)
-            return new TargetResult(Ok: false, ProtectorChanged: false);
+            return NotReady();
 
         await using var primaryConn = primary.Value.Connection;
 
-        var evidenceOk = await VerifyEvidenceBeforeRotationAsync(entity, version, primaryConn, thumbprint, password, ct);
-        if (!evidenceOk)
-        {
-            outcome.NoteRotationPhase("Preparing");
-            return new TargetResult(Ok: false, ProtectorChanged: false);
-        }
+        if (!await VerifyEvidenceBeforeRotationAsync(entity, version, primaryConn, thumbprint, password, live: false, ct))
+            return NotReady();
 
         // No database may depend on this certificate (new encryption or protector
         // move) while a replica lacks it — a failover to that replica would leave the databases
-        // undecryptable. Re-verified on ALL replicas right before: a replica recreated since the
-        // deploy loop above may not have the certificate.
-        if (replicaFailures.Count > 0)
-        {
-            outcome.NoteRotationPhase("Preparing");
-            return new TargetResult(Ok: false, ProtectorChanged: false);
-        }
+        // undecryptable.
+        if (replicaFailed)
+            return NotReady();
 
-        var missing = await ReplicasMissingCertificateAsync(target, replicaCount, version.SqlCertificateName, ct);
-        if (missing.Count > 0)
+        var plan = await PlanDatabasesAsync(primaryConn, entity, version, rotation, $"{target.Kind}/{target.Name}", outcome, ct);
+        if (plan.MayWriteAny)
         {
+            if (!await VerifyEvidenceBeforeRotationAsync(entity, version, primaryConn, thumbprint, password, live: true, ct))
+                return NotReady();
+
+            // Verified again on ALL replicas right before a write: a replica recreated since the
+            // deployment above may not have the certificate. With nothing to write, the deployment
+            // has just answered the same question.
+            var missing = await ReplicasMissingCertificateAsync(target, replicaCount, version.SqlCertificateName, ct);
             foreach (var replica in missing)
                 await eventPublisher.PublishAsync(entity, "ReplicaCertMissing",
                     $"TDE certificate {version.SqlCertificateName} absent on {replica}; database encryption and rotation deferred", "Warning", ct);
-            outcome.NoteRotationPhase("Preparing");
-            return new TargetResult(Ok: false, ProtectorChanged: false);
+            if (missing.Count > 0)
+                return NotReady();
         }
 
         // Process databases on primary only. Encryption of new databases always runs;
         // moving existing DEK protectors is the rotation (trigger + per-pass target budget).
-        var dbOutcome = await ProcessDatabasesAsync(primaryConn, entity, version, rotation, $"{target.Kind}/{target.Name}", outcome, ct);
-        ConcludeTarget(entity, version, thumbprint, rotation, dbOutcome, outcome);
+        var dbOutcome = await ProcessDatabasesAsync(primaryConn, entity, version, rotation, plan, outcome, ct);
+        ConcludeTarget(entity, version, thumbprint, dbOutcome, outcome);
 
         if (dbOutcome.AnyProtectorChanged)
             await TryRetireOldCertificateAsync(primaryConn, entity, outcome, ct);
         return new TargetResult(!dbOutcome.AnyFailed, dbOutcome.AnyProtectorChanged);
+
+        TargetResult NotReady()
+        {
+            outcome.NoteRotationPhase("Preparing");
+            return new TargetResult(Ok: false, ProtectorChanged: false);
+        }
+    }
+
+    /// <summary>A session on one replica, its DMK open: exporting or importing the private key of a
+    /// certificate needs it, and it is not opened across sessions on SQL Server for Linux. The profile
+    /// gives up on a dead replica within seconds.</summary>
+    private async Task<Microsoft.Data.SqlClient.SqlConnection> OpenReplicaAsync(ResolvedTarget target, int ordinal, CancellationToken ct)
+    {
+        var conn = await connectionFactory.OpenAsync(SqlQuoting.BuildAgPodFqdn(target.Name, ordinal, target.Namespace), 1433,
+            target.SaPassword, SqlProfile.DdlFanout, "master", ct);
+        try
+        {
+            await EnsureMasterKeyOpenAsync(conn, target, ct);
+            return conn;
+        }
+        catch
+        {
+            await conn.DisposeAsync();
+            throw;
+        }
+    }
+
+    /// <summary>The certificate on a secondary, imported when it lacks it. Returns the error instead of
+    /// throwing it: the certificate can still reach the other replicas, and the caller blocks every
+    /// database operation until each of them has it.</summary>
+    private async Task<string?> EnsureCertificateOnReplicaAsync(ResolvedTarget target, int ordinal, string certName, string password,
+        Lazy<Task<(byte[] CertBytes, byte[] KeyBytes)>> export, CancellationToken ct)
+    {
+        try
+        {
+            await using var conn = await OpenReplicaAsync(target, ordinal, ct);
+            if (!await sqlTdeManager.CertificateExistsAsync(conn, certName, ct))
+            {
+                var (certBytes, keyBytes) = await export.Value;
+                await sqlTdeManager.RestoreCertificateWithPasswordAsync(conn, certName, certBytes, keyBytes, password, ct);
+            }
+            return null;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Error deploying TDE cert on replica {Replica}", $"{target.Name}-{ordinal}");
+            return ex.Message;
+        }
     }
 
     /// <summary>The certificate and its private key, exported from replica 0 (the deploy source).</summary>
     private async Task<(byte[] CertBytes, byte[] KeyBytes)> ExportFromSourceReplicaAsync(ResolvedTarget target, string certName,
         string password, CancellationToken ct)
     {
-        await using var source = await connectionFactory.OpenAsync(
-            SqlQuoting.BuildAgPodFqdn(target.Name, 0, target.Namespace), 1433, target.SaPassword, SqlProfile.DdlFanout, "master", ct);
-        await EnsureMasterKeyOpenAsync(source, target, ct);
+        await using var source = await OpenReplicaAsync(target, 0, ct);
         return await sqlTdeManager.BackupCertificateWithPasswordAsync(source, certName, password, ct);
     }
 
@@ -760,13 +784,14 @@ public class SqlTdeCertificateController(
             // Only for a Secret the operator itself owns (OperatorManaged, in the CR's own
             // namespace). An imported KubernetesSecret source belongs to someone else: re-creating it
             // here copied the private key into whatever namespace the CR lived in.
-            if (version.SourceType == "OperatorManaged" && version.SourceSecretName != null
+            if (version.SourceType == "OperatorManaged" && version.SourceSecretName != null && !version.SourceSecretSeen
                 && await TryGetSecretAsync(entity.Metadata.NamespaceProperty, version.SourceSecretName, ct) is null)
             {
                 try
                 {
                     var (certBytes, keyBytes) = await sqlTdeManager.BackupCertificateWithPasswordAsync(conn, version.SqlCertificateName, pwd, ct);
                     await CreateSourceSecretAsync(entity, version, certBytes, keyBytes, pwd, ct);
+                    version.SourceSecretSeen = true;
                     await eventPublisher.PublishAsync(entity, "SourceSecretRestored",
                         $"The source Secret '{version.SourceSecretName}' of certificate '{version.SqlCertificateName}' was missing " +
                         "and has been re-exported from SQL Server: the private key had no backup at all.", "Warning", ct);
@@ -797,6 +822,7 @@ public class SqlTdeCertificateController(
 
             // Always persist the password next to the private key so the backup is recoverable.
             await CreateSourceSecretAsync(entity, version, certBytes, keyBytes, password, ct);
+            version.SourceSecretSeen = true;
 
             var tp = await sqlTdeManager.GetCertificateThumbprintAsync(conn, version.SqlCertificateName, ct);
             return (tp, password);
@@ -816,18 +842,21 @@ public class SqlTdeCertificateController(
     }
 
     // ── Evidence Gating ──────────────────────────────────
-    // Evidence is no longer stored in a status array. It is re-verified live every reconcile by
+    // Evidence is no longer stored in a status array. It is re-verified every reconcile by
     // checking the existence of the immutable Secret/S3 objects that ARE the evidence:
     //   - the source Secret (must exist),
     //   - the archive Secret (created idempotently if configured),
     //   - the S3 backup object (HEAD-checked / created idempotently if configured).
+    // The targets of a pass share the certificate, so they share its evidence: what one of them has
+    // confirmed is not asked again for the next one. A database is only written after a check of its
+    // own (live), which takes nothing from an earlier target.
 
     private async Task<bool> VerifyEvidenceBeforeRotationAsync(SqlTdeCertificate entity,
         CertificateVersionInfo version, Microsoft.Data.SqlClient.SqlConnection conn,
-        string? thumbprint, string? password, CancellationToken ct)
+        string? thumbprint, string? password, bool live, CancellationToken ct)
     {
         // Evidence 1: Source secret must exist (in its own namespace)
-        if (version.SourceSecretName != null)
+        if (version.SourceSecretName != null && (live || !version.SourceSecretSeen))
         {
             var sourceSecret = await TryGetSecretAsync(version.SourceNamespace, version.SourceSecretName, ct);
             if (sourceSecret == null)
@@ -835,11 +864,12 @@ public class SqlTdeCertificateController(
                 logger.LogWarning("Source secret {Name} not found", version.SourceSecretName);
                 return false;
             }
+            version.SourceSecretSeen = true;
         }
 
         // Evidence 2: Archive secret if configured
         var archiveConfig = entity.Spec.Certificate.ArchiveToSecret;
-        if (archiveConfig != null && thumbprint != null)
+        if (archiveConfig != null && thumbprint != null && (live || !version.Archived.Contains(thumbprint)))
         {
             var thumbShort = thumbprint.Length >= 8 ? thumbprint[..8] : thumbprint;
             var archiveOk = await CreateArchiveSecretAsync(entity, version, conn, thumbprint, thumbShort, password, ct);
@@ -848,11 +878,12 @@ public class SqlTdeCertificateController(
                 logger.LogWarning("Failed to create archive secret for {LogicalName}", entity.Spec.Certificate.LogicalName);
                 return false;
             }
+            version.Archived.Add(thumbprint);
         }
 
         // Evidence 3: S3 backup if configured
         var s3Config = entity.Spec.Certificate.BackupToS3;
-        if (s3Config != null && thumbprint != null)
+        if (s3Config != null && thumbprint != null && (live || !version.BackedUpToS3.Contains(thumbprint)))
         {
             var s3Ok = await BackupToS3IfConfiguredAsync(entity, version, conn, thumbprint, password, ct);
             if (!s3Ok)
@@ -860,6 +891,7 @@ public class SqlTdeCertificateController(
                 logger.LogWarning("S3 backup failed for {LogicalName}, rotation blocked", entity.Spec.Certificate.LogicalName);
                 return false;
             }
+            version.BackedUpToS3.Add(thumbprint);
         }
 
         return true;
@@ -962,16 +994,19 @@ public class SqlTdeCertificateController(
         if (s3Config == null || thumbprint == null) return true;
 
         var thumbprintShort = thumbprint.Length >= 8 ? thumbprint[..8] : thumbprint;
-        var objectKey = ResolveTemplate(s3Config.ObjectKeyTemplate,
-            entity.Spec.Certificate.LogicalName, version.Version, thumbprintShort,
-            s3Config.Connection.ClusterName);
+        // One key per certificate for the whole pass: a template with {timestamp} would name another
+        // object at the next check, and upload the backup again.
+        if (!version.S3ObjectKeys.TryGetValue(thumbprint, out var objectKey))
+            version.S3ObjectKeys[thumbprint] = objectKey = ResolveTemplate(s3Config.ObjectKeyTemplate,
+                entity.Spec.Certificate.LogicalName, version.Version, thumbprintShort,
+                s3Config.Connection.ClusterName);
 
         var s3Conn = await BuildS3ConnectionAsync(s3Config.Connection, entity.Metadata.NamespaceProperty, ct);
 
         // Idempotent: HEAD check. The S3 object's existence IS the rotation evidence.
         if (await s3Client.ObjectExistsAsync(s3Conn, objectKey, ct))
         {
-            logger.LogInformation("S3 backup already exists at {Key}, skipping", objectKey);
+            logger.LogDebug("S3 backup already exists at {Key}, skipping", objectKey);
             // An object of an earlier format is completed once per process.
             if (CheckedBundles.TryAdd($"{s3Conn.Endpoint}/{s3Conn.Bucket}/{objectKey}", 0))
                 await UpgradeBundleAsync(entity, version, s3Config, s3Conn, objectKey, ct);
@@ -1038,16 +1073,15 @@ public class SqlTdeCertificateController(
     }
 
     // ── Database Processing ──────────────────────────
-    // Per-database state is read live (GetDatabaseEncryptionStateAsync / GetDekProtectorThumbprintAsync)
-    // every reconcile rather than from a status snapshot. Results are folded into the local roll-up.
+    // The state of every database comes from SQL Server at each pass, never from a status snapshot.
+    // One read of the server-wide view serves them all; a database that may be written to is read again
+    // right before (GetDatabaseEncryptionAsync). Results are folded into the local roll-up.
 
-    private async Task<DatabaseOutcome> ProcessDatabasesAsync(Microsoft.Data.SqlClient.SqlConnection conn,
+    /// <summary>What one target's databases need, from reads shared by all of them.</summary>
+    private async Task<DatabasePlan> PlanDatabasesAsync(Microsoft.Data.SqlClient.SqlConnection conn,
         SqlTdeCertificate entity, CertificateVersionInfo version, RotationGate rotation, string targetKey,
         ReconcileOutcome outcome, CancellationToken ct)
     {
-        // The TDE pass of one target (encryption, protector rotation, DEK regeneration).
-        using var operation = MsSqlOperator.Services.Metrics.OperatorTracing.Start(logger, "rotation",
-            $"{entity.Metadata.NamespaceProperty}/{entity.Metadata.Name}", ("target", targetKey), ("version", version.Version));
         var selector = entity.Spec.Databases.Selector;
         var policy = entity.Spec.Databases.Policy;
 
@@ -1069,25 +1103,77 @@ public class SqlTdeCertificateController(
             }
         }
 
+        var encryption = await sqlTdeManager.GetDatabaseEncryptionsAsync(conn, ct);
+        var newThumbprint = await sqlTdeManager.GetCertificateThumbprintAsync(conn, version.SqlCertificateName, ct);
+
+        var regenerationMode = entity.Spec.Rotation?.Mode == "ProtectorAndDekRegenerate"
+                               && entity.Spec.Rotation.DekRegeneration != null;
+        HashSet<string>? regenerationsDue = [];
+        if (regenerationMode)
+        {
+            try
+            {
+                regenerationsDue = await sqlTdeManager.GetDekRegenerationsDueAsync(conn,
+                    selectedDatabases.Where(encryption.ContainsKey).ToList(), ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // One unreadable database fails the read of all: each is then read on its own, so that
+                // it fails alone.
+                logger.LogWarning(ex, "Could not read the DEK regenerations owed on {Target} at once; reading them one by one", targetKey);
+                regenerationsDue = null;
+            }
+        }
+
+        // Every database this pass may write to. Whatever is left out here is not written, and what is
+        // in it is decided again on a live read.
+        var mayWrite = selectedDatabases.Where(db =>
+        {
+            if (!encryption.TryGetValue(db, out var key))
+                return policy.NonEncryptedDatabasePolicy == "Encrypt";
+            return (rotation.MayChangeProtector && !SameThumbprint(key.ProtectorThumbprint, newThumbprint))
+                   || (regenerationMode && (regenerationsDue is null || regenerationsDue.Contains(db)
+                                            || outcome.PendingDekRegenerations.Contains($"{targetKey}/{db}")));
+        }).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        return new DatabasePlan(targetKey, selectedDatabases, encryption, mayWrite, newThumbprint, regenerationMode);
+    }
+
+    private static bool SameThumbprint(string? left, string? right)
+        => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+
+    private async Task<DatabaseOutcome> ProcessDatabasesAsync(Microsoft.Data.SqlClient.SqlConnection conn,
+        SqlTdeCertificate entity, CertificateVersionInfo version, RotationGate rotation, DatabasePlan plan,
+        ReconcileOutcome outcome, CancellationToken ct)
+    {
+        var targetKey = plan.TargetKey;
+        // The TDE pass of one target (encryption, protector rotation, DEK regeneration).
+        using var operation = MsSqlOperator.Services.Metrics.OperatorTracing.Start(logger, "rotation",
+            $"{entity.Metadata.NamespaceProperty}/{entity.Metadata.Name}", ("target", targetKey), ("version", version.Version));
+        var policy = entity.Spec.Databases.Policy;
+
         // MaxParallelDatabasesPerTarget throttling
-        var maxParallelDbs = entity.Spec.Rotation?.DekRegeneration?.MaxParallelDatabasesPerTarget ?? selectedDatabases.Count;
+        var maxParallelDbs = entity.Spec.Rotation?.DekRegeneration?.MaxParallelDatabasesPerTarget ?? plan.Databases.Count;
         var processedDbs = 0;
 
         // The encryption scans already running on the server, from encryption_state — they
         // run on after the statement that started them returns, so a pass cannot count its own only.
         var maxScans = Math.Max(1, policy.MaxConcurrentEncryptionScans);
-        var activeScans = (await sqlTdeManager.GetDatabaseEncryptionStatesAsync(conn, ct)).Values.Count(IsEncryptionScan);
+        var activeScans = plan.Encryption.Values.Count(e => IsEncryptionScan(e.State));
 
         var result = new DatabaseOutcome();
-        var newThumbprint = await sqlTdeManager.GetCertificateThumbprintAsync(conn, version.SqlCertificateName, ct);
 
-        foreach (var dbName in selectedDatabases)
+        foreach (var dbName in plan.Databases)
         {
             try
             {
-                var state = await sqlTdeManager.GetDatabaseEncryptionStateAsync(conn, dbName, ct);
+                // A write is decided on what the database says now, not at the start of the loop.
+                var mayWrite = plan.MayWrite.Contains(dbName);
+                var encryption = mayWrite
+                    ? await sqlTdeManager.GetDatabaseEncryptionAsync(conn, dbName, ct)
+                    : plan.Encryption.GetValueOrDefault(dbName);
 
-                if (state == null) // No DEK
+                if (encryption == null) // No DEK
                 {
                     switch (policy.NonEncryptedDatabasePolicy)
                     {
@@ -1124,12 +1210,9 @@ public class SqlTdeCertificateController(
                     // Change protector (live comparison: skip when already on the new cert).
                     // Moving a protector IS the rotation: only when the trigger fired and the
                     // per-pass target budget allows it; otherwise it is deferred.
-                    var currentThumbprint = await sqlTdeManager.GetDekProtectorThumbprintAsync(conn, dbName, ct);
-                    var regenKey = $"{targetKey}/{dbName}";
-
-                    var protectorDiffers = !string.Equals(currentThumbprint, newThumbprint, StringComparison.OrdinalIgnoreCase);
+                    var protectorDiffers = !SameThumbprint(encryption.ProtectorThumbprint, plan.Thumbprint);
                     var protectorChangedForDb = false;
-                    if (protectorDiffers && rotation.MayChangeProtector)
+                    if (protectorDiffers && rotation.MayChangeProtector && mayWrite)
                     {
                         await sqlTdeManager.ChangeDekProtectorAsync(conn, dbName, version.SqlCertificateName, ct);
                         protectorChangedForDb = true;
@@ -1144,6 +1227,8 @@ public class SqlTdeCertificateController(
                     }
 
                     outcome.EncryptedDatabases++;
+                    if (!plan.RegenerationMode || !mayWrite)
+                        continue;
 
                     // Optional DEK regeneration. Only after the protector moved — a
                     // steady-state reconcile must not regenerate the DEK (full re-encryption scan) over
@@ -1152,11 +1237,9 @@ public class SqlTdeCertificateController(
                     // used to be lost as soon as the protector no longer changed.
                     // The regeneration owed is recorded in the database itself; the status
                     // entry is a cache (it is lost with a recreated CR, and was the only record).
-                    var regenerationMode = entity.Spec.Rotation?.Mode == "ProtectorAndDekRegenerate"
-                                           && entity.Spec.Rotation.DekRegeneration != null;
-                    var dueInDatabase = regenerationMode && await sqlTdeManager.IsDekRegenerationDueAsync(conn, dbName, ct);
-                    var regenerate = regenerationMode
-                                     && (protectorChangedForDb || dueInDatabase || outcome.PendingDekRegenerations.Contains(regenKey));
+                    var regenKey = $"{targetKey}/{dbName}";
+                    var dueInDatabase = await sqlTdeManager.IsDekRegenerationDueAsync(conn, dbName, ct);
+                    var regenerate = protectorChangedForDb || dueInDatabase || outcome.PendingDekRegenerations.Contains(regenKey);
                     if (regenerate)
                     {
                         // Throttle: maxParallelDatabasesPerTarget per pass, and the scans
@@ -1470,7 +1553,8 @@ public class SqlTdeCertificateController(
     {
         if (target.MasterKeyPassword is not null || target.IsAvailabilityGroup)
             return target;
-        var instance = await kubernetesClient.GetAsync<SqlInstance>(target.Name, target.Namespace, ct);
+        // Only who owns the Secret: its kind, name and UID, which the watch knows.
+        var instance = await resourceCache.GetOrReadAsync<SqlInstance>(kubernetesClient, target.Namespace, target.Name, ct);
         if (instance is null)
             return target;
         var password = await KeyMaterialSecrets.GetOrCreateMasterKeyPasswordAsync(kubernetesClient, instance, target.Namespace, logger, ct);
@@ -1604,6 +1688,29 @@ public class SqlTdeCertificateController(
         public string? ExpiryDate { get; set; }
         public bool NeedsGeneration { get; set; }
         public SecretReference? EncryptionPasswordSecretRef { get; set; }
+
+        // ── What this pass already knows. The object is built by each pass and shared by its targets. ──
+
+        /// <summary>The source Secret was read, or created, during this pass.</summary>
+        public bool SourceSecretSeen { get; set; }
+
+        /// <summary>The thumbprints whose archive Secret was confirmed during this pass.</summary>
+        public HashSet<string> Archived { get; } = [];
+
+        /// <summary>The thumbprints whose S3 backup was confirmed during this pass.</summary>
+        public HashSet<string> BackedUpToS3 { get; } = [];
+
+        /// <summary>The S3 object of each thumbprint.</summary>
+        public Dictionary<string, string> S3ObjectKeys { get; } = [];
+    }
+
+    /// <summary>The databases of one target and what is known of their encryption keys.
+    /// <c>MayWrite</c> holds the ones this pass may write to: no other one is written.
+    /// <c>Thumbprint</c> is the one their protectors must have.</summary>
+    private sealed record DatabasePlan(string TargetKey, List<string> Databases, Dictionary<string, DatabaseEncryption> Encryption,
+        HashSet<string> MayWrite, string? Thumbprint, bool RegenerationMode)
+    {
+        public bool MayWriteAny => MayWrite.Count > 0;
     }
 
     /// <summary>
