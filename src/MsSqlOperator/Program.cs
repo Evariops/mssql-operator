@@ -76,12 +76,7 @@ var servingCertificate = string.IsNullOrEmpty(certificateDirectory)
     ? null
     : new ServingCertificate(certificateDirectory, TimeProvider.System);
 builder.WebHost.ConfigureKestrel(kestrel =>
-    kestrel.ConfigureHttpsDefaults(https =>
-    {
-        https.ClientCertificateValidation = (_, _, _) => true;
-        if (servingCertificate is not null)
-            https.ServerCertificateSelector = (_, _) => servingCertificate.Current;
-    }));
+    kestrel.ConfigureHttpsDefaults(https => ServingCertificate.ConfigureHttps(https, servingCertificate)));
 
 // Operator:Role (see OperatorOptions.Role) — the breakout controller can run in a dedicated
 // Deployment, with its own ServiceAccount, instead of inside the process that serves the webhook.

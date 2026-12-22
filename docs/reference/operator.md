@@ -86,7 +86,7 @@ kubectl get operatorplans -n sql -o wide     # -o wide adds lower-priority colum
 kubectl get logchains -n sql -o yaml         # full items
 ```
 
-Watches are not supported. Data is computed on request and cached for 10 seconds, and an unreachable target is skipped without failing the list.
+Watches are not supported. Data is computed on request and cached for 10 seconds. A server that cannot be read does not fail the list: its rows are missing, and `kubectl` prints a warning that names it. A list is read for 20 seconds at most; the servers not reached by then are named in the same way, and the next request reads them again.
 
 The chart creates the ClusterRole `<fullname>-view-reader` (`mssql-operator-view-reader` for a release named `mssql-operator`) with `get` and `list` on these resources. It is meant to be bound per namespace:
 
@@ -103,6 +103,8 @@ subjects:
     name: sql-admins
     apiGroup: rbac.authorization.k8s.io
 ```
+
+An access granted by RBAC is remembered for 10 seconds, so a right that is withdrawn can still be used for that long. A refusal is never remembered.
 
 While no operator pod answers, the API is unavailable, which also delays namespace deletions across the cluster.
 
