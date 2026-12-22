@@ -116,7 +116,7 @@ public class FailoverBreakoutService(
             }
 
             if (!stoppingToken.IsCancellationRequested)
-                await Task.Delay(config.RetryPeriod, stoppingToken);
+                await Task.Delay(config.RetryPeriod, timeProvider, stoppingToken);
         }
 
         logger.LogInformation("Failover Breakout Controller stopped");
@@ -218,20 +218,67 @@ public class FailoverBreakoutService(
     {
         var sw = Stopwatch.StartNew();
 
-        // Periodic reminder (~every 5 min at the default 5s period) that the
+        // Periodic reminder (~every 10 min at the default 10 s period) that the
         // dry-run driver provides no protection.
         if (IsDryRun && _loopCount++ % 60 == 0)
             logger.LogWarning("fencingDriver=none — breakout is in observation mode, no fencing protection is active");
 
-        await ProcessTerminatingPodsAsync(ct);
-        await ProcessUnfencingAsync(ct);
-        metrics.SetFencedNodes((await blacklistManager.GetBlacklistedNodesAsync(ct)).Count);
+        var reads = await StartPassAsync(ct);
+        await ProcessTerminatingPodsAsync(reads, ct);
+        await ProcessUnfencingAsync(reads, ct);
+        metrics.SetFencedNodes(reads.Blacklist.Count);
 
         sw.Stop();
         metrics.RecordLoopDuration(sw.Elapsed.TotalSeconds);
     }
 
-    internal async Task ProcessTerminatingPodsAsync(CancellationToken ct)
+    /// <summary>
+    /// What one pass reads once, however many pods the lost node had: the pods of a node share its
+    /// Node, its Lease and the blacklist, and reading them per pod made the pass outgrow its deadline
+    /// with the size of the node. It never outlives the pass: the next one reads everything again. It
+    /// does not hold the proof that a volume is detached, which is always a later read
+    /// (<see cref="DeleteDetachedPodsAsync"/>).
+    /// </summary>
+    internal sealed class PassReads(IKubernetesClient client, IReadOnlyDictionary<string, DateTime> blacklist)
+    {
+        private readonly Dictionary<string, V1Node?> _nodes = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, V1Lease?> _leases = new(StringComparer.Ordinal);
+        private List<V1VolumeAttachment>? _attachments;
+
+        /// <summary>The nodes already counted, and when; follows the changes made by this pass.</summary>
+        public Dictionary<string, DateTime> Blacklist { get; } = new(blacklist);
+
+        public async Task<V1Node?> NodeAsync(string name, CancellationToken ct)
+        {
+            if (!_nodes.TryGetValue(name, out var node))
+                _nodes[name] = node = await client.GetAsync<V1Node>(name, null, ct);
+            return node;
+        }
+
+        public async Task<V1Lease?> LeaseAsync(string nodeName, CancellationToken ct)
+        {
+            if (!_leases.TryGetValue(nodeName, out var lease))
+                _leases[nodeName] = lease = await client.GetAsync<V1Lease>(nodeName, "kube-node-lease", ct);
+            return lease;
+        }
+
+        /// <summary>The VolumeAttachments to ask a detach for.</summary>
+        public async Task<List<V1VolumeAttachment>> AttachmentsAsync(CancellationToken ct)
+            => _attachments ??= [.. await client.ListAsync<V1VolumeAttachment>((string?)null, (string?)null, ct) ?? []];
+    }
+
+    internal async Task<PassReads> StartPassAsync(CancellationToken ct)
+        => new(kubernetesClient, await blacklistManager.GetBlacklistedNodesAsync(ct));
+
+    /// <summary>The pods whose detached volumes are verified by one LIST. A bound, not the whole pass:
+    /// a pass cut short by its deadline must have deleted the first pods, or the next one would start
+    /// over from the same point.</summary>
+    private const int VerificationBatch = 20;
+
+    /// <summary>A pod to relocate, its volumes' detach requested.</summary>
+    private sealed record Relocation(V1Pod Pod, List<string> VolumeNames, bool NewFence);
+
+    internal async Task ProcessTerminatingPodsAsync(PassReads reads, CancellationToken ct)
     {
         var opts = options.Value;
         List<V1Pod> terminatingPods;
@@ -247,44 +294,43 @@ public class FailoverBreakoutService(
                 .ToList();
         }
 
-        if (terminatingPods.Count == 0)
-            return;
+        // The detaches asked for a pod that has left are over, however they ended.
+        var present = terminatingPods.Select(PodKey).ToHashSet(StringComparer.Ordinal);
+        foreach (var (attachment, pod) in _detachRequested)
+            if (!present.Contains(pod))
+                _detachRequested.Remove(attachment);
 
         // Enforce max concurrent fencing — but only count *recent* fencings, so nodes stuck
         // NotReady forever (dead hardware) don't permanently saturate the limit.
-        var blacklisted = await blacklistManager.GetBlacklistedNodesAsync(ct);
         var windowStart = timeProvider.GetUtcNow().UtcDateTime - TimeSpan.FromSeconds(opts.FencingRateWindowSeconds);
-        var currentFencedCount = blacklisted.Count(kv => kv.Value >= windowStart);
 
-        foreach (var pod in terminatingPods)
+        foreach (var batch in terminatingPods.Chunk(VerificationBatch))
         {
-            if (currentFencedCount >= opts.MaxConcurrentFencing)
+            var limitReached = false;
+            var relocations = new List<Relocation>();
+            foreach (var pod in batch)
             {
-                logger.LogWarning("Max concurrent fencing limit ({Max}) reached, skipping remaining pods", opts.MaxConcurrentFencing);
+                limitReached = reads.Blacklist.Values.Count(at => at >= windowStart) >= opts.MaxConcurrentFencing;
+                if (limitReached)
+                {
+                    logger.LogWarning("Max concurrent fencing limit ({Max}) reached, skipping remaining pods", opts.MaxConcurrentFencing);
+                    break;
+                }
+
+                try
+                {
+                    if (await StartRelocationAsync(pod, reads, ct) is { } relocation)
+                        relocations.Add(relocation);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    logger.LogError(ex, "Error processing terminating pod {PodName}", pod.Metadata.Name);
+                }
+            }
+
+            await DeleteDetachedPodsAsync(relocations, ct);
+            if (limitReached)
                 break;
-            }
-
-            // The reconcile-paused escape hatch exists so a human can perform manual
-            // surgery (split-brain recovery, SMK restore) without the operator acting underneath. The
-            // breakout controller is a separate loop and ignored it entirely — it would still taint the
-            // node, tear the volumes away and force-delete the pod in the middle of that surgery.
-            if (await IsOwnerPausedAsync(pod, ct))
-            {
-                logger.LogInformation(
-                    "Pod {PodName} belongs to a resource with {Annotation}=true; the breakout will not fence it",
-                    pod.Metadata.Name, Operator.OperatorLabels.PausedAnnotation);
-                continue;
-            }
-
-            try
-            {
-                var fenced = await ProcessPodAsync(pod, ct);
-                if (fenced) currentFencedCount++;
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogError(ex, "Error processing terminating pod {PodName}", pod.Metadata.Name);
-            }
         }
     }
 
@@ -326,7 +372,11 @@ public class FailoverBreakoutService(
         => annotations?.TryGetValue(Operator.OperatorLabels.PausedAnnotation, out var v) == true
            && string.Equals(v, "true", StringComparison.OrdinalIgnoreCase);
 
-    internal async Task<bool> ProcessPodAsync(V1Pod pod, CancellationToken ct)
+    /// <summary>
+    /// The checks of a pod stuck in Terminating, then the detach of its volumes. Null when the pod is
+    /// not to be relocated (or not yet). Its deletion is decided afterwards, on a later read.
+    /// </summary>
+    private async Task<Relocation?> StartRelocationAsync(V1Pod pod, PassReads reads, CancellationToken ct)
     {
         var opts = options.Value;
         var podName = pod.Metadata.Name;
@@ -335,28 +385,28 @@ public class FailoverBreakoutService(
         if (string.IsNullOrEmpty(nodeName))
         {
             logger.LogDebug("Pod {PodName} has no node assignment, skipping", podName);
-            return false;
+            return null;
         }
 
         // Safety: check pod owner is StatefulSet
         if (!IsOwnedByStatefulSet(pod))
         {
             logger.LogDebug("Pod {PodName} is not owned by a StatefulSet, skipping", podName);
-            return false;
+            return null;
         }
 
         // Safety: check node is NotReady
-        if (!await IsNodeNotReadyAsync(nodeName, ct))
+        if (await reads.NodeAsync(nodeName, ct) is not { } node || IsNodeReady(node))
         {
             logger.LogDebug("Node {Node} for pod {PodName} is Ready, skipping", nodeName, podName);
-            return false;
+            return null;
         }
 
         // Relocation, never fencing of the node — no taint. The node's Lease must have stayed
         // unchanged for relocationDelay, by the operator's clock (no comparison with the node's).
         // Its watch starts as soon as the pod is seen Terminating on a NotReady node: started only
         // past the terminating threshold below, the two delays added up (210 s, then 600 s).
-        var lease = await kubernetesClient.GetAsync<V1Lease>(nodeName, "kube-node-lease", ct);
+        var lease = await reads.LeaseAsync(nodeName, ct);
         var renew = lease?.Spec?.RenewTime?.ToUniversalTime().ToString("O") ?? "none";
         var now = timeProvider.GetUtcNow();
         var frozenSince = _leaseFrozenSince.AddOrUpdate(nodeName, (renew, now),
@@ -377,132 +427,178 @@ public class FailoverBreakoutService(
             logger.LogDebug("Pod {PodName} has been Terminating for {Duration}s, below the effective threshold {Threshold}s " +
                             "(grace period {Grace}s + {Configured}s)",
                 podName, (int)terminatingDuration.TotalSeconds, effectiveThreshold, gracePeriod, opts.TerminatingThresholdSeconds);
-            return false;
+            return null;
         }
 
         if (now - frozenSince < TimeSpan.FromSeconds(opts.RelocationDelaySeconds))
         {
             logger.LogDebug("Node {Node} of pod {PodName}: Lease unchanged for {Seconds}s, below relocationDelay {Delay}s",
                 nodeName, podName, (int)(now - frozenSince).TotalSeconds, opts.RelocationDelaySeconds);
-            return false;
+            return null;
+        }
+
+        // The reconcile-paused escape hatch exists so a human can perform manual
+        // surgery (split-brain recovery, SMK restore) without the operator acting underneath. The
+        // breakout controller is a separate loop and ignored it entirely — it would still taint the
+        // node, tear the volumes away and force-delete the pod in the middle of that surgery.
+        // Read once the pod is otherwise due, and before anything is done to it.
+        if (await IsOwnerPausedAsync(pod, ct))
+        {
+            logger.LogInformation(
+                "Pod {PodName} belongs to a resource with {Annotation}=true; the breakout will not fence it",
+                podName, Operator.OperatorLabels.PausedAnnotation);
+            return null;
         }
 
         // Only storage whose detachment withdraws the node's access is relocated.
-        var drivers = await CsiDriversOfAsync(pod, ct);
-        var untrusted = drivers.Where(d => !opts.TrustedFencingCsiDrivers.Contains(d, StringComparer.Ordinal)).ToList();
-        if (drivers.Count == 0 || untrusted.Count > 0)
+        var volumes = await CsiVolumesOfAsync(pod, ct);
+        var untrusted = volumes.Select(v => v.Driver).Distinct(StringComparer.Ordinal)
+            .Where(d => !opts.TrustedFencingCsiDrivers.Contains(d, StringComparer.Ordinal)).ToList();
+        if (volumes.Count == 0 || untrusted.Count > 0)
         {
             await PublishEventAsync(pod, "RelocationRefused",
-                $"Pod {podName} is stuck on NotReady node {nodeName} but its storage ({(drivers.Count == 0 ? "not CSI" : string.Join(", ", untrusted))}) " +
+                $"Pod {podName} is stuck on NotReady node {nodeName} but its storage ({(volumes.Count == 0 ? "not CSI" : string.Join(", ", untrusted))}) " +
                 "is not in breakout.trustedFencingCsiDrivers: detaching it may not withdraw the node's access. A human decides " +
                 "(runbook docs/failure-modes.md#a-node-is-lost).", "Warning", ct);
-            return false;
+            return null;
         }
 
-        if (await blacklistManager.IsBlacklistedAsync(nodeName, ct))
+        var newFence = !reads.Blacklist.ContainsKey(nodeName);
+        if (newFence)
         {
-            logger.LogDebug("Node {Node} already counted, relocating pod {PodName}", nodeName, podName);
-            await FenceAndDeletePodAsync(pod, ct);
-            return false; // Node already counted
+            logger.LogWarning("Relocating pod {PodName} from lost node {Node} (Lease unchanged for {Seconds}s)",
+                podName, nodeName, (int)(now - frozenSince).TotalSeconds);
+            await blacklistManager.AddNodeAsync(nodeName, ct);
+            reads.Blacklist[nodeName] = now.UtcDateTime;
+            metrics.RecordFence(nodeName);
         }
+        else
+            logger.LogDebug("Node {Node} already counted, relocating pod {PodName}", nodeName, podName);
 
-        logger.LogWarning("Relocating pod {PodName} from lost node {Node} (Lease unchanged for {Seconds}s)",
-            podName, nodeName, (int)(now - frozenSince).TotalSeconds);
-
-        await blacklistManager.AddNodeAsync(nodeName, ct);
-        metrics.RecordFence(nodeName);
-        await FenceAndDeletePodAsync(pod, ct);
-
-        var dryRun = string.Equals(options.Value.FencingDriver, "none", StringComparison.OrdinalIgnoreCase);
-        await PublishEventAsync(pod,
-            dryRun ? "PodRelocationSimulated" : "PodRelocated",
-            dryRun
-                ? $"[DRY-RUN] Pod {podName} would be relocated from lost node {nodeName} (fencingDriver=none)"
-                : $"Pod {podName} relocated from lost node {nodeName}: its VolumeAttachments were removed, then the pod",
-            "Warning", ct);
-
-        return true;
+        var relocation = new Relocation(pod, [.. volumes.Select(v => v.VolumeName)], newFence);
+        return await RequestDetachAsync(relocation, reads, ct) ? relocation : null;
     }
 
     /// <summary>Per node, the last renewTime seen on its Lease and since when (operator clock).</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Renew, DateTimeOffset Since)> _leaseFrozenSince = new();
 
-    /// <summary>The CSI driver of every volume of the pod, through its claims and their volumes.</summary>
-    internal async Task<List<string>> CsiDriversOfAsync(V1Pod pod, CancellationToken ct)
+    /// <summary>The volume and the CSI driver behind every claim of the pod; empty when one of them is
+    /// not bound or not CSI.</summary>
+    private async Task<List<(string VolumeName, string Driver)>> CsiVolumesOfAsync(V1Pod pod, CancellationToken ct)
     {
-        var drivers = new List<string>();
-        foreach (var claim in (pod.Spec?.Volumes ?? []).Select(v => v.PersistentVolumeClaim?.ClaimName).OfType<string>())
-        {
-            var pvc = await kubernetesClient.GetAsync<V1PersistentVolumeClaim>(claim, pod.Metadata.NamespaceProperty, ct);
-            if (pvc?.Spec?.VolumeName is not { } pvName)
-                return [];
-            var pv = await kubernetesClient.GetAsync<V1PersistentVolume>(pvName, null, ct);
-            if (pv?.Spec?.Csi?.Driver is not { } driver)
-                return [];
-            drivers.Add(driver);
-        }
-        return drivers.Distinct(StringComparer.Ordinal).ToList();
+        var volumes = await Task.WhenAll((pod.Spec?.Volumes ?? [])
+            .Select(v => v.PersistentVolumeClaim?.ClaimName).OfType<string>()
+            .Select(async claim =>
+            {
+                var pvc = await kubernetesClient.GetAsync<V1PersistentVolumeClaim>(claim, pod.Metadata.NamespaceProperty, ct);
+                if (pvc?.Spec?.VolumeName is not { } volume)
+                    return ((string, string)?)null;
+                var pv = await kubernetesClient.GetAsync<V1PersistentVolume>(volume, null, ct);
+                return pv?.Spec?.Csi?.Driver is { } driver ? (volume, driver) : null;
+            }));
+        return volumes.Any(v => v is null) ? [] : [.. volumes.Select(v => v!.Value)];
     }
 
-    private readonly HashSet<string> _detachRequested = [];
+    /// <summary>The detaches already asked for, with the pod they were asked for. A CSI driver that
+    /// never confirms (the normal case on genuinely dead hardware) must not be asked again by every
+    /// pass.</summary>
+    private readonly Dictionary<string, string> _detachRequested = new(StringComparer.Ordinal);
 
     private static string DetachKey(V1VolumeAttachment va) => va.Metadata.Uid ?? va.Metadata.Name;
 
-    private async Task FenceAndDeletePodAsync(V1Pod pod, CancellationToken ct)
+    private static string PodKey(V1Pod pod) => pod.Metadata.Uid ?? $"{pod.Metadata.NamespaceProperty}/{pod.Metadata.Name}";
+
+    /// <summary>The attachments of the pod's volumes to its own node.</summary>
+    private static List<V1VolumeAttachment> AttachmentsOf(Relocation relocation, List<V1VolumeAttachment> attachments)
+        => attachments.Where(va => va.Spec.NodeName == relocation.Pod.Spec.NodeName
+                                   && va.Spec.Source?.PersistentVolumeName is { } volume
+                                   && relocation.VolumeNames.Contains(volume)).ToList();
+
+    /// <summary>Asks for the detach of the volumes still attached to the lost node, once each. False
+    /// when the pod is no longer the one seen in Terminating: nothing may be done to its successor.</summary>
+    private async Task<bool> RequestDetachAsync(Relocation relocation, PassReads reads, CancellationToken ct)
     {
-        var podName = pod.Metadata.Name;
-        var nodeName = pod.Spec.NodeName;
+        var pod = relocation.Pod;
+        var toDetach = AttachmentsOf(relocation, await reads.AttachmentsAsync(ct))
+            .Where(va => !_detachRequested.ContainsKey(DetachKey(va)))
+            .ToList();
+        if (toDetach.Count == 0)
+            return true;
 
-        // Step 1: Find and detach VolumeAttachments
-        var volumeAttachments = await FindVolumeAttachmentsForPodAsync(pod, ct);
-
-        if (volumeAttachments.Count > 0)
+        // The name of a VolumeAttachment only depends on its volume, its driver and its node. Had the
+        // node come back and the pod been recreated on it, these would be the attachments its
+        // successor writes through: the pod is read again just before the detach.
+        var current = await kubernetesClient.GetAsync<V1Pod>(pod.Metadata.Name, pod.Metadata.NamespaceProperty, ct);
+        if (current is null || current.Metadata.Uid != pod.Metadata.Uid || current.Metadata.DeletionTimestamp is null)
         {
-            // Only ask for a detach we have not already asked for. A CSI driver that never
-            // confirms (the normal case on genuinely dead hardware) kept this loop blocking for ~30s per
-            // attachment, on every pass, delaying the fencing of every other pod behind it.
-            var toDetach = volumeAttachments
-                .Where(va => !_detachRequested.Contains(DetachKey(va)))
-                .ToList();
-
-            if (toDetach.Count > 0)
-            {
-                // Recorded before the request: a detach that is never confirmed (a dead node) let the
-                // driver's wait run the pass past its deadline before it was recorded, and every pass
-                // asked again, waited again, and never reached the pods behind it.
-                foreach (var va in toDetach)
-                    _detachRequested.Add(DetachKey(va));
-                await Gateway.DetachVolumesAsync(pod, fencingDriver, toDetach, ct);
-                foreach (var _ in toDetach)
-                    metrics.RecordVolumeDetach(podName);
-
-                await PublishEventAsync(pod, "VolumeDetached",
-                    $"Detached {toDetach.Count} volume(s) for pod {podName} from node {nodeName}", ct: ct);
-            }
-
-            // Verify detachment (a cheap LIST; no waiting here — the next loop turn re-checks).
-            var remaining = await FindVolumeAttachmentsForPodAsync(pod, ct);
-            if (remaining.Count > 0)
-            {
-                logger.LogWarning(
-                    "Post-detach verification: {Count} VolumeAttachment(s) still present for pod {PodName}; deferring the pod deletion " +
-                    "(the CSI external-attacher has not run ControllerUnpublishVolume yet)",
-                    remaining.Count, podName);
-                return; // Do NOT delete the pod until VAs are truly gone
-            }
-
-            foreach (var va in volumeAttachments)
-                _detachRequested.Remove(DetachKey(va));
+            logger.LogInformation("Pod {PodName} is gone or was recreated since it was seen in Terminating; its volumes are left alone",
+                pod.Metadata.Name);
+            return false;
         }
 
-        // Step 2: Force-delete the pod
-        await Gateway.ForceDeletePodAsync(pod, fencingDriver, ct);
-        metrics.RecordForceDelete(podName);
+        // Recorded before the request: a detach that is never confirmed (a dead node) let the
+        // driver's wait run the pass past its deadline before it was recorded, and every pass
+        // asked again, waited again, and never reached the pods behind it.
+        foreach (var va in toDetach)
+            _detachRequested[DetachKey(va)] = PodKey(pod);
+        await Gateway.DetachVolumesAsync(pod, fencingDriver, toDetach, ct);
+        foreach (var _ in toDetach)
+            metrics.RecordVolumeDetach(pod.Metadata.Name);
 
-        await PublishEventAsync(pod, "ForcedDeletion",
-            $"Pod {podName} force-deleted after volume detachment", "Warning", ct);
+        await PublishEventAsync(pod, "VolumeDetached",
+            $"Detached {toDetach.Count} volume(s) for pod {pod.Metadata.Name} from node {pod.Spec.NodeName}", ct: ct);
+        return true;
+    }
 
-        logger.LogWarning("Pod {PodName} force-deleted from fenced node {Node}", podName, nodeName);
+    /// <summary>
+    /// Force-deletes the pods whose volumes have left the lost node. The proof is one LIST sent after
+    /// every detach of these pods, never what the pass read before; a pod with an attachment still
+    /// present waits for a later pass (no waiting here).
+    /// </summary>
+    private async Task DeleteDetachedPodsAsync(List<Relocation> relocations, CancellationToken ct)
+    {
+        if (relocations.Count == 0)
+            return;
+        List<V1VolumeAttachment> attachments = [.. await kubernetesClient.ListAsync<V1VolumeAttachment>((string?)null, (string?)null, ct) ?? []];
+
+        foreach (var relocation in relocations)
+        {
+            var pod = relocation.Pod;
+            var podName = pod.Metadata.Name;
+            var nodeName = pod.Spec.NodeName;
+            try
+            {
+                var remaining = AttachmentsOf(relocation, attachments);
+                if (remaining.Count > 0)
+                    // Do NOT delete the pod until VAs are truly gone
+                    logger.LogWarning(
+                        "Post-detach verification: {Count} VolumeAttachment(s) still present for pod {PodName}; deferring the pod deletion " +
+                        "(the CSI external-attacher has not run ControllerUnpublishVolume yet)",
+                        remaining.Count, podName);
+                else
+                {
+                    await Gateway.ForceDeletePodAsync(pod, fencingDriver, ct);
+                    metrics.RecordForceDelete(podName);
+
+                    await PublishEventAsync(pod, "ForcedDeletion",
+                        $"Pod {podName} force-deleted after volume detachment", "Warning", ct);
+
+                    logger.LogWarning("Pod {PodName} force-deleted from fenced node {Node}", podName, nodeName);
+                }
+
+                if (relocation.NewFence)
+                    await PublishEventAsync(pod,
+                        IsDryRun ? "PodRelocationSimulated" : "PodRelocated",
+                        IsDryRun
+                            ? $"[DRY-RUN] Pod {podName} would be relocated from lost node {nodeName} (fencingDriver=none)"
+                            : $"Pod {podName} relocated from lost node {nodeName}: its VolumeAttachments were removed, then the pod",
+                        "Warning", ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                logger.LogError(ex, "Error processing terminating pod {PodName}", podName);
+            }
+        }
     }
 
     internal const string FencedTaintKey = "mssql-operator.evariops.com/fenced";
@@ -520,20 +616,20 @@ public class FailoverBreakoutService(
         logger.LogInformation("Removed {Taint} taint from node {Node}", FencedTaintKey, node.Metadata.Name);
     }
 
-    internal async Task ProcessUnfencingAsync(CancellationToken ct)
+    internal async Task ProcessUnfencingAsync(PassReads reads, CancellationToken ct)
     {
         var opts = options.Value;
-        var blacklisted = await blacklistManager.GetBlacklistedNodesAsync(ct);
 
-        foreach (var (nodeName, fencedAt) in blacklisted)
+        foreach (var nodeName in reads.Blacklist.Keys.ToList())
         {
             try
             {
-                var node = await kubernetesClient.GetAsync<V1Node>(nodeName, null, ct);
+                var node = await reads.NodeAsync(nodeName, ct);
                 if (node == null)
                 {
                     logger.LogInformation("Blacklisted node {Node} no longer exists, removing from blacklist", nodeName);
                     await blacklistManager.RemoveNodeAsync(nodeName, ct);
+                    reads.Blacklist.Remove(nodeName);
                     metrics.RecordUnfence(nodeName);
                     continue;
                 }
@@ -557,6 +653,7 @@ public class FailoverBreakoutService(
                 logger.LogInformation("Unfencing node {Node} (Ready for {Duration}s)", nodeName, (int)readyDuration.TotalSeconds);
                 await UntaintNodeAsync(node, ct);
                 await blacklistManager.RemoveNodeAsync(nodeName, ct);
+                reads.Blacklist.Remove(nodeName);
                 metrics.RecordUnfence(nodeName);
 
                 await PublishNodeEventAsync(node, "NodeUnfenced",
@@ -567,55 +664,21 @@ public class FailoverBreakoutService(
                 logger.LogError(ex, "Error during unfencing check for node {Node}", nodeName);
             }
         }
-    }
 
-    internal async Task<List<V1VolumeAttachment>> FindVolumeAttachmentsForPodAsync(V1Pod pod, CancellationToken ct)
-    {
-        var nodeName = pod.Spec.NodeName;
-        var ns = pod.Metadata.NamespaceProperty;
-        var result = new List<V1VolumeAttachment>();
-
-        // Get PVC names from pod volumes
-        var pvcNames = pod.Spec.Volumes?
-            .Where(v => v.PersistentVolumeClaim != null)
-            .Select(v => v.PersistentVolumeClaim.ClaimName)
-            .ToList() ?? [];
-
-        if (pvcNames.Count == 0)
-            return result;
-
-        // Resolve PVC → PV names
-        var pvNames = new List<string>();
-        foreach (var pvcName in pvcNames)
+        // The Lease watch of a node ends with its loss, and only then: forgetting it while the node is
+        // NotReady would start the relocation delay over.
+        foreach (var nodeName in _leaseFrozenSince.Keys)
         {
-            var pvc = await kubernetesClient.GetAsync<V1PersistentVolumeClaim>(pvcName, ns, ct);
-            if (pvc?.Spec.VolumeName != null)
-                pvNames.Add(pvc.Spec.VolumeName);
+            try
+            {
+                if (await reads.NodeAsync(nodeName, ct) is not { } node || IsNodeReady(node))
+                    _leaseFrozenSince.TryRemove(nodeName, out _);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                logger.LogDebug(ex, "Could not read node {Node} to end its Lease watch", nodeName);
+            }
         }
-
-        if (pvNames.Count == 0)
-            return result;
-
-        // List all VolumeAttachments and filter by PV name and node
-        var allAttachments = await kubernetesClient.ListAsync<V1VolumeAttachment>((string?)null, (string?)null, ct);
-
-        foreach (var va in allAttachments)
-        {
-            if (va.Spec.NodeName != nodeName)
-                continue;
-
-            var pvName = va.Spec.Source?.PersistentVolumeName;
-            if (pvName != null && pvNames.Contains(pvName))
-                result.Add(va);
-        }
-
-        return result;
-    }
-
-    private async Task<bool> IsNodeNotReadyAsync(string nodeName, CancellationToken ct)
-    {
-        var node = await kubernetesClient.GetAsync<V1Node>(nodeName, null, ct);
-        return node != null && !IsNodeReady(node);
     }
 
     internal static bool IsNodeReady(V1Node node)

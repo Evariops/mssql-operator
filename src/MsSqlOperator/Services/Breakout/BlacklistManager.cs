@@ -25,10 +25,7 @@ public class BlacklistManager(
     private const string DataKey = "blacklisted-nodes";
 
     public async Task<IReadOnlyDictionary<string, DateTime>> GetBlacklistedNodesAsync(CancellationToken ct)
-    {
-        var cm = await GetOrCreateConfigMapAsync(ct);
-        return ParseBlacklist(cm);
-    }
+        => ParseBlacklist(await ReadConfigMapAsync(ct));
 
     public async Task AddNodeAsync(string nodeName, CancellationToken ct)
     {
@@ -51,21 +48,28 @@ public class BlacklistManager(
 
     /// <summary>
     /// Read-modify-write of the blacklist ConfigMap with 409 retry: on a concurrent
-    /// write the object is re-read and the mutation re-applied. Returns whether the mutation
-    /// actually changed the data (false = no-op, nothing written).
+    /// write the object is re-read and the mutation re-applied. The first node creates the ConfigMap,
+    /// with its entry; a read never does. Returns whether the mutation actually changed the data
+    /// (false = no-op, nothing written).
     /// </summary>
     private async Task<bool> MutateAsync(Func<Dictionary<string, DateTime>, bool> mutate, CancellationToken ct)
     {
         for (var attempt = 0; ; attempt++)
         {
-            var cm = await GetOrCreateConfigMapAsync(ct);
+            var cm = await ReadConfigMapAsync(ct);
             var nodes = ParseBlacklist(cm);
             if (!mutate(nodes))
                 return false;
 
             try
             {
-                await UpdateConfigMapAsync(cm, nodes, ct);
+                if (cm is null)
+                    await kubernetesClient.CreateAsync(NewConfigMap(nodes), ct);
+                else
+                {
+                    (cm.Data ??= new Dictionary<string, string>())[DataKey] = Format(nodes);
+                    await kubernetesClient.UpdateAsync(cm, ct);
+                }
                 return true;
             }
             catch (k8s.Autorest.HttpOperationException e)
@@ -82,39 +86,26 @@ public class BlacklistManager(
         return nodes.ContainsKey(nodeName);
     }
 
-    private async Task<V1ConfigMap> GetOrCreateConfigMapAsync(CancellationToken ct)
+    private Task<V1ConfigMap?> ReadConfigMapAsync(CancellationToken ct)
+        => kubernetesClient.GetAsync<V1ConfigMap>(options.Value.BlacklistConfigMapName, options.Value.BlacklistConfigMapNamespace, ct);
+
+    private V1ConfigMap NewConfigMap(Dictionary<string, DateTime> nodes) => new()
     {
-        var opts = options.Value;
-        var existing = await kubernetesClient.GetAsync<V1ConfigMap>(opts.BlacklistConfigMapName, opts.BlacklistConfigMapNamespace, ct);
-
-        if (existing != null)
-            return existing;
-
-        var cm = new V1ConfigMap
+        Metadata = new V1ObjectMeta
         {
-            Metadata = new V1ObjectMeta
-            {
-                Name = opts.BlacklistConfigMapName,
-                NamespaceProperty = opts.BlacklistConfigMapNamespace
-            },
-            Data = new Dictionary<string, string> { [DataKey] = "" }
-        };
+            Name = options.Value.BlacklistConfigMapName,
+            NamespaceProperty = options.Value.BlacklistConfigMapNamespace
+        },
+        Data = new Dictionary<string, string> { [DataKey] = Format(nodes) }
+    };
 
-        return await kubernetesClient.CreateAsync(cm, ct);
-    }
+    private static string Format(Dictionary<string, DateTime> nodes)
+        => string.Join("\n", nodes.Select(kv => $"{kv.Key}: \"{kv.Value:O}\""));
 
-    private async Task UpdateConfigMapAsync(V1ConfigMap cm, Dictionary<string, DateTime> nodes, CancellationToken ct)
-    {
-        var lines = nodes.Select(kv => $"{kv.Key}: \"{kv.Value:O}\"");
-        cm.Data ??= new Dictionary<string, string>();
-        cm.Data[DataKey] = string.Join("\n", lines);
-        await kubernetesClient.UpdateAsync(cm, ct);
-    }
-
-    private static Dictionary<string, DateTime> ParseBlacklist(V1ConfigMap cm)
+    private static Dictionary<string, DateTime> ParseBlacklist(V1ConfigMap? cm)
     {
         var result = new Dictionary<string, DateTime>();
-        if (cm.Data == null || !cm.Data.TryGetValue(DataKey, out var raw) || string.IsNullOrWhiteSpace(raw))
+        if (cm?.Data == null || !cm.Data.TryGetValue(DataKey, out var raw) || string.IsNullOrWhiteSpace(raw))
             return result;
 
         foreach (var line in raw.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))

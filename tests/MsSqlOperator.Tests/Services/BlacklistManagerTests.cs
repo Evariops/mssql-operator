@@ -51,15 +51,43 @@ public class BlacklistManagerTests
     }
 
     [Fact]
-    public async Task AddNode_CreatesConfigMapIfNotExists()
+    public async Task Read_WithoutConfigMap_IsEmpty_AndCreatesNothing()
     {
-        _k8sClient.SetGet<V1ConfigMap>("mssql-failover-blacklist", "default", null);
-        _k8sClient.SetCreateReturn(ConfigMap(""));
+        Assert.Empty(await _manager.GetBlacklistedNodesAsync(CancellationToken.None));
+        await _manager.RemoveNodeAsync("node-1", CancellationToken.None);
+
+        Assert.Empty(_k8sClient.Created<V1ConfigMap>());
+        Assert.Empty(_k8sClient.Updated<V1ConfigMap>());
+    }
+
+    [Fact]
+    public async Task FirstNode_CreatesTheConfigMapWithItsEntry_InOneWrite()
+    {
+        await _manager.AddNodeAsync("node-1", CancellationToken.None);
+
+        var created = Assert.Single(_k8sClient.Created<V1ConfigMap>());
+        Assert.Contains("node-1", created.Data["blacklisted-nodes"]);
+        Assert.Empty(_k8sClient.Updated<V1ConfigMap>());
+    }
+
+    [Fact]
+    public async Task FirstNode_CreatedByAnotherWriterMeanwhile_IsAddedToItsEntries()
+    {
+        _k8sClient.CreateFailure = e =>
+        {
+            _k8sClient.CreateFailure = null;
+            _k8sClient.SetGet("mssql-failover-blacklist", "default", ConfigMap("node-9: \"2026-05-10T14:30:00.0000000Z\""));
+            return new k8s.Autorest.HttpOperationException("AlreadyExists")
+            {
+                Response = new k8s.Autorest.HttpResponseMessageWrapper(new HttpResponseMessage(System.Net.HttpStatusCode.Conflict), ""),
+            };
+        };
 
         await _manager.AddNodeAsync("node-1", CancellationToken.None);
 
-        Assert.Single(_k8sClient.Created<V1ConfigMap>());
-        Assert.Single(_k8sClient.Updated<V1ConfigMap>());
+        var updated = Assert.Single(_k8sClient.Updated<V1ConfigMap>());
+        Assert.Contains("node-9", updated.Data["blacklisted-nodes"]);
+        Assert.Contains("node-1", updated.Data["blacklisted-nodes"]);
     }
 
     [Fact]
