@@ -332,6 +332,8 @@ builder.Services.AddOpenTelemetry()
     });
 
 // Readiness reflects real API-server connectivity; liveness stays a plain process probe.
+// One instance: the check remembers the last answer of the API server from one probe to the next.
+builder.Services.AddSingleton<MsSqlOperator.Services.Health.ApiServerHealthCheck>();
 var health = builder.Services.AddHealthChecks()
     .AddCheck<MsSqlOperator.Services.Health.ApiServerHealthCheck>("kubernetes-api", tags: ["ready"]);
 // A runtime with work waiting and nothing dequeued for too long fails liveness.

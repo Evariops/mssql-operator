@@ -83,7 +83,7 @@ A short window remains between the actual expiry of the Lease and the moment the
 
 A reconcile that never ends holds a worker forever, and for an AG that would mean nobody monitors the primary any more. Each kind therefore has a reconcile timeout, defined in [`OperatorOptions`](../../src/MsSqlOperator/Operator/Registration/OperatorOptions.cs): 10 minutes by default, 2 minutes for `SqlAvailabilityGroup`, whose reconcile is also its health check, and 4 hours for `SqlAvailabilityGroupDatabase`, which follows long initialization backups.
 
-The liveness probe `/healthz` fails when a kind has work waiting longer than any healthy reconcile could take (three resync intervals, or twice the timeout), which means its workers are stuck and only a restart can free them. The readiness probe `/readyz` checks the API server and the owned-resource watches; a watch that stays silent for more than twice its rotation interval makes the pod NotReady.
+The liveness probe `/healthz` fails when a kind has work waiting longer than any healthy reconcile could take (three resync intervals, or twice the timeout), which means its workers are stuck and only a restart can free them. The readiness probe `/readyz` checks the API server, which must have answered in the last 60 seconds, and the owned-resource watches; a watch that stays silent for more than twice its rotation interval makes the pod NotReady.
 
 ## Sequence of an AG reconcile
 
