@@ -17,7 +17,7 @@ public class AgFailoverOrchestratorTests
     private readonly FakeReplicaFencer _fencer = new();
     private readonly FakeEventPublisher _eventPublisher = new();
     private readonly OperatorMetrics _metrics = new();
-    private readonly FakeTimeProvider _time = new();
+    private readonly FakeTimeProvider _time = new() { SkipDelays = true };
     private readonly AgFailoverOrchestrator _sut;
 
     public AgFailoverOrchestratorTests()
@@ -494,17 +494,21 @@ public class AgFailoverOrchestratorTests
         var ag = CreateAg(allowDataLoss: true);
         var health = Health(null, Lost("ag-1"));
         OldPrimaryUnreachable();
-        _fencer.Sequence.Enqueue(MsSqlOperator.Services.Breakout.FenceResult.Pending("graceful deletion requested"));
-        _fencer.Result = FakeReplicaFencer.Confirmed;
+        _agManager.LocalReplicaRole = "SECONDARY";
+        _fencer.Result = MsSqlOperator.Services.Breakout.FenceResult.Pending("graceful deletion requested");
 
         await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
         ElapseUnreachableWindow();
+        var before = _time.GetUtcNow();
         var first = await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
 
         Assert.Equal(FailoverOutcome.FencingInProgress, first);
         Assert.Equal("ag-1", ag.Status!.Fencing!.Target);
         Assert.Empty(_agManager.ForceFailoverCalls);
+        // Longer than the 10 s grace period, far from the 2-minute budget of a pass.
+        Assert.InRange(_time.GetUtcNow() - before, TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(20));
 
+        _fencer.Result = FakeReplicaFencer.Confirmed;
         var second = await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
 
         Assert.Equal(FailoverOutcome.ForcedFailover, second);
@@ -534,15 +538,19 @@ public class AgFailoverOrchestratorTests
         Assert.Null(ag.Status!.Fencing);
     }
 
-    [Fact]
-    public async Task UnreachableOldPrimary_GracefulDeletionFollowedWithinThePass_PromotesAsSoonAsThePodIsGone()
+    [Theory]
+    [InlineData(MsSqlOperator.Services.Breakout.ReplicaFencer.GracefulDeletionStage)]
+    // The detachment was only read again on the next pass, 1 s of requeue and a whole health read later.
+    [InlineData(MsSqlOperator.Services.Breakout.ReplicaFencer.StorageDetachStage)]
+    public async Task UnreachableOldPrimary_FencingFollowedWithinThePass_PromotesAsSoonAsItIsIsolated(string stage)
     {
         // The pod left at the end of its grace period, but the next pass saw it 10 s
         // later — after its recreated instance had come back as PRIMARY, before the promotion.
         var ag = CreateAg(allowDataLoss: true);
         var health = Health(null, Lost("ag-1"));
         OldPrimaryUnreachable();
-        _fencer.PendingStage = MsSqlOperator.Services.Breakout.ReplicaFencer.GracefulDeletionStage;
+        _agManager.LocalReplicaRole = "SECONDARY";
+        _fencer.PendingStage = stage;
         _fencer.Sequence.Enqueue(MsSqlOperator.Services.Breakout.FenceResult.Pending("graceful deletion requested"));
         _fencer.Sequence.Enqueue(MsSqlOperator.Services.Breakout.FenceResult.Pending("waiting for the kubelet"));
         _fencer.Result = FakeReplicaFencer.Confirmed;
@@ -554,6 +562,106 @@ public class AgFailoverOrchestratorTests
         Assert.Equal(FailoverOutcome.ForcedFailover, outcome);
         Assert.Equal(3, _fencer.FenceCalls.Count);
         Assert.Equal("ag-1", ag.Status!.PrimaryReplica);
+    }
+
+    [Fact]
+    public async Task ASurvivorPromotedDuringTheFencing_IsNotPromotedOver()
+    {
+        // The health report dates from before the wait for the fencing.
+        var ag = CreateAg(allowDataLoss: true);
+        var health = Health(null, Lost("ag-1"), Lost("ag-2"));
+        OldPrimaryUnreachable();
+        _agManager.RoleResolver = c => c.DataSource.StartsWith("ag-2", StringComparison.Ordinal) ? "PRIMARY" : "SECONDARY";
+        _fencer.Sequence.Enqueue(MsSqlOperator.Services.Breakout.FenceResult.Pending("waiting for the kubelet"));
+        _fencer.Result = FakeReplicaFencer.Confirmed;
+
+        await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
+        ElapseUnreachableWindow();
+        var outcome = await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
+
+        Assert.Equal(FailoverOutcome.NoAction, outcome);
+        Assert.Empty(_agManager.ForceFailoverCalls);
+        Assert.Contains(_eventPublisher.Calls, c => c.Reason == "FailoverCancelled" && c.Message.Contains("ag-2 became the primary"));
+    }
+
+    [Fact]
+    public async Task UnreachableOldPrimary_IsDeroutedBeforeItsDemotionIsTried_ForOneSecondAtMost()
+    {
+        // It kept its writer label for the 3 s of a connection that had just timed out in the same pass.
+        var ag = CreateAg(allowDataLoss: true);
+        var health = Health(null, Lost("ag-1"));
+        _fencer.Result = FakeReplicaFencer.Confirmed;
+        await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
+        ElapseUnreachableWindow();
+        var probe = _connFactory.Hold(nameof(FakeSqlConnectionFactory.CreateProbeConnectionAsync));
+
+        var failover = _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
+        await probe.WaitForAsync(1);
+
+        Assert.Contains(_agPodManager.RoleLabelCalls, c => c == ("ag-0", "resolving"));
+        Assert.Contains(_agPodManager.ReadabilityCalls, c => c.Pod == "ag-0" && c.ListenerReady == "none");
+        Assert.Empty(_fencer.FenceCalls);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        while (_fencer.FenceCalls.Count == 0 && !failover.IsCompleted)
+            await Task.Yield();
+        probe.Open();
+        Assert.Equal(FailoverOutcome.ForcedFailover, await failover);
+    }
+
+    [Theory]
+    [InlineData(4, 4)]    // the secondaries lost it 4 s after the operator
+    [InlineData(300, 10)] // cut from the operator for minutes, then from its secondaries: 10 s at most
+    public async Task TimeTheSecondariesStillSawThePrimary_CountsInTheWindow_TenSecondsAtMost(int silentFor, int credit)
+    {
+        var ag = CreateAg();
+        ag.Status!.PrimaryUnreachableFromOperatorSince = _time.GetUtcNow().UtcDateTime.AddSeconds(-silentFor);
+        ag.Spec.Failover!.PrimaryUnreachableThreshold = 3;
+
+        await _sut.ReconcileFailoverAsync(ag, "pw", Health(null, Lost("ag-1")), CancellationToken.None);
+
+        Assert.Equal(_time.GetUtcNow().UtcDateTime.AddSeconds(-credit), ag.Status.PrimaryUnreachableSince);
+        Assert.Null(ag.Status.PrimaryUnreachableFromOperatorSince);
+    }
+
+    [Fact]
+    public async Task TheCredit_NeverLeavesLessThanTwentySecondsToWait()
+    {
+        // A window of 24 s: only 4 s of the silence count.
+        var ag = CreateAg();
+        ag.Status!.PrimaryUnreachableFromOperatorSince = _time.GetUtcNow().UtcDateTime.AddSeconds(-10);
+        ag.Spec.Failover!.PrimaryUnreachableThreshold = 3;
+        ag.Spec.Failover.HealthCheckIntervalSeconds = 8;
+
+        await _sut.ReconcileFailoverAsync(ag, "pw", Health(null, Lost("ag-1")), CancellationToken.None);
+
+        Assert.Equal(_time.GetUtcNow().UtcDateTime.AddSeconds(-4), ag.Status.PrimaryUnreachableSince);
+    }
+
+    [Theory]
+    [InlineData(1, 0, 10)]   // first miss, 30 s left and two passes to go: the interval
+    [InlineData(1, 10, 7)]   // 10 s credited: spread over the 20 s left, 3 s of probe each
+    [InlineData(2, 26, 1)]   // the last pass ends with the window, not one interval later
+    [InlineData(2, 15, 10)]
+    [InlineData(2, 31, 1)]   // window over, a pass missing
+    [InlineData(3, 29, 1)]   // passes done, window not over
+    [InlineData(3, 31, 10)]  // decided: a failover that waits for a human is not looked at every second
+    public void NextPassWithoutPrimary_EndsWithTheWindow(int count, int elapsed, int expected)
+    {
+        var now = new DateTime(2026, 7, 12, 12, 0, 0, DateTimeKind.Utc);
+        var status = new SqlAvailabilityGroupStatus { PrimaryUnreachableCount = count, PrimaryUnreachableSince = now.AddSeconds(-elapsed) };
+
+        Assert.Equal(TimeSpan.FromSeconds(expected), AgFailoverOrchestrator.NextPassWithoutPrimary(new AgFailoverSpec(), status, now));
+    }
+
+    [Theory]
+    [InlineData(5, 2)]
+    [InlineData(45, 10)] // the secondaries still see it: a problem of the operator, nothing to hurry for
+    public void NextPass_WhileTheSecondariesStillSeeThePrimary(int since, int expected)
+    {
+        var now = new DateTime(2026, 7, 12, 12, 0, 0, DateTimeKind.Utc);
+        var status = new SqlAvailabilityGroupStatus { PrimaryUnreachableFromOperatorSince = now.AddSeconds(-since) };
+
+        Assert.Equal(TimeSpan.FromSeconds(expected), AgFailoverOrchestrator.NextPassWithoutPrimary(new AgFailoverSpec(), status, now));
     }
 
     [Fact]
@@ -768,11 +876,12 @@ public class AgFailoverOrchestratorTests
         var health = Health("ag-0", Replica("ag-0", "PRIMARY", true), Replica("ag-1", "SECONDARY", ready: true));
         _agManager.RoleResolver = c => c.DataSource.StartsWith("ag-0", StringComparison.Ordinal) ? "PRIMARY" : "SECONDARY";
         _agManager.PromotionHiddenForChecks = 2;
-        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var before = _time.GetUtcNow();
 
         Assert.Equal(FailoverOutcome.PlannedFailover, await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None));
 
-        Assert.InRange(watch.Elapsed, TimeSpan.FromMilliseconds(350), TimeSpan.FromSeconds(1.5));
+        // Two checks 200 ms apart, then the two reads that find no secondary to resume.
+        Assert.Equal(TimeSpan.FromMilliseconds(2 * 200 + 500), _time.GetUtcNow() - before);
         Assert.Equal(0, _agManager.PromotionHiddenForChecks);
     }
 
@@ -921,7 +1030,8 @@ public class AgFailoverOrchestratorTests
         // On turing, the secondary had not reconnected to the new primary when the resume was tried,
         // right after the promotion; the database controller resumed it 12 s later.
         var (ag, health) = PlannedToAg1();
-        _agManager.DatabaseStates = [new("app", "ag-2", "SECONDARY", "NOT SYNCHRONIZING", false, 0, 0, IsSuspended: true)];
+        health = health with { ReachableReplicas = ["ag-0", "ag-1", "ag-2"] };
+        _agManager.DatabaseStatesResolver = _ => _agManager.ResumeDataMovementCalls.Count == 0 ? [Ag2(suspended: true)] : [Ag2(suspended: false)];
         var asked = 0;
         _agManager.ConnectedToPrimaryResolver = c => !c.DataSource.StartsWith("ag-2", StringComparison.Ordinal) || ++asked > 1;
 
@@ -930,6 +1040,81 @@ public class AgFailoverOrchestratorTests
         Assert.Equal(FailoverOutcome.PlannedFailover, outcome);
         Assert.Single(_agManager.ResumeDataMovementCalls, d => d == "app");
         Assert.Contains("DataMovementResumedAfterFailover", _eventPublisher.Reasons);
+    }
+
+    private static AgDatabaseStateInfo Ag2(bool suspended) => suspended
+        ? new("app", "ag-2", "SECONDARY", "NOT SYNCHRONIZING", false, 0, 0, IsSuspended: true)
+        : new("app", "ag-2", "SECONDARY", "SYNCHRONIZED", true, 0, 0);
+
+    [Fact]
+    public async Task AfterALosslessPromotion_ASurvivorTheEngineSuspendsAgain_IsResumedAgain()
+    {
+        // The first RESUME opens the session with the new primary, and the engine suspends the database
+        // itself right after: until the next pass of the database, 22 s, no commit went through.
+        var (ag, health) = PlannedToAg1();
+        health = health with { ReachableReplicas = ["ag-0", "ag-1", "ag-2"], RequiredSynchronizedSecondaries = 1 };
+        _agManager.DatabaseStatesResolver = _ => [Ag2(suspended: _agManager.ResumeDataMovementCalls.Count < 2)];
+        var delays = new List<double>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, l) =>
+        {
+            if (instrument.Meter == _metrics.Meter && instrument.Name == "mssqloperator.ag.failover.commit_delay") l.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<double>((_, value, _, _) => delays.Add(value));
+        listener.Start();
+
+        await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
+
+        Assert.Equal(["app", "app"], _agManager.ResumeDataMovementCalls);
+        // The whole cycle once: the role, SUSPEND, RESUME; then RESUME alone.
+        Assert.Single(_agManager.SuspendDataMovementCalls);
+        Assert.Equal(1.0, Assert.Single(delays), precision: 3);
+    }
+
+    [Fact]
+    public async Task AfterAPromotionWithDataLoss_NothingIsResumed()
+    {
+        // RESUME on a divergent secondary destroys the commits only it holds.
+        var ag = CreateAg(annotations: new Dictionary<string, string> { [AgFailoverOrchestrator.ForceFailoverToAnnotation] = "ag-1" });
+        var health = Health("ag-0", Replica("ag-0", "PRIMARY", true), Replica("ag-1", "SECONDARY", true), Replica("ag-2", "SECONDARY", true));
+        _agManager.RoleResolver = c => c.DataSource.StartsWith("ag-0", StringComparison.Ordinal) ? "PRIMARY" : "SECONDARY";
+        _agManager.DatabaseStates = [Ag2(suspended: true)];
+
+        Assert.Equal(FailoverOutcome.ForcedFailover, await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None));
+
+        Assert.Empty(_agManager.ResumeDataMovementCalls);
+    }
+
+    [Fact]
+    public async Task AfterAPromotion_TheOldPrimaryAndTheOtherSecondariesRejoinTogether()
+    {
+        // One after the other, a refusal of the first (41104 right after OFFLINE) held back the others,
+        // and with them the first commit of the new primary.
+        var (ag, health) = PlannedToAg1();
+        health = health with { ReachableReplicas = ["ag-0", "ag-1", "ag-2"] };
+        var role = _agManager.Hold(nameof(FakeSqlAgManager.SetSecondaryRoleAsync));
+
+        var failover = _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
+        await role.WaitForAsync(2);
+        role.Open();
+
+        Assert.Equal(FailoverOutcome.PlannedFailover, await failover);
+        Assert.Contains(_agManager.SetSecondaryHosts, h => h.StartsWith("ag-0.", StringComparison.Ordinal));
+        Assert.Contains(_agManager.SetSecondaryHosts, h => h.StartsWith("ag-2.", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PlannedFailover_WritesArePaused_ForTwoLabelPatches()
+    {
+        // The labels moved in two patches each, read before being written: the listener had no target
+        // until the second one.
+        var (ag, health) = PlannedToAg1();
+
+        await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
+
+        Assert.Equal([["ag-0", "resolving", false, false, "none"], ["ag-1", "primary", false, false, "writer"]],
+            _agPodManager.ArgsFor(nameof(FakeAgPodManager.SetRoutingAsync)));
+        Assert.Equal(2, _agPodManager.Journal.RoundTrips);
     }
 
     [Fact]
@@ -1477,8 +1662,15 @@ public class AgFailoverOrchestratorTests
         ag.Status = new SqlAvailabilityGroupStatus { PrimaryReplica = "ag-1" };
         var health = Health("ag-1", Replica("ag-1", "PRIMARY", true), Replica("ag-0", "SECONDARY", true));
         health = health with { ResolvingReplicaPods = ["ag-0"] };
-        _agManager.SetSecondaryFailures = 5;
+        _agManager.SetSecondaryFailures = 4;
 
+        // One attempt per pass, none waited for: the pass goes on to the rest of the AG.
+        for (var pass = 1; pass <= 3; pass++)
+        {
+            await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
+            Assert.Equal(pass, _agManager.SetSecondaryHosts.Count);
+            Assert.Empty(_agManager.EndpointRestartHosts);
+        }
         await _sut.ReconcileFailoverAsync(ag, "pw", health, CancellationToken.None);
 
         Assert.Single(_agManager.EndpointRestartHosts, h => h.StartsWith("ag-0.", StringComparison.Ordinal));

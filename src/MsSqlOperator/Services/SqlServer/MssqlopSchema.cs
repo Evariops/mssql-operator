@@ -131,6 +131,9 @@ public interface IEpochStamper
     /// <paramref name="scope"/>; returns the stamp found before (0 when none).</summary>
     Task<long> RunAsync(SqlConnection connection, string scope, long epoch, string leader, bool enforce,
         Func<CancellationToken, Task> command, CancellationToken ct);
+
+    /// <summary>Makes sure the server has what <see cref="RunAsync"/> needs, ahead of it.</summary>
+    Task PrepareAsync(SqlConnection connection, CancellationToken ct) => Task.CompletedTask;
 }
 
 public sealed class SqlEpochStamper : IEpochStamper
@@ -138,6 +141,8 @@ public sealed class SqlEpochStamper : IEpochStamper
     public const int ApplockErrorNumber = 51001;
 
     private readonly SchemaReadiness _schema = new();
+
+    public Task PrepareAsync(SqlConnection connection, CancellationToken ct) => _schema.EnsureAsync(connection, ct);
 
     public async Task<long> RunAsync(SqlConnection connection, string scope, long epoch, string leader, bool enforce,
         Func<CancellationToken, Task> command, CancellationToken ct)

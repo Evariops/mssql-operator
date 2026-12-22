@@ -293,6 +293,10 @@ public interface ISqlAgManager
     Task<string?> GetProductVersionAsync(Microsoft.Data.SqlClient.SqlConnection connection, CancellationToken ct = default);
     Task<List<AgReplicaStateInfo>> GetReplicaStatesAsync(Microsoft.Data.SqlClient.SqlConnection connection, string agName, CancellationToken ct = default);
 
+    /// <summary>The last hardened LSN of each database of the AG on this replica itself.</summary>
+    Task<List<AgDatabaseStateInfo>> GetLocalLogPositionsAsync(Microsoft.Data.SqlClient.SqlConnection connection, string agName, CancellationToken ct = default)
+        => GetDatabaseStatesAsync(connection, agName, ct);
+
     /// <summary>The state of one replica for a health pass, in one round trip. This default asks the
     /// questions one by one.</summary>
     async Task<ReplicaHealthRead> ReadReplicaHealthAsync(Microsoft.Data.SqlClient.SqlConnection connection, string agName, CancellationToken ct = default)

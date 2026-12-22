@@ -35,6 +35,19 @@ public interface IAgPodManager
         await SetReadabilityLabelsAsync(podName, ns, readable, readIntentReady, listenerReady, ct, readOnlyTarget);
     }
 
+    /// <summary>
+    /// The labels the services and the listener select on, written in one patch and without reading the
+    /// pod first: for a failover, where the writer label moves while the writes are paused. The
+    /// read-write listener needs both <c>ag-role</c> and <c>listener-ready</c>: set one after the other,
+    /// it had no endpoint in between. A pod that does not exist is skipped.
+    /// </summary>
+    async Task SetRoutingAsync(string podName, string ns, string agName, string role, bool readable, bool readIntentReady,
+        string listenerReady, CancellationToken ct = default)
+    {
+        await SetPodRoleLabelAsync(podName, ns, agName, role, ct);
+        await SetReadabilityLabelsAsync(podName, ns, readable, readIntentReady, listenerReady, ct);
+    }
+
     // Fencing lives in IReplicaFencer. The former FenceByDeletePodAsync here
     // force-deleted the Pod object with gracePeriod=0 and reported "fenced" as soon as the object
     // left etcd — which, on a partitioned node, proves nothing: the kubelet is exactly the component
@@ -94,6 +107,27 @@ public class AgPodManager(
             ["mssql-operator.evariops.com/listener-ready"] = listenerReady,
             [ReadOnlyTargetLabel] = readOnlyTarget ?? readIntentReady ? "true" : "false",
         }, ct);
+
+    public async Task SetRoutingAsync(string podName, string ns, string agName, string role, bool readable, bool readIntentReady,
+        string listenerReady, CancellationToken ct = default)
+    {
+        try
+        {
+            await kubernetesClient.PatchPodLabelsAsync(podName, ns, new Dictionary<string, string>
+            {
+                ["mssql-operator.evariops.com/ag-role"] = role,
+                ["mssql-operator.evariops.com/ag"] = agName,
+                ["mssql-operator.evariops.com/readable"] = readable ? "true" : "false",
+                ["mssql-operator.evariops.com/read-intent-ready"] = readIntentReady ? "true" : "false",
+                ["mssql-operator.evariops.com/listener-ready"] = listenerReady,
+                [ReadOnlyTargetLabel] = readIntentReady ? "true" : "false",
+            }, ct);
+        }
+        catch (k8s.Autorest.HttpOperationException ex) when (ex.Response.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            logger.LogDebug("Pod {Pod} does not exist: no routing label to set", podName);
+        }
+    }
 
     /// <summary>The read-only listener selects the pods carrying it: read-intent-ready
     /// secondaries, or the primary when none is and the listener falls back to it.</summary>

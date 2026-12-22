@@ -46,6 +46,16 @@ public sealed class FakeAgPodManager : FakeBase, IAgPodManager
                             | SyncChanges(podName, syncState, failoverReady)
                             | ReadabilityChanges(podName, readable, readIntentReady, listenerReady, readOnlyTarget)));
 
+    /// <summary>One patch, sent without reading the pod.</summary>
+    public Task SetRoutingAsync(string podName, string ns, string agName, string role, bool readable, bool readIntentReady,
+        string listenerReady, CancellationToken ct = default)
+        => Reply([podName, role, readable, readIntentReady, listenerReady], () =>
+        {
+            RoleLabelCalls.Add((podName, role));
+            ReadabilityCalls.Add((podName, readable, readIntentReady, listenerReady));
+            ReadOnlyTargets[podName] = readIntentReady;
+        }, ct);
+
     public Task<bool> IsPodReadyAsync(string podName, string ns, CancellationToken ct = default)
         => Reply([podName], () => PodReady(podName), ct);
 

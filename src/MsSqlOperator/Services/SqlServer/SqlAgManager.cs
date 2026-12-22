@@ -941,6 +941,26 @@ public partial class SqlAgManager : ISqlAgManager
     public Task<List<AgDatabaseStateInfo>> GetDatabaseStatesAsync(SqlConnection connection, string agName, string database, CancellationToken ct = default)
         => ReadDatabaseStatesAsync(connection, agName, database, ct);
 
+    public async Task<List<AgDatabaseStateInfo>> GetLocalLogPositionsAsync(SqlConnection connection, string agName, CancellationToken ct = default)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT d.name, ar.replica_server_name, drs.last_hardened_lsn
+            FROM sys.dm_hadr_database_replica_states drs
+            JOIN sys.databases d ON d.database_id = drs.database_id
+            JOIN sys.availability_groups ag ON ag.group_id = drs.group_id
+            JOIN sys.availability_replicas ar ON ar.replica_id = drs.replica_id
+            WHERE ag.name = @name AND drs.is_local = 1
+            """;
+        cmd.Parameters.Add("@name", System.Data.SqlDbType.NVarChar, 128).Value = agName;
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var positions = new List<AgDatabaseStateInfo>();
+        while (await reader.ReadAsync(ct))
+            positions.Add(new AgDatabaseStateInfo(reader.GetString(0), reader.GetString(1), "UNKNOWN", "UNKNOWN", false, 0, 0,
+                LastHardenedLsn: reader.IsDBNull(2) ? null : reader.GetDecimal(2)));
+        return positions;
+    }
+
     /// <summary>One row per database and replica of an AG, read by <see cref="ReadDatabaseStatesAsync(SqlDataReader, CancellationToken)"/>.</summary>
     private const string DatabaseStatesQuery = """
         SELECT

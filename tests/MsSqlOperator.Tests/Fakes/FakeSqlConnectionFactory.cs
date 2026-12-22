@@ -46,6 +46,8 @@ public sealed class FakeSqlConnectionFactory : FakeBase, ISqlConnectionFactory
         => ConnectAsync(host, port, password, database, "sa", SqlProfile.Probe, caller,
             () => ProbeCalls.Add((host, hostNameInCertificate)), ct);
 
+    /// <summary>A connection costs what it does in the real factory on an empty pool: the open, then one
+    /// batch that sets the session and checks that the server answers.</summary>
     private async Task<SqlConnection> ConnectAsync(string host, int port, string password, string database, string user,
         SqlProfile profile, string caller, Action? record, CancellationToken ct,
         [CallerMemberName] string method = "")
@@ -56,15 +58,9 @@ public sealed class FakeSqlConnectionFactory : FakeBase, ISqlConnectionFactory
             Calls.Add((host, port, password, database, user, profile, component));
             record?.Invoke();
             return profile == SqlProfile.Probe && ProbeHangs(host) ? null : ConnectionForHost(host);
-        }, ct, RoundTrips(profile), method);
+        }, ct, roundTrips: 2, method);
         return connection ?? await new TaskCompletionSource<SqlConnection>().Task;
     }
-
-    /// <summary>What a connection costs in the real factory: the open, then the <c>SELECT 1</c> of a
-    /// probe or the batch of session settings of the profile, each in its own round trip.</summary>
-    private static int RoundTrips(SqlProfile profile)
-        => 1 + (profile == SqlProfile.Probe ? 1 : 0)
-             + (SqlProfileSettings.For(profile, new SqlConnectionOptions()).SessionBatch is null ? 0 : 1);
 
     public string BuildConnectionString(string host, int port, string password,
         string database = "master", string? applicationIntent = null, string user = "sa", string? component = null)
