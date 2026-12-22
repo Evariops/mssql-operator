@@ -46,7 +46,7 @@ public class SqlStoredProcedureController(
 
         var ns = entity.Metadata.NamespaceProperty;
         var name = entity.Metadata.Name;
-        var resolvedTargets = await targetResolver.ResolveAsync(entity.Spec.Target, ns, ct);
+        var resolvedTargets = await targetResolver.ResolveWatchedAsync(entity.Spec.Target, ns, ct);
 
         entity.Status ??= new SqlStoredProcedureStatus();
 

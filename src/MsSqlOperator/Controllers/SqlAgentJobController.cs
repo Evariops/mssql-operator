@@ -46,7 +46,7 @@ public class SqlAgentJobController(
             return await SaveAsync(entity, ct);
         }
 
-        var resolvedTargets = await targetResolver.ResolveAsync(entity.Spec.Target, ns, ct);
+        var resolvedTargets = await targetResolver.ResolveWatchedAsync(entity.Spec.Target, ns, ct);
         if (resolvedTargets.Count == 0)
         {
             Finish(entity, "Pending", "False", "NoMatch", "No targets matched the selector", 0, 0);

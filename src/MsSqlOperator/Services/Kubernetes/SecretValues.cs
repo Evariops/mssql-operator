@@ -13,11 +13,10 @@ namespace MsSqlOperator.Services.Kubernetes;
 /// </summary>
 public static class SecretValues
 {
-    public static async Task<string?> TryGetAsync(IKubernetesClient client, SecretReference? secretRef, string ns, CancellationToken ct)
-    {
-        if (secretRef == null) return null;
-        var secret = await client.GetAsync<V1Secret>(secretRef.Name, ns, ct);
-        if (secret?.Data == null) return null;
-        return secret.Data.TryGetValue(secretRef.Key, out var bytes) ? Encoding.UTF8.GetString(bytes) : null;
-    }
+    public static Task<string?> TryGetAsync(IKubernetesClient client, SecretReference? secretRef, string ns, CancellationToken ct)
+        => secretRef is null ? Task.FromResult<string?>(null) : TryGetAsync(client.GetAsync<V1Secret>(secretRef.Name, ns, ct), secretRef);
+
+    /// <summary>The same, on a Secret that several references of one call share.</summary>
+    public static async Task<string?> TryGetAsync(Task<V1Secret?> read, SecretReference secretRef)
+        => (await read)?.Data is { } data && data.TryGetValue(secretRef.Key, out var bytes) ? Encoding.UTF8.GetString(bytes) : null;
 }

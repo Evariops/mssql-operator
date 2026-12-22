@@ -83,6 +83,8 @@ public static class TargetConnections
     /// <paramref name="action"/> on every server of the target, opened in parallel
     /// (<see cref="OpenEveryServerPartialAsync"/>). A server that cannot be reached, or where the
     /// action fails, is returned with its error; the others are done. The connections are disposed.
+    /// The action runs on one server after the other: callers gather what they find in plain
+    /// collections.
     /// </summary>
     public static async Task<List<(string Server, string Error)>> ForEveryServerAsync(ResolvedTarget target,
         ISqlConnectionFactory connectionFactory, IKubernetesClient kubernetesClient,
@@ -109,30 +111,6 @@ public static class TargetConnections
                 await connection.DisposeAsync();
         }
         return failed;
-    }
-
-    /// <summary>One connection per server (<see cref="EveryServerAsync"/>). The caller disposes them.</summary>
-    public static async Task<List<(SqlConnection Connection, string? ReplicaName)>> OpenEveryServerAsync(ResolvedTarget target,
-        ISqlConnectionFactory connectionFactory, IKubernetesClient kubernetesClient, CancellationToken ct)
-    {
-        var results = new List<(SqlConnection, string?)>();
-        try
-        {
-            foreach (var (host, port, replicaName) in await EveryServerAsync(target, kubernetesClient, ct))
-            {
-                var conn = await connectionFactory.OpenAsync(host, port, target.SaPassword, SqlProfile.Ddl, "master", ct);
-                results.Add((conn, replicaName));
-            }
-        }
-        catch
-        {
-            // Failing on replica N must not leak the N-1 connections already opened.
-            foreach (var (conn, _) in results)
-                await conn.DisposeAsync();
-            throw;
-        }
-
-        return results;
     }
 
     /// <summary>The annotations of the target's CR, read fresh — the opt-ins they carry
