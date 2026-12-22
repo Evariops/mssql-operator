@@ -287,7 +287,7 @@ A healthy AG keeps serving without the operator. Without it, failovers and repai
 
 ### Leader lost during a failover
 
-The failover intent and the fencing stage are persisted before their first effect. The next leader, elected about 15 seconds later, reads them and completes the operation. In the campaign, the primary was frozen and the operator leader deleted during the fencing: there was exactly one promotion and no data loss, with 117.7 seconds without writes.
+The failover intent and the fencing stage are persisted before their first effect. The next leader, elected about 2 seconds later when the former one stopped cleanly and released the Lease, and after the Lease expires (30 seconds) when it did not, reads them and completes the operation. In the campaign, the primary was frozen and the operator leader deleted during the fencing: there was exactly one promotion and no data loss, with 117.7 seconds without writes.
 
 ### Operator absent when the primary fails
 

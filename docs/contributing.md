@@ -13,7 +13,7 @@ dotnet format --verify-no-changes                            # also run by CI
 
 ## Test suites
 
-The unit tests in `tests/MsSqlOperator.Tests` run on every build. They cover the controllers and services against fakes that model the engine's behaviour (a backup starts the log chain, an `ADD DATABASE` without a chain fails), the validators, the CRD drift, and the decision core, simulated in virtual time on 200 seeds with injected partitions, crashes and pauses ([Decision core and simulation](architecture/safety.md#decision-core-and-simulation)). They also include governance tests that check that:
+The unit tests in `tests/MsSqlOperator.Tests` run on every build. They cover the controllers and services against fakes that model the engine's behaviour (a backup starts the log chain, an `ADD DATABASE` without a chain fails), the validators, the CRD drift, and the decision core, simulated in virtual time on 200 seeds with injected partitions and crashes ([Decision core and simulation](architecture/safety.md#decision-core-and-simulation)). They also include governance tests that check that:
 
 - every destructive call goes through the actuation gateway;
 - every resource's `automation` setting is read by the gateway;
