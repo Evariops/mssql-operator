@@ -237,6 +237,16 @@ webhooks:
         apiVersions: ["v1alpha1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["{{ $h.plural }}"]
+    # The validators check the spec, so an update that leaves it as it was has nothing to validate:
+    # finalizers, annotations, labels, a GitOps re-application. Most of them are the operator's own, and
+    # a failover no longer needs a webhook pod to answer before it can write its annotations. Every
+    # spec written is validated, whoever writes it: the operator is not exempt, because it copies
+    # user settings into the SqlAvailabilityGroupDatabase of a SqlDatabase.
+    matchConditions:
+      - name: spec-written
+        expression: >-
+          request.operation == "CREATE" || has(object.spec) != has(oldObject.spec)
+          || (has(object.spec) && object.spec != oldObject.spec)
 {{- end }}
 {{- $maintenance := .Values.operator.nodeMaintenance | default dict }}
 {{- if ne ($maintenance.mode | default "Shadow") "Off" }}

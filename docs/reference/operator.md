@@ -34,7 +34,7 @@ This page lists the main Helm values, the view API resources and the metrics. Al
 
 | Value | Default | Description |
 |---|---|---|
-| `webhook.enabled` | `true` | Validates every resource at `kubectl apply`. |
+| `webhook.enabled` | `true` | Validates every resource at `kubectl apply`. The API server does not call it for an update that leaves the spec as it was. |
 | `webhook.failurePolicy` | `Fail` | `Fail`: nothing can be created or changed while the operator is unreachable. `Ignore`: availability over validation. |
 | `webhook.certManager.enabled` | `false` | Uses cert-manager for the serving certificate, recommended with GitOps tools that render with `helm template`. Otherwise the chart generates a certificate and renews it 30 days before expiry. |
 | `viewApi.enabled` | `true` | Enables the view API. Requires `webhook.enabled`. |
