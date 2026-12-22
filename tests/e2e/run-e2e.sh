@@ -61,6 +61,21 @@ done
 PHASE=$(kubectl -n "$NS" get sqlinstance sql-e2e -o jsonpath='{.status.phase}' 2>/dev/null)
 [ "$PHASE" = "Running" ] || fail "SqlInstance never reached Running (phase=$PHASE) — operator cannot serve SQL"
 
+log "Assertion 1c: every operator pod exports its metrics"
+# An exporter that does not match the OpenTelemetry SDK answers 200 with an empty body, or drops a type
+# of instrument, and logs nothing. The leader is the one with the series of the reconciles.
+LEADERS=0
+for POD in $(kubectl -n "$OPERATOR_NS" get pods -l app.kubernetes.io/component=operator -o jsonpath='{.items[*].metadata.name}'); do
+  METRICS=$(kubectl get --raw "/api/v1/namespaces/$OPERATOR_NS/pods/http:$POD:8080/proxy/metrics")
+  grep -q '^mssqloperator_is_leader' <<<"$METRICS" || fail "/metrics of $POD has no mssqloperator_is_leader: ${METRICS:0:500}"
+  grep -Eq '^mssqloperator_is_leader(\{[^}]*\})? 1( |$)' <<<"$METRICS" || continue
+  LEADERS=$((LEADERS + 1))
+  for METRIC in mssqloperator_reconciliation_total mssqloperator_reconciliation_duration_seconds_count mssqloperator_workqueue_oldest_age_seconds; do
+    grep -q "^$METRIC" <<<"$METRICS" || fail "/metrics of the leader $POD has no $METRIC"
+  done
+done
+[ "$LEADERS" = 1 ] || fail "$LEADERS pods report mssqloperator_is_leader 1"
+
 log "Assertion 3: printer columns visible on kubectl get sqlinstances"
 # -o wide so priority>0 columns (Version, Endpoint) are included, not just the default view.
 # No `| head -1` here: head closes the pipe after the first line, kubectl gets a SIGPIPE
