@@ -51,6 +51,7 @@ public sealed class ElectionShell(ISqlConnectionFactory connectionFactory, ISqlA
         var mode = Mode(ag);
         if (mode is null)
         {
+            metrics?.WatchdogOff(ag.Metadata.NamespaceProperty, ag.Metadata.Name);
             await TurnOffWatchdogsAsync(ag, health, saPassword, headlessService, ct);
             return states;
         }

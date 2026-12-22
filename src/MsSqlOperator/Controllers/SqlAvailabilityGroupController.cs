@@ -756,7 +756,7 @@ public class SqlAvailabilityGroupController(
         string? untrustedPrimary;
         (health, untrustedPrimary) = await ScreenResurrectedPrimaryAsync(entity, health, saPassword, ct);
         // The freshness of the health check, and the operations in progress, as metrics.
-        metrics.AgHealthChecked(ns, name);
+        metrics.AgHealthChecked(ns, name, entity.Spec.Replicas.Count);
         // The read goes to the state store; its transitions wake the AGDs at once.
         if (stateStore is not null)
             await PublishTransitionsAsync(entity, stateStore.Update(ns, name,

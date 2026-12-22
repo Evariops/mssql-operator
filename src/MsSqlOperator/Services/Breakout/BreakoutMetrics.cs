@@ -46,7 +46,8 @@ public sealed class BreakoutMetrics : IDisposable
         _loopDuration = _meter.CreateHistogram<double>(
             "mssql.breakout.loop.duration.seconds",
             unit: "s",
-            description: "Duration of the breakout control loop");
+            description: "Duration of the breakout control loop",
+            advice: Metrics.OperatorMetrics.Durations);
     }
 
     public void RecordFence(string nodeName) => _fenceTotal.Add(1, new KeyValuePair<string, object?>("node", nodeName));

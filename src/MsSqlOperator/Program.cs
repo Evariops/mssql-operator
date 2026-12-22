@@ -314,14 +314,7 @@ if (breakoutHere)
 
 // OpenTelemetry Prometheus metrics
 builder.Services.AddOpenTelemetry()
-    .WithMetrics(metrics =>
-    {
-        metrics
-            .AddMeter(OperatorMetrics.MeterName)
-            .AddPrometheusExporter();
-        if (breakoutHere)
-            metrics.AddMeter(BreakoutMetrics.MeterName);
-    })
+    .WithMetrics(metrics => metrics.AddOperatorMetrics(breakoutHere))
     // One trace per operation (failover, fencing, re-seed, rotation, deployment), one span
     // per step, exported over OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is set.
     .WithTracing(tracing =>
