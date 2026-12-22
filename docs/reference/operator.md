@@ -13,7 +13,7 @@ This page lists the main Helm values, the view API resources and the metrics. Al
 | `priorityClassName` | | Recommended, since the operator serves cluster-wide APIs. Also applies to the breakout pods. |
 | `priorityClass.create` / `priorityClass.value` | `false` / `1000000` | Creates a PriorityClass named after the release, used when `priorityClassName` is empty. |
 | `topologySpreadConstraints` | zone spread | Empty: the replicas are spread over `topology.kubernetes.io/zone`, without ever staying Pending (`ScheduleAnyway`). A list replaces that default. |
-| `resources` | 100m / 256Mi requested, 500m / 512Mi limit | |
+| `resources` | 100m / 256Mi requested, 512Mi limit | No CPU limit: throttling would freeze the webhooks and the Lease renewal with the rest. If a policy requires one, use 1 CPU or more. |
 | `logLevel` / `logFormat` | `Information` / `simple` | `json` for log pipelines. |
 | `operator.workerCount` | `2` | Concurrent reconciles per resource kind. |
 | `operator.maxConcurrentRestarts` | `1` | SQL Server restarts allowed at the same time across the cluster; others report `RestartDeferred`. |

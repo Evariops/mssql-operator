@@ -1,6 +1,5 @@
 {{- if and .Values.breakout.enabled .Values.breakout.dedicated }}
-{{- $fullname := include "mssql-operator.fullname" . }}
-{{- $name := printf "%s-breakout" $fullname | trunc 63 | trimSuffix "-" }}
+{{- $name := include "mssql-operator.breakoutName" . }}
 # The breakout controller in its own Deployment and ServiceAccount. It relocates a pod
 # stuck on a lost node — detaches its volumes, then force-deletes it — and never taints a node; that
 # identity does not serve the admission webhook and the aggregated API, which the whole cluster can reach.
@@ -141,6 +140,7 @@ spec:
               containerPort: {{ .Values.metrics.port }}
               protocol: TCP
           env:
+            {{- include "mssql-operator.dotnetEnv" . | nindent 12 }}
             - name: Operator__Role
               value: Breakout
             - name: ASPNETCORE_URLS
@@ -171,18 +171,7 @@ spec:
             - name: FailoverBreakout__TrustedFencingCsiDrivers__{{ $i }}
               value: {{ $driver | quote }}
             {{- end }}
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            initialDelaySeconds: 15
-            periodSeconds: 20
-          readinessProbe:
-            httpGet:
-              path: /readyz
-              port: http
-            initialDelaySeconds: 5
-            periodSeconds: 10
+          {{- include "mssql-operator.probes" . | nindent 10 }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

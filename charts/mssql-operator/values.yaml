@@ -39,9 +39,11 @@ serviceAccount:
   name: ""
 
 # 256Mi was tight for a large fleet (relists, GitHub caches, in-memory dedup maps).
+# No CPU limit: with one, every burst above the quota froze the whole process, the admission webhooks
+# and the renewal of the Lease included. The request bounds its share of a busy node. A limit set here
+# should be 1 CPU or more.
 resources:
   limits:
-    cpu: 500m
     memory: 512Mi
   requests:
     cpu: 100m
@@ -188,9 +190,9 @@ breakout:
   replicaCount: 2               # leader-elected: one replica fences, the other stands by
   # Same default as topologySpreadConstraints above, for the breakout replicas.
   topologySpreadConstraints: []
+  # No CPU limit either: the breakout took 6 to 7 s to start under 200m.
   resources:
     limits:
-      cpu: 200m
       memory: 256Mi
     requests:
       cpu: 50m
