@@ -222,6 +222,7 @@ public class FailoverBreakoutServiceTests
         _blacklistManager.BlacklistedNodes = new Dictionary<string, DateTime> { ["node-0"] = DateTime.UtcNow };
 
         _k8sClient.SetList(new List<V1Pod> { CreateTerminatingPod() }, InstanceSelector);
+        _k8sClient.SetList(new List<V1Pod>(), AgSelector);
 
         await _service.ProcessTerminatingPodsAsync(CancellationToken.None);
 
@@ -359,6 +360,7 @@ public class FailoverBreakoutServiceTests
     public async Task RunLoop_ExecutesBothProcessingAndUnfencing()
     {
         _k8sClient.SetList(new List<V1Pod>(), InstanceSelector);
+        _k8sClient.SetList(new List<V1Pod>(), AgSelector);
 
         await _service.RunLoopAsync(CancellationToken.None);
 
@@ -392,10 +394,12 @@ public class FailoverBreakoutServiceTests
         _options.PassDeadlineSeconds = 1;
         _fencingDriver.Hang = true;
 
-        var completed = await _service.RunPassAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
-
-        Assert.False(completed);
+        var pass = _service.RunPassAsync(CancellationToken.None);
         Assert.Single(_fencingDriver.ForceDeleteCalls);
+        Assert.False(pass.IsCompleted);
+        _timeProvider.Advance(TimeSpan.FromSeconds(1));
+
+        Assert.False(await pass.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
     // ── Relocation, not fencing ────────────────────────────────

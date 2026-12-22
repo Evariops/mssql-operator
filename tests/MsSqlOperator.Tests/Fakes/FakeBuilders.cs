@@ -52,7 +52,7 @@ public sealed class FakeMssqlConfBuilder : IMssqlConfBuilder
 }
 
 /// <summary>Hand-written fake for <see cref="IMachineKeyManager"/>.</summary>
-public sealed class FakeMachineKeyManager : IMachineKeyManager
+public sealed class FakeMachineKeyManager : FakeBase, IMachineKeyManager
 {
     public byte[] GenerateResult { get; set; } = new byte[44];
     public Func<string, string> SecretNameFor { get; set; } = name => $"{name}-machine-key";
@@ -68,7 +68,7 @@ public sealed class FakeMachineKeyManager : IMachineKeyManager
     public string? StampedSha256 { get; set; }
 
     public Task<MachineKeyInfo> EnsureMachineKeySecretAsync(string name, string ns, V1OwnerReference owner, string? existingSecretName, string? existingSecretKey, CancellationToken ct)
-        => ThrowOnEnsure is not null
-            ? Task.FromException<MachineKeyInfo>(ThrowOnEnsure)
-            : Task.FromResult(new MachineKeyInfo(SecretNameFor(name), Sha256, StampedSha256));
+        => Reply([name, ns, existingSecretName], () => ThrowOnEnsure is not null
+            ? throw ThrowOnEnsure
+            : new MachineKeyInfo(SecretNameFor(name), Sha256, StampedSha256), ct);
 }

@@ -5,7 +5,7 @@ namespace MsSqlOperator.Tests.Fakes;
 
 /// <summary>Hand-written fake for <see cref="ISqlUserManager"/>: records the mutating calls (with
 /// their arguments) for interaction assertions, and serves configurable results for the queries.</summary>
-public sealed class FakeSqlUserManager : ISqlUserManager
+public sealed class FakeSqlUserManager : FakeBase, ISqlUserManager
 {
     // Recorded mutating calls.
     public readonly List<(string Login, string Pwd, string? DefaultDb, bool CheckPolicy, bool CheckExpiration, byte[]? Sid)> CreateLoginCalls = [];
@@ -39,156 +39,109 @@ public sealed class FakeSqlUserManager : ISqlUserManager
     public int KillSessionsResult { get; set; }
 
     public Task<bool> LoginExistsAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
-        => Task.FromResult(LoginExists(loginName));
+        => Reply([connection, loginName], () => LoginExists(loginName), ct);
 
     public Task CreateLoginAsync(SqlConnection connection, string loginName, string password, string? defaultDatabase = null,
         bool checkPolicy = true, bool checkExpiration = false, byte[]? sid = null, CancellationToken ct = default)
-    {
-        CreateLoginCalls.Add((loginName, password, defaultDatabase, checkPolicy, checkExpiration, sid));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, loginName, password, defaultDatabase, checkPolicy, checkExpiration, sid],
+            () => CreateLoginCalls.Add((loginName, password, defaultDatabase, checkPolicy, checkExpiration, sid)), ct);
 
     public Task AlterLoginPasswordAsync(SqlConnection connection, string loginName, string password, CancellationToken ct = default)
-    {
-        AlterLoginPasswordCalls.Add((loginName, password));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, loginName, password], () => AlterLoginPasswordCalls.Add((loginName, password)), ct);
 
     public Task<byte[]?> GetLoginSidAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
-        => Task.FromResult(LoginSid);
+        => Reply([connection, loginName], () => LoginSid, ct);
 
     public Task DisableLoginAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
-    {
-        DisableLoginCalls.Add(loginName);
-        return Task.CompletedTask;
-    }
+        => Reply([connection, loginName], () => DisableLoginCalls.Add(loginName), ct);
 
     public Task EnableLoginAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
-    {
-        EnableLoginCalls.Add(loginName);
-        return Task.CompletedTask;
-    }
+        => Reply([connection, loginName], () => EnableLoginCalls.Add(loginName), ct);
 
     public Task<int> KillSessionsAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
-    {
-        KillSessionsCalls.Add(loginName);
-        return Task.FromResult(KillSessionsResult);
-    }
+        => Reply<int>([connection, loginName], () =>
+        {
+            KillSessionsCalls.Add(loginName);
+            return KillSessionsResult;
+        }, ct);
 
     public Task<bool?> IsLoginEnabledAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
-        => Task.FromResult(LoginEnabled);
+        => Reply([connection, loginName], () => LoginEnabled, ct);
 
     public Task<List<string>> GetServerRoleMembershipsAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
-        => Task.FromResult(ServerRoleMemberships(loginName));
+        => Reply([connection, loginName], () => ServerRoleMemberships(loginName), ct);
 
     public Task<List<string>> GetDatabaseRoleMembershipsAsync(SqlConnection connection, string database, string userName, CancellationToken ct = default)
-        => Task.FromResult(DatabaseRoleMemberships(database, userName));
+        => Reply([connection, database, userName], () => DatabaseRoleMemberships(database, userName), ct);
 
     public Task<Dictionary<string, List<string>>> GetDatabaseUserRolesAsync(SqlConnection connection,
         IReadOnlyCollection<string> databases, string userName, CancellationToken ct = default)
-        => Task.FromResult(databases
+        => Reply([connection, databases, userName], () => databases
             .Where(db => DatabaseUserExists(db, userName))
-            .ToDictionary(db => db, db => DatabaseRoleMemberships(db, userName), StringComparer.OrdinalIgnoreCase));
+            .ToDictionary(db => db, db => DatabaseRoleMemberships(db, userName), StringComparer.OrdinalIgnoreCase), ct);
 
     /// <summary>The records on the database users, by (database, user).</summary>
     public readonly Dictionary<(string Db, string User), (string OwnerUid, string Grants)> UserGrants = [];
 
     public Task<(string? OwnerUid, string? Grants)> ReadUserGrantsAsync(SqlConnection connection, string database, string userName, CancellationToken ct = default)
-        => Task.FromResult(UserGrants.TryGetValue((database, userName), out var r) ? ((string?)r.OwnerUid, (string?)r.Grants) : (null, null));
+        => Reply([connection, database, userName],
+            () => UserGrants.TryGetValue((database, userName), out var r) ? ((string?)r.OwnerUid, (string?)r.Grants) : (null, null), ct);
 
     public Task WriteUserGrantsAsync(SqlConnection connection, string database, string userName, string ownerUid, string? grants, CancellationToken ct = default)
-    {
-        if (grants is null) UserGrants.Remove((database, userName));
-        else UserGrants[(database, userName)] = (ownerUid, grants);
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, userName, ownerUid, grants], () =>
+        {
+            if (grants is null) UserGrants.Remove((database, userName));
+            else UserGrants[(database, userName)] = (ownerUid, grants);
+        }, ct);
 
     public Task<bool> DatabaseUserExistsAsync(SqlConnection connection, string database, string userName, CancellationToken ct = default)
-        => Task.FromResult(DatabaseUserExists(database, userName));
+        => Reply([connection, database, userName], () => DatabaseUserExists(database, userName), ct);
 
     public Task CreateDatabaseUserAsync(SqlConnection connection, string database, string userName, string loginName, CancellationToken ct = default)
-    {
-        CreateDatabaseUserCalls.Add((database, userName, loginName));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, userName, loginName], () => CreateDatabaseUserCalls.Add((database, userName, loginName)), ct);
 
     public Task AddRoleMemberAsync(SqlConnection connection, string database, string userName, string roleName, CancellationToken ct = default)
-    {
-        AddRoleMemberCalls.Add((database, userName, roleName));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, userName, roleName], () => AddRoleMemberCalls.Add((database, userName, roleName)), ct);
 
     public Task GrantSchemaPermissionAsync(SqlConnection connection, string database, string userName, string schema, string permission, CancellationToken ct = default)
-    {
-        GrantSchemaPermissionCalls.Add((database, userName, schema, permission));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, userName, schema, permission], () => GrantSchemaPermissionCalls.Add((database, userName, schema, permission)), ct);
 
     public Task GrantServerPermissionAsync(SqlConnection connection, string loginName, string permission, CancellationToken ct = default)
-    {
-        GrantServerPermissionCalls.Add((loginName, permission));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, loginName, permission], () => GrantServerPermissionCalls.Add((loginName, permission)), ct);
 
     public Task AddServerRoleMemberAsync(SqlConnection connection, string loginName, string roleName, CancellationToken ct = default)
-    {
-        AddServerRoleMemberCalls.Add((loginName, roleName));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, loginName, roleName], () => AddServerRoleMemberCalls.Add((loginName, roleName)), ct);
 
     public Task RenameLoginAsync(SqlConnection connection, string oldName, string newName, CancellationToken ct = default)
-    {
-        RenameLoginCalls.Add((oldName, newName));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, oldName, newName], () => RenameLoginCalls.Add((oldName, newName)), ct);
 
     public Task DropLoginAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
-    {
-        DropLoginCalls.Add(loginName);
-        return Task.CompletedTask;
-    }
+        => Reply([connection, loginName], () => DropLoginCalls.Add(loginName), ct);
 
     public Task DropDatabaseUserAsync(SqlConnection connection, string database, string userName, CancellationToken ct = default)
-    {
-        DropDatabaseUserCalls.Add((database, userName));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, userName], () => DropDatabaseUserCalls.Add((database, userName)), ct);
 
     public Task TransferSchemaOwnershipAsync(SqlConnection connection, string database, string userName, CancellationToken ct = default)
-    {
-        TransferSchemaOwnershipCalls.Add((database, userName));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, userName], () => TransferSchemaOwnershipCalls.Add((database, userName)), ct);
 
     public Task DropServerRoleMemberAsync(SqlConnection connection, string loginName, string roleName, CancellationToken ct = default)
-    {
-        DropServerRoleMemberCalls.Add((loginName, roleName));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, loginName, roleName], () => DropServerRoleMemberCalls.Add((loginName, roleName)), ct);
 
     public Task RevokeServerPermissionAsync(SqlConnection connection, string loginName, string permission, CancellationToken ct = default)
-    {
-        RevokeServerPermissionCalls.Add((loginName, permission));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, loginName, permission], () => RevokeServerPermissionCalls.Add((loginName, permission)), ct);
 
     public Task DropRoleMemberAsync(SqlConnection connection, string database, string userName, string roleName, CancellationToken ct = default)
-    {
-        DropRoleMemberCalls.Add((database, userName, roleName));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, userName, roleName], () => DropRoleMemberCalls.Add((database, userName, roleName)), ct);
 
     public Task RevokeSchemaPermissionAsync(SqlConnection connection, string database, string userName, string schema, string permission, CancellationToken ct = default)
-    {
-        RevokeSchemaPermissionCalls.Add((database, userName, schema, permission));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, userName, schema, permission], () => RevokeSchemaPermissionCalls.Add((database, userName, schema, permission)), ct);
 
     public Task<bool> PasswordMatchesAsync(SqlConnection connection, string loginName, string password, CancellationToken ct = default)
-        => Task.FromResult(PasswordMatches(loginName, password));
+        => Reply([connection, loginName, password], () => PasswordMatches(loginName, password), ct);
 
     /// <summary>Sessions still rolling back after a KILL.</summary>
     public int RollbacksInProgress { get; set; }
 
-    public Task<int> GetRollbacksInProgressAsync(SqlConnection connection, CancellationToken ct = default) => Task.FromResult(RollbacksInProgress);
+    public Task<int> GetRollbacksInProgressAsync(SqlConnection connection, CancellationToken ct = default)
+        => Reply([connection], () => RollbacksInProgress, ct);
 }

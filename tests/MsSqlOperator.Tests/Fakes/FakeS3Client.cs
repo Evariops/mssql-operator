@@ -3,7 +3,7 @@ using MsSqlOperator.Services.S3;
 namespace MsSqlOperator.Tests.Fakes;
 
 /// <summary>Hand-written fake for <see cref="IS3Client"/>: records writes and serves configurable reads.</summary>
-public sealed class FakeS3Client : IS3Client
+public sealed class FakeS3Client : FakeBase, IS3Client
 {
     public readonly List<(string Key, byte[] Content)> PutCalls = [];
     public readonly List<string> GetKeys = [];
@@ -16,21 +16,25 @@ public sealed class FakeS3Client : IS3Client
     public Exception? PutThrows { get; set; }
 
     public Task PutObjectAsync(S3ConnectionInfo connection, string key, byte[] content, CancellationToken ct = default)
-    {
-        PutCalls.Add((key, content));
-        return PutThrows is null ? Task.CompletedTask : Task.FromException(PutThrows);
-    }
+        => Reply([key], () =>
+        {
+            PutCalls.Add((key, content));
+            if (PutThrows is not null)
+                throw PutThrows;
+        }, ct);
 
     public Task<byte[]> GetObjectAsync(S3ConnectionInfo connection, string key, CancellationToken ct = default)
-    {
-        GetKeys.Add(key);
-        return Task.FromResult(GetObjectResult);
-    }
+        => Reply<byte[]>([key], () =>
+        {
+            GetKeys.Add(key);
+            return GetObjectResult;
+        }, ct);
 
     public Task<bool> ObjectExistsAsync(S3ConnectionInfo connection, string key, CancellationToken ct = default)
-    {
-        ExistsKeys.Add(key);
-        return Task.FromResult(ObjectExistsResult);
-    }
+        => Reply<bool>([key], () =>
+        {
+            ExistsKeys.Add(key);
+            return ObjectExistsResult;
+        }, ct);
 
 }
