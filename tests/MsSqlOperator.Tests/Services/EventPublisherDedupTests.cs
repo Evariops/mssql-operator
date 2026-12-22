@@ -35,6 +35,20 @@ public class EventPublisherDedupTests
 
         Assert.Single(_k8s.Created<Eventsv1Event>());
         Assert.Empty(_k8s.Updated<Eventsv1Event>());
+        Assert.Single(_k8s.GetCalls);
+    }
+
+    [Fact]
+    public async Task AFailedWrite_DoesNotMuteTheNextOccurrence()
+    {
+        var ag = Ag();
+        _k8s.CreateFailure = _ => new HttpRequestException("timeout");
+        await _sut.PublishAsync(ag, "FailoverFailed", "promotion of ag-1 timed out", "Warning");
+
+        _k8s.CreateFailure = null;
+        await _sut.PublishAsync(ag, "FailoverFailed", "promotion of ag-1 timed out", "Warning");
+
+        Assert.Single(_k8s.Created<Eventsv1Event>());
     }
 
     [Fact]
