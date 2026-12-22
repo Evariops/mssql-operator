@@ -1,16 +1,22 @@
 {{- if .Values.apiPriorityAndFairness.enabled }}
-# API Priority and Fairness for the operator's ServiceAccount. Its control writes
-# (failover annotations, fencing, status) get their own priority level, so an event storm — or
-# another tenant's load — cannot queue them; its events go to a small level of their own and are
-# the first to wait. The operator drops events itself under pressure (QueuedEventPublisher).
+{{- $fullname := include "mssql-operator.fullname" . }}
+# API Priority and Fairness for the ServiceAccounts of the operator and of the breakout. Their control
+# calls (Lease renewals, failover annotations, fencing, status, and the single reads those decide on) get
+# their own priority level, so an event storm — or another tenant's load — cannot queue them. Their LIST
+# and WATCH calls have another one: a relist after a restart takes many seats, and must not make a Lease
+# renewal wait. Their events go to a small level of their own and are the first to wait; the operator
+# drops events itself under pressure (QueuedEventPublisher).
+# lendablePercent: the seats a level does not use serve the other clients of the cluster, and come back
+# as soon as it needs them. Without it, they stay reserved for an operator that is idle most of the time.
 apiVersion: flowcontrol.apiserver.k8s.io/v1
 kind: PriorityLevelConfiguration
 metadata:
-  name: {{ include "mssql-operator.fullname" . }}-control
+  name: {{ $fullname }}-control
 spec:
   type: Limited
   limited:
     nominalConcurrencyShares: {{ .Values.apiPriorityAndFairness.controlShares }}
+    lendablePercent: 70
     limitResponse:
       type: Queue
       queuing:
@@ -21,30 +27,44 @@ spec:
 apiVersion: flowcontrol.apiserver.k8s.io/v1
 kind: PriorityLevelConfiguration
 metadata:
-  name: {{ include "mssql-operator.fullname" . }}-events
+  name: {{ $fullname }}-reads
+spec:
+  type: Limited
+  limited:
+    nominalConcurrencyShares: {{ .Values.apiPriorityAndFairness.readShares }}
+    lendablePercent: 70
+    limitResponse:
+      type: Queue
+      queuing:
+        queues: 16
+        handSize: 4
+        queueLengthLimit: 50
+---
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: PriorityLevelConfiguration
+metadata:
+  name: {{ $fullname }}-events
 spec:
   type: Limited
   limited:
     nominalConcurrencyShares: {{ .Values.apiPriorityAndFairness.eventShares }}
+    lendablePercent: 70
     limitResponse:
       type: Reject
 ---
 apiVersion: flowcontrol.apiserver.k8s.io/v1
 kind: FlowSchema
 metadata:
-  name: {{ include "mssql-operator.fullname" . }}-events
+  name: {{ $fullname }}-events
 spec:
   matchingPrecedence: 900
   priorityLevelConfiguration:
-    name: {{ include "mssql-operator.fullname" . }}-events
+    name: {{ $fullname }}-events
   distinguisherMethod:
     type: ByNamespace
   rules:
     - subjects:
-        - kind: ServiceAccount
-          serviceAccount:
-            name: {{ include "mssql-operator.serviceAccountName" . }}
-            namespace: {{ .Release.Namespace }}
+        {{- include "mssql-operator.apfSubjects" . | nindent 8 }}
       resourceRules:
         - apiGroups: ["events.k8s.io", ""]
           resources: ["events"]
@@ -54,26 +74,44 @@ spec:
 apiVersion: flowcontrol.apiserver.k8s.io/v1
 kind: FlowSchema
 metadata:
-  name: {{ include "mssql-operator.fullname" . }}-control
+  name: {{ $fullname }}-control
 spec:
   matchingPrecedence: 950
   priorityLevelConfiguration:
-    name: {{ include "mssql-operator.fullname" . }}-control
+    name: {{ $fullname }}-control
   distinguisherMethod:
     type: ByNamespace
   rules:
     - subjects:
-        - kind: ServiceAccount
-          serviceAccount:
-            name: {{ include "mssql-operator.serviceAccountName" . }}
-            namespace: {{ .Release.Namespace }}
+        {{- include "mssql-operator.apfSubjects" . | nindent 8 }}
+      resourceRules:
+        - apiGroups: ["*"]
+          resources: ["*"]
+          verbs: ["get", "create", "update", "patch", "delete"]
+          clusterScope: true
+          namespaces: ["*"]
+      nonResourceRules:
+        - verbs: ["*"]
+          nonResourceURLs: ["*"]
+---
+# What the control schema leaves: list and watch.
+apiVersion: flowcontrol.apiserver.k8s.io/v1
+kind: FlowSchema
+metadata:
+  name: {{ $fullname }}-reads
+spec:
+  matchingPrecedence: 960
+  priorityLevelConfiguration:
+    name: {{ $fullname }}-reads
+  distinguisherMethod:
+    type: ByNamespace
+  rules:
+    - subjects:
+        {{- include "mssql-operator.apfSubjects" . | nindent 8 }}
       resourceRules:
         - apiGroups: ["*"]
           resources: ["*"]
           verbs: ["*"]
           clusterScope: true
           namespaces: ["*"]
-      nonResourceRules:
-        - verbs: ["*"]
-          nonResourceURLs: ["*"]
 {{- end }}

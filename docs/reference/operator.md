@@ -63,8 +63,11 @@ The breakout settings go to the breakout Deployment when `breakout.dedicated` is
 | `networkPolicy.enabled` | `true` | NetworkPolicy of the operator pods. |
 | `networkPolicy.allowExternalHttps` | `true` | Egress on port 443 to any destination (GitHub sources, S3 backups). |
 | `networkPolicy.webhookFromApiServerOnly` | `false` | Accepts webhook calls from the API server addresses only. |
-| `apiPriorityAndFairness.enabled` | `false` | FlowSchemas giving the operator's control writes their own priority level. |
-| `prometheusRule.enabled` | `false` | Reference alerting rules for prometheus-operator. |
+| `apiPriorityAndFairness.enabled` | `false` | FlowSchemas giving the operator and the breakout their own priority levels: one for their Lease renewals, single reads and writes, one for their lists and watches, one for their events. |
+| `apiPriorityAndFairness.controlShares` / `readShares` / `eventShares` | `15` / `10` / `5` | Their concurrency shares, 70 % of which serve the other clients while the operator is idle. |
+| `podMonitor.enabled` | `false` | PodMonitor for prometheus-operator: scrapes every operator and breakout pod. |
+| `podMonitor.labels` / `podMonitor.interval` | `{}` / `30s` | Extra labels, for the `podMonitorSelector` of your Prometheus, and the scrape interval. |
+| `prometheusRule.enabled` | `false` | Reference alerting rules for prometheus-operator. They need the metrics to be scraped. |
 
 ## View API
 

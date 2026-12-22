@@ -240,10 +240,13 @@ networkPolicy:
   allowExternalHttps: true
 
 # API Priority and Fairness (cluster-scoped FlowSchemas and PriorityLevelConfigurations).
-# Control and status writes of the operator get their own priority level; its events a small one.
+# Lease renewals, single reads and writes of the operator and of the breakout get their own priority
+# level, their LIST and WATCH calls another, their events a small one. The shares are relative to the 245
+# of a default cluster; the levels lend most of their seats to the other clients while they are idle.
 apiPriorityAndFairness:
   enabled: false
-  controlShares: 40
+  controlShares: 15
+  readShares: 10
   eventShares: 5
 
 # Reference alert rules (PrometheusRule, prometheus-operator).
