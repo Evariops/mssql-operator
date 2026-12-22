@@ -93,10 +93,15 @@ public sealed class FakeKubernetesClient : FakeBase, IKubernetesClient
                 : [.. items.Where(i => i.Metadata?.NamespaceProperty is not { } ns || ns == @namespace)];
         }, ct);
 
+    /// <summary>What the next creations fail with (null: they succeed).</summary>
+    public Func<object, Exception?>? CreateFailure { get; set; }
+
     public Task<T> CreateAsync<T>(T entity, CancellationToken ct = default)
         where T : class, IKubernetesObject<V1ObjectMeta>
         => Reply([typeof(T).Name, entity], () =>
         {
+            if (CreateFailure?.Invoke(entity) is { } failure)
+                throw failure;
             CreateCalls.Add(entity);
             Store(entity);
             return _createReturns.TryGetValue(typeof(T).Name, out var v) ? (T)v : entity;
@@ -215,11 +220,22 @@ public sealed class FakeKubernetesClient : FakeBase, IKubernetesClient
 
     public readonly List<(string Name, string Ns, int GracePeriodSeconds)> DeletePodCalls = [];
 
-    public Task DeletePodAsync(string name, string @namespace, int gracePeriodSeconds, CancellationToken ct = default)
-        => Reply([name, @namespace, gracePeriodSeconds], () => DeletePodCalls.Add((name, @namespace, gracePeriodSeconds)), ct);
+    /// <summary>The UID precondition of each pod deletion, graceful or forced (null: none).</summary>
+    public readonly List<string?> DeletePodUids = [];
 
-    public Task ForceDeletePodAsync(string name, string @namespace, CancellationToken ct = default)
-        => Reply([name, @namespace], () => ForceDeletePodCalls.Add((name, @namespace)), ct);
+    public Task DeletePodAsync(string name, string @namespace, int gracePeriodSeconds, CancellationToken ct = default, string? uid = null)
+        => Reply([name, @namespace, gracePeriodSeconds, uid], () =>
+        {
+            DeletePodCalls.Add((name, @namespace, gracePeriodSeconds));
+            DeletePodUids.Add(uid);
+        }, ct);
+
+    public Task ForceDeletePodAsync(string name, string @namespace, CancellationToken ct = default, string? uid = null)
+        => Reply([name, @namespace, uid], () =>
+        {
+            ForceDeletePodCalls.Add((name, @namespace));
+            DeletePodUids.Add(uid);
+        }, ct);
 
     public Task DeleteStatefulSetOrphanAsync(string name, string @namespace, CancellationToken ct = default)
         => Reply([name, @namespace], () =>
