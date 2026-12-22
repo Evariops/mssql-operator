@@ -131,7 +131,7 @@ public class ViewApiTests
             Microsoft.Extensions.Logging.Abstractions.NullLogger<TdeDatabaseStatesProvider>.Instance,
             k8s, resolver, new MsSqlOperator.Tests.Fakes.FakeSqlConnectionFactory(), tde);
 
-        var items = await provider.ListAsync("ns", null, CancellationToken.None);
+        var items = (await provider.ListAsync("ns", CancellationToken.None)).Items;
 
         Assert.Equal(["Encrypted", "Unknown"], items.Select(i => i["encryptionState"]));
         Assert.Equal([true, false], items.Select(i => i["encrypted"]));
@@ -276,13 +276,21 @@ public class ViewApiTests
             BackupChain = [new MsSqlOperator.Services.SqlServer.BackupChainEntry("L", new DateTime(2026, 10, 28, 1, 0, 0, DateTimeKind.Utc),
                 "100", "200", "/var/opt/mssql/backup/mssql-operator/Orders_20261028010000.trn")],
         };
+        var connections = new MsSqlOperator.Tests.Fakes.FakeSqlConnectionFactory();
         var provider = new LogChainsProvider(Microsoft.Extensions.Logging.Abstractions.NullLogger<LogChainsProvider>.Instance, k8s,
-            new MsSqlOperator.Tests.Fakes.FakeSqlConnectionFactory(), agManager);
+            connections, agManager);
 
-        var items = await provider.ListAsync("db", null, CancellationToken.None);
+        var items = (await provider.ListAsync("db", CancellationToken.None)).Items;
 
         Assert.Equal(["sales-0", "sales-1"], items.Select(i => i["replica"]).Order());
         Assert.All(items, i => Assert.Equal(true, i["byOperator"]));
         Assert.All(items, i => Assert.Equal("Log", i["type"]));
+
+        // A replica that does not answer is said to be missing: its log backups are only in its own msdb.
+        connections.ConnectionForHost = host => host.StartsWith("sales-1", StringComparison.Ordinal)
+            ? throw new TimeoutException("no answer") : new Microsoft.Data.SqlClient.SqlConnection($"Server={host}");
+        var partial = await provider.ListAsync("db", CancellationToken.None);
+        Assert.Equal(["sales-0"], partial.Items.Select(i => i["replica"]));
+        Assert.Equal(["replica db/sales-1"], partial.Unread);
     }
 }

@@ -147,11 +147,11 @@ public class ActuationTests
         await Assert.ThrowsAsync<ActionWithheldException>(() => _gateway.RunAsync(Ag(), Drop(), _ => Task.CompletedTask, CancellationToken.None));
         var provider = new OperatorPlansProvider(_plans);
 
-        var items = await provider.ListAsync("default", null, CancellationToken.None);
+        var items = (await provider.ListAsync("default", CancellationToken.None)).Items;
 
         var item = Assert.Single(items);
         Assert.Equal("RequiresApproval", item["decision"]);
         Assert.Equal(Drop().Id, item["id"]);
-        Assert.Empty(await provider.ListAsync("other", null, CancellationToken.None));
+        Assert.Empty((await provider.ListAsync("other", CancellationToken.None)).Items);
     }
 }

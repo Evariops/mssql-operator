@@ -42,64 +42,46 @@ public sealed class StoredProcedureDeploymentsProvider(
         new() { Name = "Deployed", Type = "boolean" },
     ];
 
-    public async Task<List<Dictionary<string, object?>>> ListAsync(string? @namespace, string? name, CancellationToken ct)
+    public async Task<ViewListing> ListAsync(string? @namespace, CancellationToken ct)
     {
-        var items = new List<Dictionary<string, object?>>();
-        var resources = await kubernetesClient.ListAsync<SqlStoredProcedure>(@namespace, null, ct);
-
-        foreach (var sp in resources)
+        var resources = (await kubernetesClient.ListAsync<SqlStoredProcedure>(@namespace, null, ct))
+            .Where(sp => InlineProcedures(sp).Any()).ToList();
+        return await ViewTargets.ReadAsync(resources, sp => sp.Spec.Target, targetResolver, connectionFactory, logger, target =>
         {
-            var spNs = sp.Metadata.NamespaceProperty;
-            var procs = (sp.Spec.Inline ?? [])
-                .Select(p => (Schema: string.IsNullOrWhiteSpace(p.Schema) ? "dbo" : p.Schema, p.Name))
-                .Where(p => !string.IsNullOrWhiteSpace(p.Name)).ToList();
-            if (procs.Count == 0) continue;
-
-            List<ResolvedTarget> targets;
-            try { targets = await targetResolver.ResolveAsync(sp.Spec.Target, spNs, ct); }
-            catch (Exception ex) { logger.LogWarning(ex, "view: resolve targets for {Sp}", sp.Metadata.Name); continue; }
-
-            foreach (var target in targets)
+            List<string>? allDatabases = null; // of the server, whatever the resource
+            return async (conn, sp) =>
             {
-                try
-                {
-                    await using var conn = await ViewTargets.OpenAsync(target, connectionFactory, targetResolver, ct);
-                    if (conn is null)
-                    {
-                        logger.LogWarning("view: no reachable primary for {Sp}/{Target}", sp.Metadata.Name, target.Name);
-                        continue;
-                    }
-
-                    var allDbs = await sqlServerManager.GetDatabaseNamesAsync(conn, ct);
-                    var databases = databaseFilter.Apply(allDbs, sp.Spec.Databases, sp.Spec.DatabaseFilter);
-                    var existing = await storedProcManager.GetProceduresAsync(conn, databases, ct);
-                    foreach (var db in databases)
-                        foreach (var (schema, procName) in procs)
+                allDatabases ??= await sqlServerManager.GetDatabaseNamesAsync(conn, ct);
+                var databases = databaseFilter.Apply(allDatabases, sp.Spec.Databases, sp.Spec.DatabaseFilter);
+                var existing = await storedProcManager.GetProceduresAsync(conn, databases, ct);
+                var procs = InlineProcedures(sp).ToList();
+                var items = new List<Dictionary<string, object?>>();
+                foreach (var db in databases)
+                    foreach (var (schema, procName) in procs)
+                        items.Add(new Dictionary<string, object?>
                         {
-                            var exists = existing.Contains((db, schema, procName));
-                            var itemName = ViewItems.Sanitize($"{sp.Metadata.Name}.{target.Name}.{db}.{schema}.{procName}");
-                            items.Add(new Dictionary<string, object?>
+                            ["apiVersion"] = "view.mssql-operator.evariops.com/v1alpha1",
+                            ["kind"] = "StoredProcedureDeployment",
+                            ["metadata"] = new Dictionary<string, object?>
                             {
-                                ["apiVersion"] = "view.mssql-operator.evariops.com/v1alpha1",
-                                ["kind"] = "StoredProcedureDeployment",
-                                ["metadata"] = new Dictionary<string, object?> { ["name"] = itemName, ["namespace"] = spNs },
-                                ["resource"] = sp.Metadata.Name,
-                                ["target"] = target.Name,
-                                ["database"] = db,
-                                ["procedure"] = $"{schema}.{procName}",
-                                ["deployed"] = exists,
-                            });
-                        }
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "view: stored-proc state for {Sp}/{Target}", sp.Metadata.Name, target.Name);
-                }
-            }
-        }
-
-        return name is null ? items : items.Where(i => ViewItems.Name(i) == name).ToList();
+                                ["name"] = ViewItems.Sanitize($"{sp.Metadata.Name}.{target.Name}.{db}.{schema}.{procName}"),
+                                ["namespace"] = sp.Metadata.NamespaceProperty,
+                            },
+                            ["resource"] = sp.Metadata.Name,
+                            ["target"] = target.Name,
+                            ["database"] = db,
+                            ["procedure"] = $"{schema}.{procName}",
+                            ["deployed"] = existing.Contains((db, schema, procName)),
+                        });
+                return items;
+            };
+        }, ct);
     }
+
+    private static IEnumerable<(string Schema, string Name)> InlineProcedures(SqlStoredProcedure sp)
+        => (sp.Spec.Inline ?? [])
+            .Select(p => (Schema: string.IsNullOrWhiteSpace(p.Schema) ? "dbo" : p.Schema, p.Name))
+            .Where(p => !string.IsNullOrWhiteSpace(p.Name));
 
     public TableRow ToRow(Dictionary<string, object?> item) => new()
     {

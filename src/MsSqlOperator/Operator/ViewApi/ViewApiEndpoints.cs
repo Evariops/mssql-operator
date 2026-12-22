@@ -14,59 +14,63 @@ public static class ViewApiEndpoints
 {
     public const string GroupVersion = "view.mssql-operator.evariops.com/v1alpha1";
 
+    // The aggregator asks for the discovery documents continuously; they never change.
+    private static readonly byte[] GroupList = Document(new ApiGroupList
+    {
+        Groups =
+        [
+            new ApiGroup
+            {
+                Name = "view.mssql-operator.evariops.com",
+                Versions = [new GroupVersionForDiscovery { GroupVersion = GroupVersion, Version = "v1alpha1" }],
+                PreferredVersion = new GroupVersionForDiscovery { GroupVersion = GroupVersion, Version = "v1alpha1" },
+            },
+        ],
+    });
+
+    // The kube-aggregator probes /openapi/v2 and /openapi/v3 of every aggregated apiserver. We serve
+    // minimal-but-valid documents: kubectl already prints via server-side Tables, so no schema detail
+    // is needed — these exist to satisfy the aggregator and silence its discovery warnings.
+    private static readonly byte[] OpenApiV2 = Document(new Dictionary<string, object?>
+    {
+        ["swagger"] = "2.0",
+        ["info"] = new Dictionary<string, object?> { ["title"] = "MsSqlOperator view API", ["version"] = "v1alpha1" },
+        ["paths"] = new Dictionary<string, object?>(),
+    });
+
+    private static readonly byte[] OpenApiV3 = Document(new Dictionary<string, object?>
+    {
+        ["paths"] = new Dictionary<string, object?>
+        {
+            ["apis/view.mssql-operator.evariops.com/v1alpha1"] = new Dictionary<string, object?>
+            {
+                ["serverRelativeURL"] = "/openapi/v3/apis/view.mssql-operator.evariops.com/v1alpha1",
+            },
+        },
+    });
+
+    private static readonly byte[] OpenApiV3Group = Document(new Dictionary<string, object?>
+    {
+        ["openapi"] = "3.0.0",
+        ["info"] = new Dictionary<string, object?> { ["title"] = "view.mssql-operator.evariops.com", ["version"] = "v1alpha1" },
+        ["paths"] = new Dictionary<string, object?>(),
+        ["components"] = new Dictionary<string, object?>(),
+    });
+
     public static IEndpointRouteBuilder MapViewApi(this IEndpointRouteBuilder endpoints)
     {
         // ── Discovery ──────────────────────────────────────────
-        endpoints.MapGet("/apis/view.mssql-operator.evariops.com", (IEnumerable<IViewResourceProvider> _) =>
-            Json(new ApiGroupList
-            {
-                Groups =
-                [
-                    new ApiGroup
-                    {
-                        Name = "view.mssql-operator.evariops.com",
-                        Versions = [new GroupVersionForDiscovery { GroupVersion = GroupVersion, Version = "v1alpha1" }],
-                        PreferredVersion = new GroupVersionForDiscovery { GroupVersion = GroupVersion, Version = "v1alpha1" },
-                    },
-                ],
-            }));
-
+        byte[]? resources = null; // the providers are fixed at startup
+        endpoints.MapGet("/apis/view.mssql-operator.evariops.com", () => Json(GroupList));
         endpoints.MapGet("/apis/view.mssql-operator.evariops.com/v1alpha1", (IEnumerable<IViewResourceProvider> providers) =>
-            Json(new ApiResourceList
+            Json(resources ??= Document(new ApiResourceList
             {
                 GroupVersion = GroupVersion,
                 Resources = providers.Select(p => p.Resource).ToList(),
-            }));
-
-        // ── OpenAPI discovery ──────────────────────────────────
-        // The kube-aggregator probes /openapi/v2 and /openapi/v3 of every aggregated apiserver. We serve
-        // minimal-but-valid documents: kubectl already prints via server-side Tables, so no schema detail
-        // is needed — these exist to satisfy the aggregator and silence its discovery warnings.
-        endpoints.MapGet("/openapi/v2", () => Json(new Dictionary<string, object?>
-        {
-            ["swagger"] = "2.0",
-            ["info"] = new Dictionary<string, object?> { ["title"] = "MsSqlOperator view API", ["version"] = "v1alpha1" },
-            ["paths"] = new Dictionary<string, object?>(),
-        }));
-
-        endpoints.MapGet("/openapi/v3", () => Json(new Dictionary<string, object?>
-        {
-            ["paths"] = new Dictionary<string, object?>
-            {
-                ["apis/view.mssql-operator.evariops.com/v1alpha1"] = new Dictionary<string, object?>
-                {
-                    ["serverRelativeURL"] = "/openapi/v3/apis/view.mssql-operator.evariops.com/v1alpha1",
-                },
-            },
-        }));
-
-        endpoints.MapGet("/openapi/v3/apis/view.mssql-operator.evariops.com/v1alpha1", () => Json(new Dictionary<string, object?>
-        {
-            ["openapi"] = "3.0.0",
-            ["info"] = new Dictionary<string, object?> { ["title"] = "view.mssql-operator.evariops.com", ["version"] = "v1alpha1" },
-            ["paths"] = new Dictionary<string, object?>(),
-            ["components"] = new Dictionary<string, object?>(),
-        }));
+            })));
+        endpoints.MapGet("/openapi/v2", () => Json(OpenApiV2));
+        endpoints.MapGet("/openapi/v3", () => Json(OpenApiV3));
+        endpoints.MapGet("/openapi/v3/apis/view.mssql-operator.evariops.com/v1alpha1", () => Json(OpenApiV3Group));
 
         // ── List (all namespaces) ──────────────────────────────
         endpoints.MapGet("/apis/view.mssql-operator.evariops.com/v1alpha1/{resource}", async (
@@ -118,7 +122,7 @@ public static class ViewApiEndpoints
         ViewFetch? fetched;
         try
         {
-            fetched = await gate.GetOrFetchAsync(resource, ns, () => provider.ListAsync(ns, null, ct), ct);
+            fetched = await gate.GetOrFetchAsync(resource, ns, deadline => provider.ListAsync(ns, deadline), ct, provider.ReadsSql);
         }
         catch (ViewUnavailableException ex)
         {
@@ -134,14 +138,20 @@ public static class ViewApiEndpoints
         if (fetched.Stale)
             ctx.Response.Headers.Append("Warning",
                 $"299 - \"view API saturated: these data were read from SQL Server {fetched.Age.TotalSeconds:0} s ago\"");
+        if (fetched.Listing.Unread.Count > 0)
+            ctx.Response.Headers.Append("Warning", $"299 - \"{Incomplete(fetched.Listing.Unread, named: name is null)}\"");
 
-        var items = fetched.Items;
+        var items = fetched.Listing.Items;
+        var table = WantsTable(ctx.Request.Headers["Accept"]);
         if (name is not null)
-            items = items.Where(i =>
-                i.GetValueOrDefault("metadata") is Dictionary<string, object?> md
-                && md.GetValueOrDefault("name") as string == name).ToList();
+        {
+            items = items.Where(i => ViewItems.Name(i) == name).ToList();
+            if (!table)
+                return items.Count > 0 ? Json(items[0]) : Results.NotFound();
+        }
 
         // Honour limit/continue (opaque offset token) instead of always materializing.
+        string? next = null;
         if (name is null && ctx.Request.Query.TryGetValue("limit", out var limitStr)
             && int.TryParse(limitStr, out var limit) && limit > 0)
         {
@@ -149,51 +159,37 @@ public static class ViewApiEndpoints
             if (ctx.Request.Query.TryGetValue("continue", out var contStr))
                 int.TryParse(contStr, out offset);
 
-            var page = items.Skip(offset).Take(limit).ToList();
-            var nextOffset = offset + page.Count;
-            var hasMore = nextOffset < items.Count;
-            if (WantsTable(ctx.Request.Headers["Accept"]))
-            {
-                var pagedTable = new Table
-                {
-                    ColumnDefinitions = provider.Columns.ToList(),
-                    Rows = page.Select(i =>
-                    {
-                        var row = SanitizeRow(provider.ToRow(i));
-                        row.Object = PartialObjectMetadata(i);
-                        return row;
-                    }).ToList(),
-                };
-                if (hasMore) pagedTable.Metadata = new ListMeta { ContinueToken = nextOffset.ToString() };
-                return Json(pagedTable);
-            }
-            var list = new ViewList { Kind = provider.Resource.Kind + "List", Items = page };
-            if (hasMore) list.Metadata.ContinueToken = nextOffset.ToString();
-            return Json(list);
+            var total = items.Count;
+            items = items.Skip(offset).Take(limit).ToList();
+            if (offset + items.Count < total)
+                next = (offset + items.Count).ToString();
         }
 
         // Server-side printing for `kubectl get`.
-        if (WantsTable(ctx.Request.Headers["Accept"]))
-        {
-            var table = new Table
+        if (table)
+            return Json(new Table
             {
+                Metadata = new ListMeta { ContinueToken = next },
                 ColumnDefinitions = provider.Columns.ToList(),
                 Rows = items.Select(i =>
                 {
-                    // Sanitize on this (non-paginated) branch too — a hostile SQL-sourced
-                    // name must not inject terminal escapes into `kubectl get` regardless of paging.
                     var row = SanitizeRow(provider.ToRow(i));
                     row.Object = PartialObjectMetadata(i);
                     return row;
                 }).ToList(),
-            };
-            return Json(table);
-        }
+            });
+        return Json(new ViewList { Kind = provider.Resource.Kind + "List", Metadata = new ListMeta { ContinueToken = next }, Items = items });
+    }
 
-        if (name is not null)
-            return items.Count > 0 ? Json(items[0]) : Results.NotFound();
-
-        return Json(new ViewList { Kind = provider.Resource.Kind + "List", Items = items });
+    /// <summary>The names are those of resources of the listed namespace; a <c>get</c>, which RBAC may
+    /// limit to one name, does not say the others.</summary>
+    private static string Incomplete(IReadOnlyList<string> unread, bool named)
+    {
+        const int shown = 5;
+        if (!named)
+            return "view API: some servers could not be read; a missing item may exist";
+        return $"view API: incomplete, could not read {string.Join(", ", unread.Take(shown))}"
+               + (unread.Count > shown ? $" and {unread.Count - shown} more" : "");
     }
 
     /// <summary>Table cells carry raw SQL values (replica/login/database names);
@@ -201,10 +197,13 @@ public static class ViewApiEndpoints
     private static TableRow SanitizeRow(TableRow row)
     {
         for (var i = 0; i < row.Cells.Count; i++)
-            if (row.Cells[i] is string s && s.Any(char.IsControl))
+            if (row.Cells[i] is string s && s.AsSpan().IndexOfAny(ControlCharacters) >= 0)
                 row.Cells[i] = new string(s.Where(c => !char.IsControl(c)).ToArray());
         return row;
     }
+
+    private static readonly System.Buffers.SearchValues<char> ControlCharacters =
+        System.Buffers.SearchValues.Create([.. Enumerable.Range(0, 0x100).Select(c => (char)c).Where(char.IsControl)]);
 
     private static bool WantsTable(string? accept) =>
         accept is not null && accept.Contains("as=Table", StringComparison.OrdinalIgnoreCase);
@@ -217,6 +216,9 @@ public static class ViewApiEndpoints
         ["metadata"] = item.GetValueOrDefault("metadata") ?? new Dictionary<string, object?>(),
     };
 
-    private static IResult Json(object value) =>
-        Results.Text(ViewApiJson.Serialize(value), "application/json");
+    private static byte[] Document(object value) => System.Text.Encoding.UTF8.GetBytes(ViewApiJson.Serialize(value));
+
+    private static IResult Json(byte[] document) => Results.Bytes(document, "application/json");
+
+    private static IResult Json(object value) => Results.Json(value, ViewApiJson.Options, "application/json");
 }
