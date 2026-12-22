@@ -249,6 +249,14 @@ apiPriorityAndFairness:
   readShares: 10
   eventShares: 5
 
+# Scrapes the metrics of the operator and breakout pods (PodMonitor, prometheus-operator). The alerts
+# below and the Grafana dashboard need the metrics to be collected, by this or by your own means.
+podMonitor:
+  enabled: false
+  # Extra labels, for the podMonitorSelector of your Prometheus.
+  labels: {}
+  interval: 30s
+
 # Reference alert rules (PrometheusRule, prometheus-operator).
 prometheusRule:
   enabled: false

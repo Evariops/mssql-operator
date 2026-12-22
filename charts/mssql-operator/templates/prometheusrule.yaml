@@ -29,11 +29,12 @@ spec:
             summary: "AG {{`{{ $labels.namespace }}/{{ $labels.ag }}`}} has not been health-checked for {{ .Values.prometheusRule.agStaleSeconds }}s"
             description: "A dead primary is not detected while the AG is not checked. Look at the operator's work queue and leadership."
         - alert: MsSqlOperatorNoLeader
-          expr: sum(mssqloperator_is_leader) == 0
+          # absent: with every replica down, or not scraped, the series is gone and a sum says nothing.
+          expr: sum(mssqloperator_is_leader) == 0 or absent(mssqloperator_is_leader)
           for: 2m
           labels: { severity: critical }
           annotations:
-            summary: "No mssql-operator replica holds the leadership: nothing is reconciled"
+            summary: "No mssql-operator replica holds the leadership, or none is scraped: nothing is reconciled"
         - alert: MsSqlOperatorWorkQueueStuck
           expr: mssqloperator_workqueue_oldest_age_seconds > 300 or mssqloperator_workqueue_inflight_oldest_seconds > 900
           for: 5m

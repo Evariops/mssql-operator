@@ -129,13 +129,13 @@ kubectl get sqlavailabilitygroup,sagdb,sqldb,sqlinstance -A \
 
 ### Alerts
 
-`prometheusRule.enabled=true` installs reference alerting rules for prometheus-operator.
+`prometheusRule.enabled=true` installs reference alerting rules for prometheus-operator. They need the metrics of the operator pods to be scraped, which `podMonitor.enabled=true` sets up ([Metrics](#events-view-api-and-metrics)).
 
 | Alert | Severity | Meaning |
 |---|---|---|
 | `MsSqlOperatorNeedsAttention` | critical | a resource needs a decision; the only alert that should page |
 | `MsSqlOperatorAgNotHealthChecked` | critical | an AG has not been checked for 2 minutes, so a primary failure would go undetected |
-| `MsSqlOperatorNoLeader` | critical | no operator replica holds the leadership, nothing is reconciled |
+| `MsSqlOperatorNoLeader` | critical | no operator replica holds the leadership, or none is scraped: nothing is reconciled, or nobody would know |
 | `MsSqlOperatorWatchdogSilent` | critical | a quorum watchdog job stopped running (safety level 2) |
 | `MsSqlOperatorReplicaResolving` | warning | a replica stays `RESOLVING` while another one is primary |
 | `MsSqlOperatorActionAwaitingApproval` | warning | a destructive action is waiting for approval |
@@ -148,7 +148,7 @@ Events are published on the resources and can be read with `kubectl describe` or
 
 Live data that is not stored in the status (replica state, backups recorded in msdb, plans) is served by the [view API](../reference/operator.md#view-api): `kubectl get agreplicastates`, `logchains`, `operatorplans`, and so on.
 
-The operator pods serve Prometheus metrics on port 8080 (`/metrics`), listed in the [reference](../reference/operator.md#metrics). A Grafana dashboard is provided in [`grafana-dashboard.json`](../observability/grafana-dashboard.json).
+The operator pods serve Prometheus metrics on port 8080 (`/metrics`), listed in the [reference](../reference/operator.md#metrics). `podMonitor.enabled=true` has prometheus-operator scrape them; add the labels its `podMonitorSelector` expects in `podMonitor.labels`. Without prometheus-operator, scrape every operator and breakout pod on that port and keep the labels of the metrics when they clash with those of the target (`honor_labels: true`), because `namespace` is the one of the SQL resource. A Grafana dashboard is provided in [`grafana-dashboard.json`](../observability/grafana-dashboard.json).
 
 ### Traces, logs and probes
 
