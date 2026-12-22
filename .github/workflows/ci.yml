@@ -101,8 +101,9 @@ jobs:
       - name: Build
         run: dotnet build MsSqlOperator.sln --no-restore -c Release
 
+      # Whitespace only: the build above already fails on every style or analyzer rule set to warning.
       - name: Format check
-        run: dotnet format MsSqlOperator.sln --verify-no-changes
+        run: dotnet format whitespace MsSqlOperator.sln --no-restore --verify-no-changes
 
       - name: Unit Tests
         # xUnit v4 drops VSTest: the test project is a standalone executable, run directly,
@@ -138,8 +139,11 @@ jobs:
       # They cover CREATE LOGIN / MASTER KEY / CERTIFICATE and stored-procedure deployment —
       # exactly the DDL paths that unit tests (which mock SQL) cannot validate. The runner
       # is amd64 with Docker available, so the mssql 2022 image starts natively.
+      # No analyzers: the Build & Test job runs them on the same commit.
       - name: Integration Tests
-        run: dotnet run --project tests/MsSqlOperator.IntegrationTests/MsSqlOperator.IntegrationTests.csproj -c Release -- -result-trx integration-results.trx
+        run: >-
+          dotnet run --project tests/MsSqlOperator.IntegrationTests/MsSqlOperator.IntegrationTests.csproj
+          -c Release --property:RunAnalyzers=false -- -result-trx integration-results.trx
 
       - name: Upload integration test results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -178,6 +182,10 @@ jobs:
             "--set breakout.trustedFencingCsiDrivers[0]=ebs.csi.aws.com --set operator.automation.maxMode=Plan" \
             "--set breakout.dedicated=false --set breakout.trustedFencingCsiDrivers[0]=ebs.csi.aws.com" \
             "--set webhook.certManager.enabled=true" \
+            "--set podMonitor.enabled=true --set podMonitor.labels.release=prometheus --set prometheusRule.enabled=true" \
+            "--set apiPriorityAndFairness.enabled=true" \
+            "--set apiPriorityAndFairness.enabled=true --set breakout.dedicated=false" \
+            "--kube-version 1.29.0" \
             "--set networkPolicy.enabled=true --set networkPolicy.apiServerCidrs[0]=10.0.0.1/32 --set networkPolicy.webhookFromApiServerOnly=true" \
             "--set sqlConnection.caSecretName=sql-ca --set operator.allowedImageRegistries[0]=registry.example.com/" \
             "--set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000"; do
@@ -236,11 +244,14 @@ jobs:
           echo "50030de23cf40a18505f20426f6a8506bedf13c6e509244bd1fa9463721b0f54  kind" | sha256sum --check
           chmod +x kind && sudo mv kind /usr/local/bin/kind
 
-      - name: Create cluster
-        run: kind create cluster --name e2e --wait 120s
-
-      - name: Build operator image
-        run: docker build -t mssqloperator:e2e -f src/Dockerfile .
+      # Both at once: neither needs the other.
+      - name: Create the cluster and build the operator image
+        run: |
+          set -euo pipefail
+          kind create cluster --name e2e --wait 120s &
+          cluster=$!
+          docker build -t mssqloperator:e2e -f src/Dockerfile .
+          wait "$cluster"
 
       - name: Load image into kind
         run: kind load docker-image mssqloperator:e2e --name e2e

@@ -8,7 +8,7 @@ The operator is a .NET 10 application with its own reconciliation runtime ([Arch
 dotnet build MsSqlOperator.sln
 dotnet run --project tests/MsSqlOperator.Tests               # unit tests (xUnit v3)
 dotnet run --project tests/MsSqlOperator.IntegrationTests    # needs Docker: real SQL Server containers
-dotnet format --verify-no-changes                            # also run by CI
+dotnet format whitespace --verify-no-changes                 # also run by CI; the build checks the style rules
 ```
 
 ## Test suites
