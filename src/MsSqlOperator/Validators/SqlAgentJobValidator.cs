@@ -1,11 +1,15 @@
+using System.Text.RegularExpressions;
 using MsSqlOperator.Operator.Webhooks;
 using MsSqlOperator.Entities.V1Alpha1;
 
 namespace MsSqlOperator.Validators;
 
 [ValidationWebhook(typeof(SqlAgentJob))]
-public class SqlAgentJobValidator : ValidationWebhook<SqlAgentJob>
+public partial class SqlAgentJobValidator : ValidationWebhook<SqlAgentJob>
 {
+    [GeneratedRegex(@"^([01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]\z")]
+    private static partial Regex StartTime();
+
     public override ValidationResult Create(SqlAgentJob entity, bool dryRun) => Validate(entity);
     public override ValidationResult Update(SqlAgentJob oldEntity, SqlAgentJob entity, bool dryRun) => Validate(entity);
 
@@ -99,7 +103,7 @@ public class SqlAgentJobValidator : ValidationWebhook<SqlAgentJob>
                 && (schedule.FrequencyInterval < 1 || schedule.FrequencyInterval > maxInterval))
                 return Fail($"Schedule '{schedule.Name}': frequencyInterval for {schedule.FrequencyType} must be 1-{maxInterval}", 422);
 
-            if (schedule.StartTime != null && !System.Text.RegularExpressions.Regex.IsMatch(schedule.StartTime, "^([01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]$"))
+            if (schedule.StartTime != null && !StartTime().IsMatch(schedule.StartTime))
                 return Fail($"Schedule '{schedule.Name}': startTime must be HHmmss", 422);
             if (schedule.FrequencyType?.ToLowerInvariant() is "weekly" or "monthly" && schedule.RecurrenceFactor is < 1 or > 100)
                 return Fail($"Schedule '{schedule.Name}': recurrenceFactor must be 1-100", 422);

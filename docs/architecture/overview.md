@@ -123,6 +123,8 @@ The validating webhooks in [`src/MsSqlOperator/Validators/`](../../src/MsSqlOper
 
 Immutable fields are rejected by the webhook, and several of them are also enforced by CEL rules in the CRDs, which the API server applies even without the webhook: the storage classes and optional volumes of an instance or an AG, the replica count and endpoint port of an AG, and the target and name of a `SqlDatabase`.
 
+An update that does not change `spec` is never refused: when the spec does not pass the rules, the answer is a warning. Otherwise the operator could not remove its finalizer from a resource created without the webhook, or refused by a rule added since. The checks that read other resources (the target exists, a name or a database is not taken) have 2 seconds per API call and 6 seconds in all; when they cannot run, the object is accepted with a warning and the reconcile checks again.
+
 A webhook can be bypassed: it does not see objects created before it was installed, nor updates to the `/status` subresource. The rules that protect against code execution are therefore checked a second time when they are applied, namely the `sp_configure` allow-list, the opt-in for privileged roles and the opt-in for deployments as `sa`. The webhook has no `DELETE` handling, since deletions are covered by finalizers, and it is served over TLS only; its paths return 404 on the plain-HTTP metrics port.
 
 ## CRD schemas

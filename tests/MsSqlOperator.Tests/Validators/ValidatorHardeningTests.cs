@@ -57,6 +57,81 @@ public class ValidatorHardeningTests
         Assert.True(result.Valid);
     }
 
+    // ── A final newline is not part of a name ──────────
+
+    [Fact]
+    public void NamesEndingWithANewline_AreRefused()
+    {
+        // In .NET, "$" also matches before a final newline.
+        var kubernetes = new MsSqlOperator.Tests.Fakes.FakeKubernetesClient();
+        var database = new SqlDatabaseValidator(kubernetes, Microsoft.Extensions.Logging.Abstractions.NullLogger<SqlDatabaseValidator>.Instance);
+        SqlDatabase Db(string name, string? collation = null, string? growth = null) => new()
+        {
+            Spec = new SqlDatabaseSpec
+            {
+                InstanceRef = new() { Name = "sql" },
+                DatabaseName = name,
+                Collation = collation,
+                Files = growth is null ? null : new() { Data = new() { Growth = growth } },
+            },
+        };
+        Assert.True(database.ValidateSpec(Db("app", "French_CI_AS", "10%")).Valid);
+        Assert.False(database.ValidateSpec(Db("app\n")).Valid);
+        Assert.False(database.ValidateSpec(Db("app", "French_CI_AS\n")).Valid);
+        Assert.False(database.ValidateSpec(Db("app", growth: "10%\n")).Valid);
+
+        var agDatabase = new SqlAvailabilityGroupDatabaseValidator(kubernetes, Microsoft.Extensions.Logging.Abstractions.NullLogger<SqlAvailabilityGroupDatabaseValidator>.Instance);
+        Assert.False(agDatabase.ValidateSpec(new SqlAvailabilityGroupDatabase
+        {
+            Spec = new SqlAvailabilityGroupDatabaseSpec { AvailabilityGroupRef = new() { Name = "ag" }, DatabaseName = "app\n" },
+        }).Valid);
+
+        Assert.NotNull(PodAnnotationsValidator.Validate(new() { ["example.com/key\n"] = "x" }, "podAnnotations"));
+        Assert.NotNull(PodAnnotationsValidator.Validate(new() { ["example.com\n/key"] = "x" }, "podAnnotations"));
+        Assert.Null(PodAnnotationsValidator.Validate(new() { ["example.com/key"] = "x" }, "podAnnotations"));
+
+        Assert.NotNull(TopologySpreadValidator.Validate(null, null, "pool\n", isSinglePod: false, []));
+        Assert.Null(TopologySpreadValidator.Validate(null, null, "pool", isSinglePod: false, []));
+        Assert.False(new SqlTdeCertificateValidator().Create(Tde(c => c.Certificate.LogicalName = "tde-cert\n"), false).Valid);
+        Assert.True(new SqlAgentJobValidator().Create(Job("233000"), false).Valid);
+        Assert.False(new SqlAgentJobValidator().Create(Job("233000\n"), false).Valid);
+    }
+
+    private static SqlAgentJob Job(string startTime) => new()
+    {
+        Spec = new SqlAgentJobSpec
+        {
+            Target = new TargetSelector { Instances = ["sql"] },
+            Job = new JobDefinitionSpec
+            {
+                Name = "nightly",
+                Owner = "job_owner",
+                Steps = [new JobStepSpec { Name = "run", Command = "SELECT 1", Order = 1 }],
+                Schedules = [new JobScheduleSpec { Name = "night", FrequencyType = "Daily", FrequencyInterval = 1, SubdayType = "Once", StartTime = startTime }],
+            },
+        },
+    };
+
+    [Theory]
+    [InlineData("owner/repo", null, true)]
+    [InlineData("owner/repo\n", null, false)]
+    [InlineData("owner/repo", "0123456789abcdef0123456789abcdef01234567", true)]
+    [InlineData("owner/repo", "0123456789abcdef0123456789abcdef01234567\n", false)]
+    public void GitHubSource_IsExact(string repository, string? sha, bool valid)
+    {
+        var result = new SqlStoredProcedureValidator().Create(new SqlStoredProcedure
+        {
+            Spec = new SqlStoredProcedureSpec
+            {
+                Target = new TargetSelector { Instances = ["sql"] },
+                Databases = ["app"],
+                GitHub = new GitHubSourceSpec { Repository = repository, Ref = sha is null ? null : new GitHubRefSpec { Sha = sha } },
+            },
+        }, false);
+
+        Assert.True(valid == result.Valid, result.Message);
+    }
+
     // ── sp_configure allowlist ─────────────────────────
 
     private static SqlConfiguration Config(string advName, bool allowDangerous = false) => new()

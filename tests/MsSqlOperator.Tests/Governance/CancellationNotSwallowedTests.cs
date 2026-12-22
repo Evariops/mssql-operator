@@ -27,7 +27,7 @@ public partial class CancellationNotSwallowedTests
     public void CatchAlls_LetTheCallersCancellationThrough()
     {
         var hits = new List<string>();
-        foreach (var dir in new[] { "Controllers", "Finalizers", "Services", Path.Combine("Operator", "ViewApi") })
+        foreach (var dir in new[] { "Controllers", "Finalizers", "Services", Path.Combine("Operator", "ViewApi"), Path.Combine("Operator", "Webhooks"), "Validators" })
             foreach (var file in Directory.EnumerateFiles(Path.Combine(SourceRoot, dir), "*.cs", SearchOption.AllDirectories))
             {
                 var relative = Path.GetRelativePath(SourceRoot, file);

@@ -45,7 +45,7 @@ The annotation `mssql-operator.evariops.com/node-maintenance` on a resource lowe
 
 ## Eviction webhook
 
-The chart registers a validating webhook on `pods/eviction` while the mode is not `Off`. Every replica of the operator serves it. It is configured with `failurePolicy: Ignore` and a 3-second timeout, whatever `webhook.failurePolicy` says: when the operator is down, slow or unreachable, evictions go on at once. Every eviction of the cluster goes through it; `operator.nodeMaintenance.evictionWebhook.namespaceSelector` limits it to the namespaces of the SQL resources.
+The chart registers a validating webhook on `pods/eviction` while the mode is not `Off`. Every replica of the operator serves it. It is configured with `failurePolicy: Ignore` and a 3-second timeout, whatever `webhook.failurePolicy` says: when the operator is down, slow or unreachable, evictions go on at once. Every eviction of the cluster goes through it; `operator.nodeMaintenance.evictionWebhook.namespaceSelector` limits it to the namespaces of the SQL resources, which is recommended on a cluster that runs other workloads: the drain of any node otherwise costs a call to the operator and a read of the pod for each of its pods. The selector must cover every namespace that holds a `SqlAvailabilityGroup`; the replicas of the others leave without a verdict.
 
 For each eviction, the webhook reads the pod. A pod the operator does not manage is allowed at once. For a pod of an availability group or of a `SqlInstance`, the webhook records the request on the pod, except in a dry-run:
 

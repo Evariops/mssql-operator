@@ -25,7 +25,7 @@ This page lists the main Helm values, the view API resources and the metrics. Al
 | `operator.nodeMaintenance.disruptionTaints` | `[]` | Taint keys that announce a node removal, on top of the built-in ones. |
 | `operator.nodeMaintenance.evictionDeadlineSeconds.node` | `210` | Longest delay of an eviction asked under a node identity (`system:node:*`, the drain of `talosctl upgrade`). |
 | `operator.nodeMaintenance.evictionDeadlineSeconds.other` | `600` | Longest delay of an eviction asked by any other requester. |
-| `operator.nodeMaintenance.evictionWebhook.namespaceSelector` | `{}` | Namespaces whose evictions go through the `pods/eviction` webhook. |
+| `operator.nodeMaintenance.evictionWebhook.namespaceSelector` | `{}` | Namespaces whose evictions go through the `pods/eviction` webhook; all of them when empty. Recommended: the namespaces of the SQL resources ([Eviction webhook](../guide/node-maintenance.md#eviction-webhook)). |
 | `operator.targetCircuitBreakers` | `Shadow` | `Off`, `Shadow` (log only) or `Enforce` (fail fast on a server seen down recently). |
 | `operator.automation.maxMode` | `Apply` | Ceiling of every resource's `spec.automation.mode`. `Plan` or `Observe` holds every disruptive and destructive action in the cluster. See [Automation modes](../guide/operating.md#automation-mode). |
 | `operator.automation.maxDestructivePerHour` | `3` | Destructive actions pre-authorized by `spec.automation.preAuthorized` that the whole operator may run in an hour. `0` makes each of them wait for approval. |
