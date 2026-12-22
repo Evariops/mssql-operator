@@ -1,5 +1,6 @@
 using k8s.Models;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 using MsSqlOperator.Core.Safety;
 using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
@@ -29,11 +30,25 @@ public class TargetIsolationTests
     }
 
     [Fact]
-    public void CircuitBreaker_Shadow_NeverRefuses()
+    public void CircuitBreaker_Shadow_SaysWhatItWouldRefuse_NeverRefuses()
     {
-        var health = new EndpointHealth(SwitchMode.Shadow);
+        var log = new RecordingLogger();
+        var health = new EndpointHealth(SwitchMode.Shadow, logger: log);
+
         health.MarkDown("ag-1", "unreachable");
-        health.Check("ag-1");
+        health.Check("ag-1"); // does not throw
+        health.Check("ag-2");
+
+        Assert.Contains("ag-1 would fail fast (unreachable)", Assert.Single(log.Messages));
+    }
+
+    private sealed class RecordingLogger : ILogger<EndpointHealth>
+    {
+        public readonly List<string> Messages = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Messages.Add(formatter(state, exception));
     }
 
     [Fact]

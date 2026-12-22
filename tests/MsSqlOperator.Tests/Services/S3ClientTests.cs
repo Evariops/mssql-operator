@@ -72,7 +72,11 @@ public class S3ClientTests
     public async Task PlaintextEndpoint_AllowedWithOptIn()
     {
         var conn = Conn with { Endpoint = "http://minio.local", AllowInsecureEndpoint = true };
-        await new S3Client(new HttpClient(new CapturingHandler())).GetObjectAsync(conn, "k");
+        var handler = new CapturingHandler();
+
+        await new S3Client(new HttpClient(handler)).GetObjectAsync(conn, "k");
+
+        Assert.Equal("http://minio.local/bucket/k", handler.Last?.RequestUri?.AbsoluteUri);
     }
 
     [Fact]

@@ -13,7 +13,7 @@ public class DatabaseFilterTests
         var allDbs = new List<string> { "AppDb", "LogDb", "MetricsDb" };
         var result = _filter.Apply(allDbs, ["AppDb", "LogDb"], null);
 
-        Assert.Equivalent(new[] { "AppDb", "LogDb" }, result);
+        Assert.Equivalent(new[] { "AppDb", "LogDb" }, result, strict: true);
     }
 
     [Fact]
@@ -22,7 +22,7 @@ public class DatabaseFilterTests
         var allDbs = new List<string> { "AppDb", "LogDb" };
         var result = _filter.Apply(allDbs, null, null);
 
-        Assert.Equivalent(allDbs, result);
+        Assert.Equivalent(allDbs, result, strict: true);
     }
 
     [Fact]
@@ -33,7 +33,7 @@ public class DatabaseFilterTests
 
         var result = _filter.Apply(allDbs, null, filter);
 
-        Assert.Equivalent(new[] { "App_Prod", "App_Staging" }, result);
+        Assert.Equivalent(new[] { "App_Prod", "App_Staging" }, result, strict: true);
     }
 
     [Fact]
@@ -44,7 +44,7 @@ public class DatabaseFilterTests
 
         var result = _filter.Apply(allDbs, null, filter);
 
-        Assert.Equivalent(new[] { "AppDb", "LogDb" }, result);
+        Assert.Equivalent(new[] { "AppDb", "LogDb" }, result, strict: true);
     }
 
     [Fact]
@@ -59,7 +59,7 @@ public class DatabaseFilterTests
 
         var result = _filter.Apply(allDbs, null, filter);
 
-        Assert.Equivalent(new[] { "App_Prod" }, result);
+        Assert.Equivalent(new[] { "App_Prod" }, result, strict: true);
     }
 
     [Fact]

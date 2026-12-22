@@ -12,7 +12,7 @@ public class DatabaseSelectorTests
     public void Select_AllUserDatabases_SelectsNonSystem()
     {
         var selector = new DatabaseSelectorSpec { AllUserDatabases = true };
-        Assert.Equivalent(new[] { "AnalyticsDB", "OrdersDB", "TestDB", "UsersDB" }, DatabaseSelector.Select(selector, AllDatabases));
+        Assert.Equivalent(new[] { "AnalyticsDB", "OrdersDB", "TestDB", "UsersDB" }, DatabaseSelector.Select(selector, AllDatabases), strict: true);
     }
 
     [Fact]
@@ -30,14 +30,14 @@ public class DatabaseSelectorTests
     public void Select_ByNames_SelectsExact()
     {
         var selector = new DatabaseSelectorSpec { Names = ["OrdersDB", "UsersDB"] };
-        Assert.Equivalent(new[] { "OrdersDB", "UsersDB" }, DatabaseSelector.Select(selector, AllDatabases));
+        Assert.Equivalent(new[] { "OrdersDB", "UsersDB" }, DatabaseSelector.Select(selector, AllDatabases), strict: true);
     }
 
     [Fact]
     public void Select_ByNamePatterns_SelectsMatching()
     {
         var selector = new DatabaseSelectorSpec { NamePatterns = ["*DB"] };
-        Assert.Equivalent(new[] { "AnalyticsDB", "OrdersDB", "TestDB", "UsersDB" }, DatabaseSelector.Select(selector, AllDatabases));
+        Assert.Equivalent(new[] { "AnalyticsDB", "OrdersDB", "TestDB", "UsersDB" }, DatabaseSelector.Select(selector, AllDatabases), strict: true);
     }
 
     [Fact]
@@ -77,21 +77,21 @@ public class DatabaseSelectorTests
             ExcludeNames = ["TestDB"],
             ExcludePatterns = ["Analytics*"]
         };
-        Assert.Equivalent(new[] { "OrdersDB", "UsersDB" }, DatabaseSelector.Select(selector, AllDatabases));
+        Assert.Equivalent(new[] { "OrdersDB", "UsersDB" }, DatabaseSelector.Select(selector, AllDatabases), strict: true);
     }
 
     [Fact]
     public void Select_NamePatternsAndNames_Deduplicates()
     {
         var selector = new DatabaseSelectorSpec { Names = ["OrdersDB"], NamePatterns = ["Orders*"] };
-        Assert.Equivalent(new[] { "OrdersDB" }, DatabaseSelector.Select(selector, AllDatabases));
+        Assert.Equivalent(new[] { "OrdersDB" }, DatabaseSelector.Select(selector, AllDatabases), strict: true);
     }
 
     [Fact]
     public void GetMissingExplicitNames_ReturnsNonExistent()
     {
         var selector = new DatabaseSelectorSpec { Names = ["OrdersDB", "MissingDB", "GoneDB"] };
-        Assert.Equivalent(new[] { "MissingDB", "GoneDB" }, DatabaseSelector.GetMissingExplicitNames(selector, AllDatabases));
+        Assert.Equivalent(new[] { "MissingDB", "GoneDB" }, DatabaseSelector.GetMissingExplicitNames(selector, AllDatabases), strict: true);
     }
 
     [Fact]
