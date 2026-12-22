@@ -115,6 +115,17 @@ public interface IKubernetesClient
         where T : class, IKubernetesObject<V1ObjectMeta>;
 
     /// <summary>
+    /// <see cref="ApplyAsync{T}"/> for a periodic convergence: the call is skipped when the desired
+    /// object is the one last applied <em>and</em> the watch shows the live object at the version that
+    /// apply returned. A change made by hand, metadata included, moves that version and is repaired at
+    /// the next pass; a full apply still runs every 10 to 15 minutes. Returns nothing: a caller that
+    /// needs the live object calls <see cref="ApplyAsync{T}"/>.
+    /// </summary>
+    async Task EnsureAppliedAsync<T>(T entity, CancellationToken ct = default)
+        where T : class, IKubernetesObject<V1ObjectMeta>
+        => await ApplyAsync(entity, ct);
+
+    /// <summary>
     /// The same server-side apply with <c>dryRun=All</c>: returns the object the API server would
     /// store (merged with the fields of other managers, defaulted, mutated by webhooks) without
     /// persisting anything.
