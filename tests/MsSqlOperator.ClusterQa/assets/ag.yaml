@@ -30,9 +30,9 @@ spec:
   acceptEula: true
   edition: Developer                 # Enterprise feature set, no license — AG-capable
   replicas:
-    count: 2
-    synchronousCount: 2              # both replicas SYNCHRONOUS_COMMIT
-    requiredSynchronizedSecondariesToCommit: 1   # commit waits for the secondary => zero data loss
+    count: 3
+    synchronousCount: 3              # every replica SYNCHRONOUS_COMMIT
+    durability: Quorum               # commit waits for a secondary => zero data loss
   replicaDefaults:
     availabilityMode: SynchronousCommit
     readableSecondary: All
@@ -48,7 +48,7 @@ spec:
       limits:   { cpu: "2",    memory: 4Gi }
     storage:
       data: { size: 8Gi }
-      log:  { size: 4Gi }
+      log:  { size: 8Gi }              # no log backup: it keeps everything load.yaml writes
       backup: { size: 4Gi }
   hadrCertificate:
     source: Generate
