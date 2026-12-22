@@ -266,4 +266,23 @@ public class SqlAgManagerTests(SqlServerFixture fixture)
                 : "DROP MASTER KEY;");
         }
     }
+
+    [Fact]
+    public async Task HealthRead_AnswersInOneBatch_OnAReplicaThatDoesNotKnowTheAg()
+    {
+        // Every statement of the batch is compiled, the ones of a primary included: a column that
+        // does not exist fails here.
+        await using var connection = await fixture.CreateConnectionAsync();
+
+        var read = await new SqlAgManager().ReadReplicaHealthAsync(connection, "no-such-ag", TestContext.Current.CancellationToken);
+
+        Assert.StartsWith("16.", read.ProductVersion, StringComparison.Ordinal);
+        Assert.False(read.HasAvailabilityGroup);
+        Assert.Null(read.Role);
+        Assert.Empty(read.ReplicaStates!);
+        Assert.Empty(read.DatabaseStates!);
+        var data = Assert.Single(read.Volumes!, v => v.PhysicalName == "/var/opt/mssql/data/");
+        Assert.InRange(data.AvailableBytes, 1, data.TotalBytes);
+        Assert.Null(read.LogUsage);
+    }
 }

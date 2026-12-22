@@ -24,7 +24,10 @@ public record AgHealthReport(
     Dictionary<string, string>? ReplicaVersionsByPod = null,
     List<string>? AuthenticationFailedReplicas = null,
     int? RequiredSynchronizedSecondaries = null,
-    List<string>? ResolvingReplicaPods = null
+    List<string>? ResolvingReplicaPods = null,
+    string? BackupPreference = null,
+    IReadOnlyDictionary<string, List<FileVolumeInfo>>? VolumesByPod = null,
+    IReadOnlyDictionary<string, LogUsageInfo>? LogUsage = null
 )
 {
     /// <summary>Replicas whose own role is RESOLVING: an old primary taken OFFLINE
@@ -54,13 +57,12 @@ public class AgHealthChecker(
         string PodName,
         bool Reachable,
         string? Warning,
-        bool MissingMembership,
-        string? Role,
-        List<AgReplicaStateInfo>? ReplicaStates,
-        List<AgDatabaseStateInfo>? DatabaseStates,
-        string? ProductVersion = null,
-        bool AuthFailed = false,
-        int? RequiredSynchronizedSecondaries = null);
+        ReplicaHealthRead? Read = null,
+        bool AuthFailed = false)
+    {
+        public bool MissingMembership => Read is { HasAvailabilityGroup: false };
+        public string? Role => Read?.Role;
+    }
 
     /// <summary>SQL Server error 18456: login failed.</summary>
     private const int LoginFailedError = 18456;
@@ -102,7 +104,7 @@ public class AgHealthChecker(
             .ToList();
 
         string? primaryReplica = null;
-        int? requiredSync = null;
+        ReplicaHealthRead? primary = null;
         var allReplicaStates = new List<AgReplicaStateInfo>();
         var allDatabaseStates = new List<AgDatabaseStateInfo>();
 
@@ -113,10 +115,9 @@ public class AgHealthChecker(
         else if (detectedPrimaries.Count == 1)
         {
             primaryReplica = detectedPrimaries[0];
-            var primaryProbe = probes.First(p => p.PodName == primaryReplica);
-            allReplicaStates = primaryProbe.ReplicaStates ?? [];
-            allDatabaseStates = primaryProbe.DatabaseStates ?? [];
-            requiredSync = primaryProbe.RequiredSynchronizedSecondaries;
+            primary = probes.First(p => p.PodName == primaryReplica).Read;
+            allReplicaStates = primary?.ReplicaStates ?? [];
+            allDatabaseStates = primary?.DatabaseStates ?? [];
         }
 
         if (primaryReplica == null)
@@ -132,15 +133,15 @@ public class AgHealthChecker(
             // the first fallback wholesale" therefore produced a report in which no replica ever
             // looked promotable. Merge instead the LOCAL row of every reachable secondary: each one
             // is the authority on its own role, sync state and per-database queues.
-            foreach (var probe in probes.Where(p => p is { Reachable: true, ReplicaStates.Count: > 0 }
+            foreach (var probe in probes.Where(p => p is { Reachable: true, Read.ReplicaStates.Count: > 0 }
                                                     && !string.Equals(p.Role, "PRIMARY", StringComparison.OrdinalIgnoreCase)))
             {
-                var local = probe.ReplicaStates!.FirstOrDefault(r =>
+                var local = probe.Read!.ReplicaStates!.FirstOrDefault(r =>
                     r.Name.Equals(probe.PodName, StringComparison.OrdinalIgnoreCase));
                 if (local is null)
                     continue;
                 allReplicaStates.Add(local);
-                allDatabaseStates.AddRange((probe.DatabaseStates ?? [])
+                allDatabaseStates.AddRange((probe.Read.DatabaseStates ?? [])
                     .Where(d => d.ReplicaName.Equals(probe.PodName, StringComparison.OrdinalIgnoreCase)));
             }
 
@@ -192,11 +193,15 @@ public class AgHealthChecker(
                         && missingMembership.Count == 0;
 
         var versions = probes
-            .Where(p => p.ProductVersion is { Length: > 0 })
-            .ToDictionary(p => p.PodName, p => p.ProductVersion!, StringComparer.OrdinalIgnoreCase);
+            .Where(p => p.Read?.ProductVersion is { Length: > 0 })
+            .ToDictionary(p => p.PodName, p => p.Read!.ProductVersion!, StringComparer.OrdinalIgnoreCase);
+        var volumes = probes
+            .Where(p => p.Read?.Volumes is not null)
+            .ToDictionary(p => p.PodName, p => p.Read!.Volumes!, StringComparer.OrdinalIgnoreCase);
 
         return new AgHealthReport(isHealthy, primaryReplica, allReplicaStates, allDatabaseStates,
-            warnings, reachableReplicas, missingMembership, detectedPrimaries, versions, authFailures, requiredSync, resolving);
+            warnings, reachableReplicas, missingMembership, detectedPrimaries, versions, authFailures,
+            primary?.RequiredSynchronizedSecondaries, resolving, primary?.BackupPreference, volumes, primary?.LogUsage);
     }
 
     /// <summary>DMV synchronization_state_desc values use spaces ("NOT SYNCHRONIZING"); some code
@@ -227,7 +232,7 @@ public class AgHealthChecker(
             var podName = $"{name}-{ordinal}";
             logger.LogWarning("Replica {Pod} did not answer within {Deadline}s, nor honoured the cancellation: counted unreachable",
                 podName, (deadline + ProbeCancellationGrace).TotalSeconds);
-            return new ReplicaProbe(podName, false, $"Replica {podName} is unreachable", false, null, null, null);
+            return new ReplicaProbe(podName, false, $"Replica {podName} is unreachable");
         }
     }
 
@@ -239,57 +244,29 @@ public class AgHealthChecker(
 
         try
         {
-            await using var conn = await connectionFactory.CreateProbeConnectionAsync(
-                fqdn, Kubernetes.SqlEndpoints.ContainerPort, saPassword, "master", ct);
+            // The probe profile also bounds each command to 5 seconds: a primary that accepts the
+            // connection and then hangs on a view held the pass until its own deadline, three times longer.
+            await using var conn = await connectionFactory.OpenAsync(
+                fqdn, Kubernetes.SqlEndpoints.ContainerPort, saPassword, SqlProfile.Probe, "master", ct);
 
-            // The engine build of every reachable replica — the failover orchestrator
-            // refuses to promote a replica older than the last known primary.
-            var version = await agManager.GetProductVersionAsync(conn, ct);
-
-            // Check if this replica knows about the AG (recreated on a blank PV)
-            if (!await agManager.AvailabilityGroupExistsAsync(conn, name, ct))
-                return new ReplicaProbe(podName, true, $"Replica {podName}: AG '{name}' not found", true, null, null, null, version);
-
-            var role = await agManager.GetLocalReplicaRoleAsync(conn, name, ct);
-
-            if (string.Equals(role, "PRIMARY", StringComparison.OrdinalIgnoreCase))
-            {
-                // Full state from a primary is authoritative. The commit durability in force
-                // (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT) is recorded too: it decides whether a
-                // later failover without this primary can be lossless.
-                var replicaStates = await agManager.GetReplicaStatesAsync(conn, name, ct);
-                var databaseStates = await agManager.GetDatabaseStatesAsync(conn, name, ct);
-                var requiredSync = await agManager.GetRequiredSyncSecondariesAsync(conn, name, ct);
-                return new ReplicaProbe(podName, true, null, false, role, replicaStates, databaseStates, version,
-                    RequiredSynchronizedSecondaries: requiredSync);
-            }
-
-            // The HADR DMVs are readable on secondaries too: capture them as fallback so that
-            // when no primary answers we still know which secondary is failover-ready.
-            try
-            {
-                var replicaStates = await agManager.GetReplicaStatesAsync(conn, name, ct);
-                var databaseStates = await agManager.GetDatabaseStatesAsync(conn, name, ct);
-                return new ReplicaProbe(podName, true, null, false, role, replicaStates, databaseStates, version);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogDebug(ex, "Could not read fallback HADR state from secondary {Pod}", podName);
-                return new ReplicaProbe(podName, true, null, false, role, null, null, version);
-            }
+            var read = await agManager.ReadReplicaHealthAsync(conn, name, ct);
+            if (!read.HasAvailabilityGroup)
+                return new ReplicaProbe(podName, true, $"Replica {podName}: AG '{name}' not found", read);
+            if (read.ReplicaStates is null)
+                logger.LogDebug("Could not read the fallback HADR state of secondary {Pod}", podName);
+            return new ReplicaProbe(podName, true, null, read);
         }
         catch (SqlException ex) when (ex.Number == LoginFailedError)
         {
             // The replica answered and refused the login — alive, not unreachable.
-            return new ReplicaProbe(podName, false, $"Replica {podName}: login failed (sa password out of sync?)", false, null, null, null,
-                AuthFailed: true);
+            return new ReplicaProbe(podName, false, $"Replica {podName}: login failed (sa password out of sync?)", AuthFailed: true);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             // The warning feeds the Ready condition — no exception text (timeouts carry measured
             // durations, so the status changed on every pass during exactly the incidents).
             logger.LogDebug(ex, "Replica {Pod} unreachable", podName);
-            return new ReplicaProbe(podName, false, $"Replica {podName} is unreachable", false, null, null, null);
+            return new ReplicaProbe(podName, false, $"Replica {podName} is unreachable");
         }
     }
 }
