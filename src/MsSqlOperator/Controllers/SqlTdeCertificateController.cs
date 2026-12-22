@@ -791,13 +791,14 @@ public class SqlTdeCertificateController(
                 {
                     var (certBytes, keyBytes) = await sqlTdeManager.BackupCertificateWithPasswordAsync(conn, version.SqlCertificateName, pwd, ct);
                     await CreateSourceSecretAsync(entity, version, certBytes, keyBytes, pwd, ct);
-                    version.SourceSecretSeen = true;
+                    version.UseGenerated(certBytes, keyBytes, pwd);
                     await eventPublisher.PublishAsync(entity, "SourceSecretRestored",
                         $"The source Secret '{version.SourceSecretName}' of certificate '{version.SqlCertificateName}' was missing " +
                         "and has been re-exported from SQL Server: the private key had no backup at all.", "Warning", ct);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
+                    version.KeyNotExported = true;
                     logger.LogError(ex,
                         "TDE certificate {Cert} exists but its source secret {Secret} is missing and could not be re-exported — " +
                         "the private key has NO backup", version.SqlCertificateName, version.SourceSecretName);
@@ -813,16 +814,24 @@ public class SqlTdeCertificateController(
 
         if (version.NeedsGeneration)
         {
+            // Every target gets the same certificate, and the source Secret holds one key. A second
+            // certificate of the same name would leave the first one without any copy of its key.
+            if (version.KeyNotExported)
+                throw new InvalidOperationException(
+                    $"TDE certificate {version.SqlCertificateName} was created on another target but its private key could not be saved yet: " +
+                    "it is not generated a second time.");
+
             await sqlTdeManager.CreateCertificateAsync(conn, version.SqlCertificateName,
                 version.Subject ?? $"TDE Certificate {version.SqlCertificateName}",
                 version.ExpiryDate, ct);
+            version.KeyNotExported = true;
 
             var password = await ResolveOrGenerateEncryptionPasswordAsync(entity, version, ct);
             var (certBytes, keyBytes) = await sqlTdeManager.BackupCertificateWithPasswordAsync(conn, version.SqlCertificateName, password, ct);
 
             // Always persist the password next to the private key so the backup is recoverable.
             await CreateSourceSecretAsync(entity, version, certBytes, keyBytes, password, ct);
-            version.SourceSecretSeen = true;
+            version.UseGenerated(certBytes, keyBytes, password);
 
             var tp = await sqlTdeManager.GetCertificateThumbprintAsync(conn, version.SqlCertificateName, ct);
             return (tp, password);
@@ -1694,6 +1703,9 @@ public class SqlTdeCertificateController(
         /// <summary>The source Secret was read, or created, during this pass.</summary>
         public bool SourceSecretSeen { get; set; }
 
+        /// <summary>The certificate exists on a target, and its key is in no Secret yet.</summary>
+        public bool KeyNotExported { get; set; }
+
         /// <summary>The thumbprints whose archive Secret was confirmed during this pass.</summary>
         public HashSet<string> Archived { get; } = [];
 
@@ -1702,6 +1714,16 @@ public class SqlTdeCertificateController(
 
         /// <summary>The S3 object of each thumbprint.</summary>
         public Dictionary<string, string> S3ObjectKeys { get; } = [];
+
+        /// <summary>The certificate a target generated, now in the source Secret: the next targets import
+        /// it, as they do on a later pass.</summary>
+        public void UseGenerated(byte[] certBytes, byte[] keyBytes, string password)
+        {
+            (CertBytes, KeyBytes, Password) = (certBytes, keyBytes, password);
+            NeedsGeneration = false;
+            KeyNotExported = false;
+            SourceSecretSeen = true;
+        }
     }
 
     /// <summary>The databases of one target and what is known of their encryption keys.

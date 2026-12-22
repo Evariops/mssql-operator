@@ -658,6 +658,48 @@ public class SqlTdeCertificateControllerTests
         Assert.Single(_tdeManager.EnableEncryptionCalls);
     }
 
+    private SqlTdeCertificate OperatorManaged(params string[] instances)
+    {
+        var entity = InstanceTarget();
+        _targetResolver.Resolved = [.. instances.Select(Instance)];
+        entity.Spec.Certificate.Source = new CertificateSourceSpec
+        {
+            Type = "OperatorManaged",
+            OperatorManaged = new OperatorManagedCertificateSourceSpec(),
+        };
+        _tdeManager.CertificateExists = _ => false;
+        return entity;
+    }
+
+    [Fact]
+    public async Task ReconcileAsync_GeneratedCertificate_IsTheSameOnEveryTarget()
+    {
+        // The source Secret holds one key: a second certificate generated under the same name would
+        // encrypt the databases of its instance with a key that exists nowhere else.
+        var entity = OperatorManaged("i1", "i2", "i3");
+
+        await _controller.ReconcileAsync(entity, CancellationToken.None);
+
+        Assert.Single(_tdeManager.CreateCertificateCalls);
+        var secret = Assert.Single(_k8s.Created<V1Secret>());
+        var imports = _tdeManager.ArgsFor("RestoreCertificateWithPasswordAsync").ToList();
+        Assert.Equal(["i2", "i3"], imports.Select(a => a[0]));
+        Assert.All(imports, a => Assert.Same(secret.Data["private-key.pvk"], a[3]));
+    }
+
+    [Fact]
+    public async Task ReconcileAsync_GeneratedKeyNotSaved_NoOtherTargetGeneratesOne()
+    {
+        var entity = OperatorManaged("i1", "i2");
+        _tdeManager.BackupWithPasswordFailure = new InvalidOperationException("export failed");
+
+        await _controller.ReconcileAsync(entity, CancellationToken.None);
+
+        Assert.Single(_tdeManager.CreateCertificateCalls);
+        Assert.Empty(_k8s.Created<V1Secret>());
+        Assert.Contains(_eventPublisher.Calls, c => c.Reason == "TargetUnreachable" && c.Message.Contains("i2") && c.Message.Contains("could not be saved"));
+    }
+
     // ── Availability group: how many sessions, and what a write still asks for ──
 
     [Fact]
