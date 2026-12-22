@@ -157,13 +157,15 @@ public class VolumeAutoGrower(
     private async Task AlignWithPeersAsync(SqlAvailabilityGroup ag, List<string> grown, List<string> blocked, CancellationToken ct)
     {
         var ns = ag.Metadata.NamespaceProperty;
-        foreach (var template in new[] { "data", "log" })
+        string[] templates = ["data", "log"];
+        var snapshot = new StatefulSetSnapshot(kubernetesClient, ns, ag.Metadata.Name);
+        // Every claim at once: one after the other, they held the pass of a stable AG for 2 × R reads.
+        await snapshot.ClaimsAsync(templates.SelectMany(t => snapshot.ClaimNames(t, ag.Spec.Replicas.Count)), ct);
+        foreach (var template in templates)
         {
-            var pvcs = new List<V1PersistentVolumeClaim>();
-            for (var i = 0; i < ag.Spec.Replicas.Count; i++)
-                if (await kubernetesClient.GetAsync<V1PersistentVolumeClaim>($"{template}-{ag.Metadata.Name}-{i}", ns, ct) is
-                    { Metadata.DeletionTimestamp: null, Spec.Resources.Requests: { } requests } pvc && requests.ContainsKey("storage"))
-                    pvcs.Add(pvc);
+            var pvcs = (await snapshot.ClaimsAsync(snapshot.ClaimNames(template, ag.Spec.Replicas.Count), ct))
+                .Where(p => p is { Metadata.DeletionTimestamp: null, Spec.Resources.Requests: { } requests } && requests.ContainsKey("storage"))
+                .ToList();
             if (pvcs.Count < 2)
                 continue;
 
