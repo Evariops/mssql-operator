@@ -111,7 +111,12 @@ operator:
       other: 600
     # The validating webhook on pods/eviction (failurePolicy: Ignore, 3 s timeout). It is
     # served while mode is not Off and webhook.enabled is true. Every eviction of the cluster goes
-    # through it; namespaceSelector limits it to the namespaces of the SQL resources.
+    # through it, one API read each; namespaceSelector limits it to the namespaces of the SQL resources,
+    # worth it on a large cluster that evicts a lot. A namespace the selector misses loses the delay
+    # and the planned failover of its evictions, without any error, so label the namespaces before:
+    #   namespaceSelector:
+    #     matchLabels:
+    #       mssql-operator.evariops.com/eviction-webhook: enabled
     evictionWebhook:
       namespaceSelector: {}
   # The actuation gateway.
