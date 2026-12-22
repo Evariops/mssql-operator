@@ -109,4 +109,47 @@ public class MaintenanceSignalsTests
         signals.MarkPodsSeeded("Pod (instance)");
         Assert.True(signals.IsSynced);
     }
+
+    [Fact]
+    public void PodsOfAnOwner_AreThoseOfTheWatch_WhateverTheOrderOfTheEvents()
+    {
+        // The pods are also indexed by owner; a verdict is worked out from what the index says.
+        const string kind = "SqlAvailabilityGroup";
+        var random = new Random(42);
+        var signals = new MaintenanceSignals();
+        var expected = new Dictionary<string, (string Kind, string Owner, string Node)>();
+        string[] kinds = [kind, "SqlInstance"];
+        for (var step = 0; step < 3000; step++)
+        {
+            var ownerKind = kinds[random.Next(2)];
+            var owner = $"prod/{random.Next(4)}";
+            var pod = $"pod-{random.Next(12):00}";
+            var node = $"n{random.Next(3)}";
+            switch (random.Next(10))
+            {
+                case 0: // a relist of one kind
+                    var listed = Enumerable.Range(0, 12).Where(_ => random.Next(2) == 0).Select(i => $"pod-{i:00}").ToList();
+                    signals.ReplacePods(ownerKind, listed.Select(name => (owner, Pod(name, node))).ToList());
+                    foreach (var gone in expected.Where(e => e.Value.Kind == ownerKind).Select(e => e.Key).ToList())
+                        expected.Remove(gone);
+                    foreach (var name in listed)
+                        expected[name] = (ownerKind, owner, node);
+                    break;
+                case < 4:
+                    signals.ForgetPod(Pod(pod, node));
+                    expected.Remove(pod);
+                    break;
+                default: // new, changed, or of another owner
+                    signals.ObservePod(ownerKind, owner, Pod(pod, node));
+                    expected[pod] = (ownerKind, owner, node);
+                    break;
+            }
+
+            foreach (var k in kinds)
+                for (var o = 0; o < 4; o++)
+                    Assert.Equal(expected.Where(e => e.Value.Kind == k && e.Value.Owner == $"prod/{o}").Select(e => (e.Key, (string?)e.Value.Node)).Order(),
+                        signals.PodsOf(k, $"prod/{o}").Select(p => (p.Name, p.Node)));
+            Assert.Equal(expected.Values.Where(e => e.Node == "n1").Select(e => (e.Kind, e.Owner)).Distinct().Order(), signals.OwnersOn("n1").Order());
+        }
+    }
 }

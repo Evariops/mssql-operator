@@ -528,4 +528,19 @@ public class EvictionVerdictPublisherTests
         Assert.Equal([false, false, true], replicas.Select(r => r.Seeding));
         Assert.Equal(["n0", "n1", "n2"], replicas.Select(r => r.Node));
     }
+
+    [Fact]
+    public async Task PassWithoutARequestNorASignal_WorksOutNothing_AndEndsTheRelease()
+    {
+        Seed(Pod("ag-0", "n1"), Pod("ag-1", "n2"), Pod("ag-2", "n3"));
+        var (publisher, _) = Create();
+        var ag = Ag(new Dictionary<string, string> { [MaintenanceObserver.ReleaseAnnotation] = "true" });
+        // Any reading of the states fails: this pass does not need them.
+        var health = new AgHealthReport(true, "ag-0", null!, null!, [], [], []);
+
+        Assert.False(await publisher.PublishAsync(ag, health, null, CancellationToken.None));
+
+        Assert.Single(_client.PatchMetadataCalls);
+        Assert.Empty(_client.PatchPodAnnotationsCalls);
+    }
 }
