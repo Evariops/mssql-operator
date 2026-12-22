@@ -123,6 +123,25 @@ public class ActuationTests
     }
 
     [Fact]
+    public void PlanStore_Full_ForgetsThePlanDecidedTheLongestAgo()
+    {
+        // Past the limit, the plan of a new resource was not recorded at all: nothing said which id to approve.
+        var store = new PlanStore();
+        PlannedAction At(int minute) => new($"id-{minute}", "Failover", "Disruptive", "ag-1", "fail over", "Auto", "", true,
+            new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).AddMinutes(minute));
+        for (var i = 0; i < PlanStore.MaxResources; i++)
+            store.Record($"SqlUser/db/u{i}", At(i));
+        store.Record("SqlUser/db/u0", At(PlanStore.MaxResources)); // u1 is now the oldest
+
+        store.Record("SqlUser/db/new", At(PlanStore.MaxResources + 1));
+
+        Assert.Single(store.Get("SqlUser/db/new"));
+        Assert.NotEmpty(store.Get("SqlUser/db/u0"));
+        Assert.Empty(store.Get("SqlUser/db/u1"));
+        Assert.Equal(PlanStore.MaxResources, store.All().Count);
+    }
+
+    [Fact]
     public async Task OperatorPlans_ListsTheDecisions()
     {
         await Assert.ThrowsAsync<ActionWithheldException>(() => _gateway.RunAsync(Ag(), Drop(), _ => Task.CompletedTask, CancellationToken.None));
