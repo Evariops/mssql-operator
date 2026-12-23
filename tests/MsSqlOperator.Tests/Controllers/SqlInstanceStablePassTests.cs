@@ -199,7 +199,7 @@ public class SqlInstanceStablePassTests
         var status = await PassAsync();
 
         Assert.Equal(("Running", "16.0.4175.1"), (status.Phase, status.ProductVersion));
-        Assert.Equal(1, _server.Count(nameof(ISqlServerManager.GetCurrentConfigAsync))); // read where it is written
+        Assert.Equal(1, _server.Count(nameof(ISqlServerManager.GetConfigAsync))); // read where it is written
         Assert.Empty(_server.SpConfigureCalls);
         Assert.True(status.Memory!.Aligned);
     }

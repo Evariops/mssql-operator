@@ -4,19 +4,6 @@ namespace MsSqlOperator.Services.SqlServer;
 
 public class SqlServerManager : ISqlServerManager
 {
-    public async Task<Dictionary<string, int>> GetCurrentConfigAsync(SqlConnection connection, CancellationToken ct = default)
-    {
-        var config = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT name, CAST(value_in_use AS INT) FROM sys.configurations";
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-        {
-            config[reader.GetString(0)] = reader.GetInt32(1);
-        }
-        return config;
-    }
-
     public async Task<Dictionary<string, ConfigValue>> GetConfigAsync(SqlConnection connection, IReadOnlyCollection<string>? names = null, CancellationToken ct = default)
     {
         var config = new Dictionary<string, ConfigValue>(StringComparer.OrdinalIgnoreCase);

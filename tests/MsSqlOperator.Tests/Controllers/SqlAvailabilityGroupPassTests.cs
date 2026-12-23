@@ -324,7 +324,7 @@ public class SqlAvailabilityGroupPassTests
         Assert.All(_connections.Calls, c => Assert.Equal(SqlProfile.Hadr, c.Profile));
         Assert.Equal(3, _ag.Count("EnsureEndpointKeyUsableAsync"));
         Assert.Equal(3, _k8s.CreateCalls.OfType<V1Secret>().Count(s => s.Metadata.Name.EndsWith("-smk-backup", StringComparison.Ordinal)));
-        Assert.Equal(3, _server.Count("GetCurrentConfigAsync"));
+        Assert.Equal(3, _server.Count("GetConfigAsync"));
         Assert.True(_entity.Status!.Memory!.Aligned);
     }
 
@@ -360,7 +360,7 @@ public class SqlAvailabilityGroupPassTests
 
         await PassAsync();
 
-        Assert.Equal(2, _server.Count("GetCurrentConfigAsync"));
+        Assert.Equal(2, _server.Count("GetConfigAsync"));
         Assert.False(_entity.Status!.Memory!.Aligned);
         Assert.Contains("ag-1: login timeout", Condition("SmkBackupSucceeded")!.Message);
         Assert.Equal("Running", _entity.Status.Phase);

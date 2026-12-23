@@ -11,7 +11,6 @@ public sealed record TempDbFile(string Name, string Path, bool IsData);
 
 public interface ISqlServerManager
 {
-    Task<Dictionary<string, int>> GetCurrentConfigAsync(Microsoft.Data.SqlClient.SqlConnection connection, CancellationToken ct = default);
     /// <summary>The options <paramref name="names"/> of <c>sys.configurations</c>, or all of them.</summary>
     Task<Dictionary<string, ConfigValue>> GetConfigAsync(Microsoft.Data.SqlClient.SqlConnection connection, IReadOnlyCollection<string>? names = null, CancellationToken ct = default);
     /// <summary>Recovery model and data-file growth (MB, null for a percentage) of the model database.</summary>

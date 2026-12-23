@@ -581,9 +581,9 @@ public class SqlInstanceController(
                 var host = $"{name}-0.{name}.{ns}.svc.cluster.local";
                 await using var conn = await connectionFactory.OpenAsync(host, SqlEndpoints.ContainerPort, saPassword, SqlProfile.Ddl, "master", ct);
 
-                var currentConfig = await sqlServerManager.GetCurrentConfigAsync(conn, ct);
-                var currentMax = currentConfig.GetValueOrDefault("max server memory (MB)", 0);
-                var currentMin = currentConfig.GetValueOrDefault("min server memory (MB)", 0);
+                var currentConfig = await sqlServerManager.GetConfigAsync(conn, SpConfigure.MemoryOptions, ct);
+                var currentMax = currentConfig.GetValueOrDefault("max server memory (MB)").InUse;
+                var currentMin = currentConfig.GetValueOrDefault("min server memory (MB)").InUse;
                 if (!Aligned(currentMax, currentMin))
                 {
                     var values = new Dictionary<string, int>();

@@ -179,4 +179,18 @@ public class PureRulesTests
         Assert.Equal([1222, 3226], Assert.Single(config.Status.ManagedTraceFlags!).Flags);
         Assert.Equal(0, Assert.Single(config.Status.OriginalSettings!).Value);
     }
+
+    // Value, value in use, dynamic, wanted.
+    [Theory]
+    [InlineData("max degree of parallelism", 4, 4, true, 4, false)]
+    [InlineData("max degree of parallelism", 4, 0, true, 4, true)] // set, never committed
+    [InlineData("fill factor (%)", 90, 0, false, 90, false)] // waits for a restart
+    [InlineData("fill factor (%)", 0, 0, false, 90, true)]
+    [InlineData("min server memory (MB)", 8, 16, true, 8, false)] // the engine runs a lower floor at 16
+    [InlineData("min server memory (MB)", 8, 16, true, 0, true)]
+    [InlineData("min server memory (MB)", 0, 16, true, 1024, true)]
+    [InlineData("min server memory (MB)", 0, 1024, true, 0, true)]
+    public void SpConfigure_IsWrittenOnlyWhenTheServerWouldChange(string name, int value, int inUse, bool dynamic, int wanted, bool differs)
+        => Assert.Equal(differs, MsSqlOperator.Services.SqlServer.SpConfigure.Differs(name,
+            new MsSqlOperator.Services.SqlServer.ConfigValue(value, inUse, dynamic), wanted));
 }

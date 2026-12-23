@@ -32,6 +32,9 @@ public static class SpConfigure
     private const string AdvancedOptions = "show advanced options";
     private const string MinServerMemory = "min server memory (MB)";
 
+    /// <summary>What <c>spec.memory</c> of a server is written to.</summary>
+    public static readonly IReadOnlyCollection<string> MemoryOptions = ["max server memory (MB)", MinServerMemory];
+
     /// <summary>
     /// Whether <paramref name="name"/> must be set to reach <paramref name="wanted"/>. An option that needs
     /// a restart keeps its old value in use until then, and the engine runs 'min server memory (MB)' at 16

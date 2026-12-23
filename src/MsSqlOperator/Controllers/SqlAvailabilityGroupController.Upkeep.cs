@@ -265,11 +265,11 @@ public partial class SqlAvailabilityGroupController
     {
         try
         {
-            var current = await sqlServerManager.GetCurrentConfigAsync(connection, ct);
+            var current = await sqlServerManager.GetConfigAsync(connection, SpConfigure.MemoryOptions, ct);
             var values = new Dictionary<string, int>();
-            if (current.GetValueOrDefault("max server memory (MB)", 0) != expected.SqlMaxMb)
+            if (SpConfigure.Differs("max server memory (MB)", current.GetValueOrDefault("max server memory (MB)"), expected.SqlMaxMb))
                 values["max server memory (MB)"] = expected.SqlMaxMb;
-            if (expected.SqlMinMb > 0 && current.GetValueOrDefault("min server memory (MB)", 0) != expected.SqlMinMb)
+            if (expected.SqlMinMb > 0 && SpConfigure.Differs("min server memory (MB)", current.GetValueOrDefault("min server memory (MB)"), expected.SqlMinMb))
                 values["min server memory (MB)"] = expected.SqlMinMb;
             if (values.Count > 0)
             {

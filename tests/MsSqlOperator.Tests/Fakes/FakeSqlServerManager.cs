@@ -28,8 +28,6 @@ public sealed class FakeSqlServerManager : FakeBase, ISqlServerManager
     public Task<List<string>> GetDatabaseNamesAsync(SqlConnection connection, CancellationToken ct = default)
         => Reply([connection], () => DatabaseNames, ct);
 
-    public Task<Dictionary<string, int>> GetCurrentConfigAsync(SqlConnection c, CancellationToken ct = default)
-        => Reply([c], () => ConfigOf(c).ToDictionary(o => o.Key, o => o.Value.InUse, StringComparer.OrdinalIgnoreCase), ct);
     public Task<Dictionary<string, ConfigValue>> GetConfigAsync(SqlConnection c, IReadOnlyCollection<string>? names = null, CancellationToken ct = default)
         => Reply([c, names], () => ConfigOf(c).Where(o => names is null || names.Contains(o.Key, StringComparer.OrdinalIgnoreCase))
             .ToDictionary(StringComparer.OrdinalIgnoreCase), ct);

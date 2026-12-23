@@ -6,12 +6,12 @@ namespace MsSqlOperator.IntegrationTests;
 public class SqlServerManagerTests(SqlServerFixture fixture)
 {
     [Fact]
-    public async Task GetCurrentConfig_ReturnsConfigDictionary()
+    public async Task GetConfig_WithoutNames_ReadsEveryOption()
     {
         await using var connection = await fixture.CreateConnectionAsync();
         var manager = new SqlServerManager();
 
-        var config = await manager.GetCurrentConfigAsync(connection);
+        var config = await manager.GetConfigAsync(connection);
 
         Assert.NotEmpty(config);
         Assert.Contains("max degree of parallelism", config);
@@ -25,8 +25,8 @@ public class SqlServerManagerTests(SqlServerFixture fixture)
 
         await manager.ApplyConfigurationAsync(connection, new Dictionary<string, int> { ["max degree of parallelism"] = 2 });
 
-        var config = await manager.GetCurrentConfigAsync(connection);
-        Assert.Equal(2, config["max degree of parallelism"]);
+        var config = await manager.GetConfigAsync(connection);
+        Assert.Equal(2, config["max degree of parallelism"].InUse);
     }
 
     [Fact]
@@ -35,8 +35,8 @@ public class SqlServerManagerTests(SqlServerFixture fixture)
         // RECONFIGURE commits every pending value; the operator's must not commit a DBA's.
         await using var connection = await fixture.CreateConnectionAsync();
         var manager = new SqlServerManager();
-        var before = (await manager.GetCurrentConfigAsync(connection))["max degree of parallelism"];
-        var threshold = (await manager.GetCurrentConfigAsync(connection))["cost threshold for parallelism"];
+        var before = (await manager.GetConfigAsync(connection))["max degree of parallelism"].InUse;
+        var threshold = (await manager.GetConfigAsync(connection))["cost threshold for parallelism"].InUse;
         await using (var arm = connection.CreateCommand())
         {
             arm.CommandText = "EXEC sp_configure 'show advanced options', 1; RECONFIGURE; EXEC sp_configure 'cost threshold for parallelism', @value;";
@@ -50,9 +50,9 @@ public class SqlServerManagerTests(SqlServerFixture fixture)
                 new Dictionary<string, int> { ["max degree of parallelism"] = before + 1 }));
 
             Assert.Contains("cost threshold for parallelism", blocked.Pending);
-            var inUse = await manager.GetCurrentConfigAsync(connection);
-            Assert.Equal(before, inUse["max degree of parallelism"]);
-            Assert.Equal(threshold, inUse["cost threshold for parallelism"]); // still armed, not committed
+            var inUse = await manager.GetConfigAsync(connection);
+            Assert.Equal(before, inUse["max degree of parallelism"].InUse);
+            Assert.Equal(threshold, inUse["cost threshold for parallelism"].InUse); // still armed, not committed
         }
         finally
         {
