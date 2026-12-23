@@ -299,7 +299,7 @@ public class SqlAvailabilityGroupValidator(
                     ceiling = new k8s.Models.ResourceQuantity(max.Trim()).ToDecimal();
                     size = new k8s.Models.ResourceQuantity(declared.Trim()).ToDecimal();
                 }
-                catch (Exception)
+                catch (Exception e) when (e is FormatException or ArgumentException or OverflowException)
                 {
                     return Fail($"volumeAutoGrow.{field} '{max}' is not a valid Kubernetes quantity", 422);
                 }

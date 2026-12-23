@@ -84,6 +84,6 @@ public static partial class TopologySpreadValidator
     private static bool IsRequired(string? mode) =>
         mode != null && mode.Equals("Required", StringComparison.OrdinalIgnoreCase);
 
-    [GeneratedRegex(@"^[a-z0-9A-Z]([a-z0-9A-Z\-_.]{0,61}[a-z0-9A-Z])?$")]
+    [GeneratedRegex(@"^[a-z0-9A-Z]([a-z0-9A-Z\-_.]{0,61}[a-z0-9A-Z])?\z")]
     private static partial Regex Rfc1123Label();
 }

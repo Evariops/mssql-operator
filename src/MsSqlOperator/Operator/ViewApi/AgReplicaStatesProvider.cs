@@ -42,70 +42,45 @@ public sealed class AgReplicaStatesProvider(
         new() { Name = "AllowConnections", Type = "string", Priority = 1 },
     ];
 
-    public async Task<List<Dictionary<string, object?>>> ListAsync(string? @namespace, string? name, CancellationToken ct)
+    public async Task<ViewListing> ListAsync(string? @namespace, CancellationToken ct)
     {
-        var items = new List<Dictionary<string, object?>>();
-        var ags = await kubernetesClient.ListAsync<SqlAvailabilityGroup>(@namespace, null, ct);
-
-        foreach (var ag in ags)
+        var ags = (await kubernetesClient.ListAsync<SqlAvailabilityGroup>(@namespace, null, ct)).ToList();
+        return await ViewTargets.ReadGroupsAsync(ags, ag => (ag.Metadata.NamespaceProperty, ag.Metadata.Name), logger, async (ag, unread) =>
         {
             var agNs = ag.Metadata.NamespaceProperty;
             var agName = ag.Metadata.Name;
-
-            string? saPassword;
-            try
-            {
-                saPassword = await SecretValues.TryGetAsync(kubernetesClient, ag.Spec.SaPasswordSecretRef, agNs, ct);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                // One AG's unreadable Secret leaves it out of the list — logged, no longer silent.
-                logger.LogWarning(ex, "view: could not read the SA password Secret of AG {Ag}", agName);
-                continue;
-            }
-            if (saPassword is null)
+            // One AG's unreadable Secret or primary leaves it out of the list — logged and said, not silent.
+            if (await SecretValues.TryGetAsync(kubernetesClient, ag.Spec.SaPasswordSecretRef, agNs, ct) is not { } saPassword)
             {
                 logger.LogWarning("view: SA password not resolvable for AG {Ag}", agName);
-                continue;
+                unread(ViewTargets.Name(TargetKinds.AvailabilityGroup, agNs, agName));
+                return [];
             }
 
-            try
+            if (await targetResolver.FindPrimaryReplicaAsync(agName, agNs, saPassword, ag.Spec.Replicas.Count, ct) is not { } primary)
             {
-                var primary = await targetResolver.FindPrimaryReplicaAsync(agName, agNs, saPassword, ag.Spec.Replicas.Count, ct);
-                if (primary is null)
-                {
-                    logger.LogWarning("view: no reachable primary for AG {Ag}", agName);
-                    continue;
-                }
-
-                await using var conn = primary.Value.Connection;
-                var states = await agManager.GetReplicaStatesAsync(conn, agName, ct);
-                foreach (var s in states)
-                {
-                    items.Add(new Dictionary<string, object?>
-                    {
-                        ["apiVersion"] = "view.mssql-operator.evariops.com/v1alpha1",
-                        ["kind"] = "AgReplicaState",
-                        ["metadata"] = new Dictionary<string, object?> { ["name"] = ViewItems.Sanitize($"{agName}.{s.Name}"), ["namespace"] = agNs },
-                        ["group"] = agName,
-                        ["replica"] = s.Name,
-                        ["role"] = s.Role,
-                        ["syncHealth"] = s.SynchronizationHealth,
-                        ["connectionState"] = s.ConnectionState,
-                        ["operationalState"] = s.OperationalState,
-                        ["failoverReady"] = s.IsFailoverReady,
-                        ["availabilityMode"] = s.AvailabilityMode,
-                        ["allowConnections"] = s.AllowConnections,
-                    });
-                }
+                logger.LogWarning("view: no reachable primary for AG {Ag}", agName);
+                unread(ViewTargets.Name(TargetKinds.AvailabilityGroup, agNs, agName));
+                return [];
             }
-            catch (Exception ex)
+
+            await using var conn = primary.Connection;
+            return (await agManager.GetReplicaStatesAsync(conn, agName, ct)).Select(s => new Dictionary<string, object?>
             {
-                logger.LogWarning(ex, "view: replica states for AG {Ag}", agName);
-            }
-        }
-
-        return name is null ? items : items.Where(i => ViewItems.Name(i) == name).ToList();
+                ["apiVersion"] = "view.mssql-operator.evariops.com/v1alpha1",
+                ["kind"] = "AgReplicaState",
+                ["metadata"] = new Dictionary<string, object?> { ["name"] = ViewItems.Sanitize($"{agName}.{s.Name}"), ["namespace"] = agNs },
+                ["group"] = agName,
+                ["replica"] = s.Name,
+                ["role"] = s.Role,
+                ["syncHealth"] = s.SynchronizationHealth,
+                ["connectionState"] = s.ConnectionState,
+                ["operationalState"] = s.OperationalState,
+                ["failoverReady"] = s.IsFailoverReady,
+                ["availabilityMode"] = s.AvailabilityMode,
+                ["allowConnections"] = s.AllowConnections,
+            }).ToList();
+        }, ct);
     }
 
     public TableRow ToRow(Dictionary<string, object?> item) => new()

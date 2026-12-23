@@ -13,12 +13,15 @@ public interface IViewResourceProvider
     /// <summary>Columns for server-side <c>kubectl get</c> table printing.</summary>
     IReadOnlyList<TableColumnDefinition> Columns { get; }
 
+    /// <summary>False when the items come from memory: the listing takes no place among the SQL fan-outs.</summary>
+    bool ReadsSql => true;
+
     /// <summary>
-    /// Lists items in a namespace. When <paramref name="name"/> is set, returns the single matching
-    /// item (get). Implementations must tolerate unreachable targets (skip + continue), never throw
-    /// for the whole list.
+    /// Every item of a namespace (null: of all). A server that cannot be read is skipped and named in
+    /// <see cref="ViewListing.Unread"/>, never a failure of the whole list. <paramref name="ct"/> is the
+    /// deadline of the read, not the client's token: at its end, what was read is returned.
     /// </summary>
-    Task<List<Dictionary<string, object?>>> ListAsync(string? @namespace, string? name, CancellationToken ct);
+    Task<ViewListing> ListAsync(string? @namespace, CancellationToken ct);
 
     /// <summary>Maps one item to a table row, in the same order as <see cref="Columns"/>.</summary>
     TableRow ToRow(Dictionary<string, object?> item);

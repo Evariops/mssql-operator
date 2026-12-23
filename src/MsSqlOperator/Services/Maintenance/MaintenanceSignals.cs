@@ -38,7 +38,11 @@ public sealed class MaintenanceSignals
 
     private sealed record PodEntry(string OwnerKind, string OwnerKey, PodFacts Facts);
 
-    private readonly ConcurrentDictionary<string, PodEntry> _pods = new(StringComparer.Ordinal);
+    // The pods by their own key, and the same entries by owner: a pass of an AG reads its few pods several
+    // times, never those of the fleet. Both are changed by Put and Remove only, under the lock.
+    private readonly Lock _podsGate = new();
+    private readonly Dictionary<string, PodEntry> _pods = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Kind, string Key), Dictionary<string, PodFacts>> _podsByOwner = [];
     private readonly ConcurrentDictionary<string, NodeFacts> _nodes = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _seeded = new(StringComparer.Ordinal);
     private readonly HashSet<string> _taints;
@@ -69,50 +73,76 @@ public sealed class MaintenanceSignals
     {
         if (PodKey(pod) is not { } key)
             return;
-        _pods[key] = new PodEntry(ownerKind, ownerKey, PodFactsOf(pod));
+        var entry = new PodEntry(ownerKind, ownerKey, PodFactsOf(pod));
+        lock (_podsGate)
+            Put(key, entry);
     }
 
     public void ForgetPod(JsonElement pod)
     {
         if (PodKey(pod) is { } key)
-            _pods.TryRemove(key, out _);
+            lock (_podsGate)
+                Remove(key);
+    }
+
+    private void Put(string key, PodEntry entry)
+    {
+        Remove(key); // it may have had another owner
+        _pods[key] = entry;
+        var owner = (entry.OwnerKind, entry.OwnerKey);
+        if (!_podsByOwner.TryGetValue(owner, out var pods))
+            _podsByOwner[owner] = pods = new Dictionary<string, PodFacts>(StringComparer.Ordinal);
+        pods[key] = entry.Facts;
+    }
+
+    private void Remove(string key)
+    {
+        if (!_pods.Remove(key, out var entry))
+            return;
+        var owner = (entry.OwnerKind, entry.OwnerKey);
+        _podsByOwner[owner].Remove(key);
+        if (_podsByOwner[owner].Count == 0)
+            _podsByOwner.Remove(owner);
     }
 
     /// <summary>A relist of the pods of <paramref name="ownerKind"/>: they replace what was known.</summary>
     public void ReplacePods(string ownerKind, IReadOnlyList<(string OwnerKey, JsonElement Pod)> pods)
     {
-        var listed = new HashSet<string>(StringComparer.Ordinal);
+        var listed = new Dictionary<string, PodEntry>(StringComparer.Ordinal);
         foreach (var (ownerKey, pod) in pods)
+            if (PodKey(pod) is { } key)
+                listed[key] = new PodEntry(ownerKind, ownerKey, PodFactsOf(pod));
+        lock (_podsGate)
         {
-            if (PodKey(pod) is not { } key)
-                continue;
-            listed.Add(key);
-            _pods[key] = new PodEntry(ownerKind, ownerKey, PodFactsOf(pod));
+            foreach (var gone in _pods.Where(kv => kv.Value.OwnerKind == ownerKind && !listed.ContainsKey(kv.Key)).Select(kv => kv.Key).ToList())
+                Remove(gone);
+            foreach (var (key, entry) in listed)
+                Put(key, entry);
         }
-        foreach (var gone in _pods.Where(kv => kv.Value.OwnerKind == ownerKind && !listed.Contains(kv.Key)).Select(kv => kv.Key).ToList())
-            _pods.TryRemove(gone, out _);
     }
 
     /// <summary>The owners of the SQL pods scheduled on <paramref name="node"/>.</summary>
     public IReadOnlyList<(string OwnerKind, string OwnerKey)> OwnersOn(string node)
-        => _pods.Values.Where(p => p.Facts.Node == node).Select(p => (p.OwnerKind, p.OwnerKey)).Distinct().ToList();
+    {
+        lock (_podsGate)
+            return _pods.Values.Where(p => p.Facts.Node == node).Select(p => (p.OwnerKind, p.OwnerKey)).Distinct().ToList();
+    }
 
     /// <summary>The facts of every known pod of a resource, signals or not.</summary>
     public IReadOnlyList<PodFacts> PodsOf(string ownerKind, string ownerKey)
-        => _pods.Values
-            .Where(p => p.OwnerKind == ownerKind && p.OwnerKey == ownerKey)
-            .Select(p => p.Facts)
-            .OrderBy(p => p.Name, StringComparer.Ordinal)
-            .ToList();
+    {
+        lock (_podsGate)
+            return _podsByOwner.TryGetValue((ownerKind, ownerKey), out var pods)
+                ? [.. pods.Values.OrderBy(p => p.Name, StringComparer.Ordinal)]
+                : [];
+    }
 
     /// <summary>The pods of a resource that carry at least one signal, with their signals.</summary>
     public IReadOnlyList<PodSignals> For(string ownerKind, string ownerKey)
-        => _pods.Values
-            .Where(p => p.OwnerKind == ownerKind && p.OwnerKey == ownerKey)
-            .Select(p => new PodSignals(p.Facts.Name, p.Facts.Node,
-                MaintenanceCore.Classify(p.Facts, p.Facts.Node is { } n ? _nodes.GetValueOrDefault(n) : null, _taints)))
+        => PodsOf(ownerKind, ownerKey)
+            .Select(p => new PodSignals(p.Name, p.Node,
+                MaintenanceCore.Classify(p, p.Node is { } n ? _nodes.GetValueOrDefault(n) : null, _taints)))
             .Where(p => p.Signals.Count > 0)
-            .OrderBy(p => p.Pod, StringComparer.Ordinal)
             .ToList();
 
     // ── Nodes ─────────────────────────────────────────────

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using Microsoft.AspNetCore.Http;
 using MsSqlOperator.Operator.ViewApi;
 
 namespace MsSqlOperator.Tests.Operator;
@@ -57,6 +58,23 @@ public class FrontProxyAuthenticatorTests
         var (selfCa, _) = MakeChain();
         var (trustedCa, _) = MakeChain();
         Assert.False(FrontProxyAuthenticator.ChainsToCa(selfCa, [trustedCa]));
+    }
+
+    [Fact]
+    public void ExtraAttributes_AreReadAsTheApiServerReadsThem()
+    {
+        var headers = new HeaderDictionary
+        {
+            ["X-Remote-Extra-Scopes"] = new(["read", "write"]),
+            ["x-remote-extra-Example.com%2fTeam"] = "dba",
+            ["X-Remote-User"] = "alice",
+        };
+
+        var extra = FrontProxyAuthenticator.ExtraOf(headers, ["X-Remote-Extra-"]);
+
+        Assert.Equal(["example.com/team", "scopes"], extra.Keys.Order());
+        Assert.Equal(["read", "write"], extra["scopes"]);
+        Assert.Equal(["dba"], extra["example.com/team"]);
     }
 
     [Fact]

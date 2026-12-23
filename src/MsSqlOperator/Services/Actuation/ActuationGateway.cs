@@ -141,7 +141,7 @@ public sealed class ActuationGateway(ActuationPolicy policy, PlanStore plans, IK
         var rest = approvals.Where(a => a != id).ToList();
         try
         {
-            await PatchAsync((dynamic)owner, rest, ct);
+            await PatchAsync(owner, new Dictionary<string, string?> { [ApproveAnnotation] = rest.Count == 0 ? null : string.Join(',', rest) }, ct);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -149,8 +149,21 @@ public sealed class ActuationGateway(ActuationPolicy policy, PlanStore plans, IK
         }
     }
 
-    private Task PatchAsync<T>(T owner, List<string> rest, CancellationToken ct) where T : class, IKubernetesObject<V1ObjectMeta>
-        => client!.PatchMetadataAsync(owner, new Dictionary<string, string?> { [ApproveAnnotation] = rest.Count == 0 ? null : string.Join(',', rest) }, ct);
+    /// <summary>The client finds the API path of an object in its static type. The kinds are those of
+    /// <see cref="AutomationOf"/>.</summary>
+    private Task PatchAsync(IKubernetesObject<V1ObjectMeta> owner, Dictionary<string, string?> annotations, CancellationToken ct) => owner switch
+    {
+        Entities.V1Alpha1.SqlAvailabilityGroup r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlAvailabilityGroupDatabase r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlInstance r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlUser r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlAgentJob r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlStoredProcedure r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlTdeCertificate r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlConfiguration r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlDatabase r => client!.PatchMetadataAsync(r, annotations, ct),
+        _ => throw new NotSupportedException($"{owner.GetType().Name} carries no approval"),
+    };
 
     /// <summary>spec.automation of an operator resource; null for anything else (a pod), which then
     /// runs under the operator's ceiling.</summary>

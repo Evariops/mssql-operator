@@ -31,7 +31,9 @@ public sealed class OperatorPlansProvider(PlanStore plans, LeaderPlans? leader =
         new() { Name = "Decided", Type = "string", Priority = 1 },
     ];
 
-    public async Task<List<Dictionary<string, object?>>> ListAsync(string? @namespace, string? name, CancellationToken ct)
+    public bool ReadsSql => false;
+
+    public async Task<ViewListing> ListAsync(string? @namespace, CancellationToken ct)
     {
         var all = (leader is null ? null : await leader.FetchAsync(ct)) ?? plans.All();
         var items = new List<Dictionary<string, object?>>();
@@ -63,7 +65,7 @@ public sealed class OperatorPlansProvider(PlanStore plans, LeaderPlans? leader =
                     ["decidedAt"] = action.DecidedAt.ToString("O"),
                 });
         }
-        return name is null ? items : items.Where(i => ViewItems.Name(i) == name).ToList();
+        return new ViewListing(items);
     }
 
     public TableRow ToRow(Dictionary<string, object?> item) => new()

@@ -51,7 +51,7 @@ public sealed class EntityRuntime<TEntity>(
         // The queue is read when metrics are collected, not when a worker finishes an item —
         // with every worker stuck, a value pushed from the worker loop stayed frozen.
         var reconcileMetrics = services.GetService<IReconcileMetrics>();
-        reconcileMetrics?.RegisterQueue(_gvk.Kind, () => (_queue.Depth, _queue.OldestAgeSeconds));
+        reconcileMetrics?.RegisterQueue(_gvk.Kind, () => _queue.Depth, () => _queue.OldestAgeSeconds);
         reconcileMetrics?.RegisterInFlight(_gvk.Kind, () => _queue.InFlightOldestAgeSeconds);
         // A queue with work waiting and nothing dequeued for longer than any healthy pass
         // could take fails /healthz, and the kubelet restarts the pod.
@@ -281,6 +281,8 @@ public sealed class EntityRuntime<TEntity>(
             }
             _queue.Forget(key);
             client.ForgetStatusHashes(ns, name);
+            metrics?.ForgetResource(_gvk.Kind, ns ?? "", name);
+            services.GetService<Services.Actuation.PlanStore>()?.Forget(Services.Actuation.PlanStore.Key(_gvk.Kind, ns, name));
             return true;
         }
 

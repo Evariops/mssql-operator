@@ -9,7 +9,8 @@ public sealed record PlannedAction(string Id, string Type, string Risk, string T
 /// <summary>
 /// The latest plan of each resource, in memory and bounded — what the operator did, would
 /// do, or waits to be allowed to do. Served by the view API (<c>kubectl get operatorplans</c>);
-/// nothing goes to etcd.
+/// nothing goes to etcd. The runtime forgets the plan of a resource that is gone; past
+/// <see cref="MaxResources"/>, the plan decided the longest ago makes room for the new one.
 /// </summary>
 public sealed class PlanStore
 {
@@ -22,8 +23,8 @@ public sealed class PlanStore
 
     public void Record(string key, PlannedAction action)
     {
-        if (_plans.Count >= MaxResources && !_plans.ContainsKey(key))
-            return;
+        if (!_plans.ContainsKey(key) && _plans.Count >= MaxResources)
+            _plans.TryRemove(_plans.MinBy(p => LastDecision(p.Value)).Key, out _);
         var plan = _plans.GetOrAdd(key, _ => new LinkedList<PlannedAction>());
         lock (plan)
         {
@@ -37,6 +38,11 @@ public sealed class PlanStore
             while (plan.Count > MaxPerResource)
                 plan.RemoveFirst();
         }
+    }
+
+    private static DateTimeOffset LastDecision(LinkedList<PlannedAction> plan)
+    {
+        lock (plan) return plan.Last?.Value.DecidedAt ?? DateTimeOffset.MaxValue; // just added: about to be filled
     }
 
     public IReadOnlyList<PlannedAction> Get(string key)

@@ -13,41 +13,33 @@ public static class WebhookEndpointExtensions
     {
         // A literal route, matched before /validate/{kind}.
         endpoints.MapPost(EvictionWebhook.Path, async (HttpRequest request, EvictionWebhook webhook, CancellationToken ct) =>
-        {
-            using var reader = new StreamReader(request.Body);
-            var body = await reader.ReadToEndAsync(ct);
-            AdmissionReview review;
-            try
-            {
-                review = KubernetesJson.Deserialize<AdmissionReview>(body);
-            }
-            catch (Exception e) when (e is System.Text.Json.JsonException or NotSupportedException)
-            {
-                return Results.BadRequest("Invalid AdmissionReview payload.");
-            }
-            return Results.Text(KubernetesJson.Serialize(await webhook.ReviewAsync(review, ct)), "application/json");
-        });
+            await ReadAsync(request, ct) is { } review
+                ? Results.Text(KubernetesJson.Serialize(await webhook.ReviewAsync(review, ct)), "application/json")
+                : Results.BadRequest("Invalid AdmissionReview payload."));
 
         endpoints.MapPost("/validate/{kind}", async (
             string kind, HttpRequest request, WebhookDispatcher dispatcher, CancellationToken ct) =>
-        {
-            using var reader = new StreamReader(request.Body);
-            var body = await reader.ReadToEndAsync(ct);
-
-            AdmissionReview review;
-            try
-            {
-                review = KubernetesJson.Deserialize<AdmissionReview>(body);
-            }
-            catch (Exception e) when (e is System.Text.Json.JsonException or NotSupportedException)
-            {
-                return Results.BadRequest("Invalid AdmissionReview payload.");
-            }
-
-            var response = await dispatcher.ValidateAsync(kind, review, ct);
-            return Results.Text(KubernetesJson.Serialize(response), "application/json");
-        });
+            await ReadAsync(request, ct) is { } review
+                ? Results.Text(KubernetesJson.Serialize(await dispatcher.ValidateAsync(kind, review, ct)), "application/json")
+                : Results.BadRequest("Invalid AdmissionReview payload."));
 
         return endpoints;
+    }
+
+    /// <summary>The review sent, or null when the body is not one. Parsed from its bytes: a string would be
+    /// a second copy of the objects, twice the size.</summary>
+    private static async Task<AdmissionReview?> ReadAsync(HttpRequest request, CancellationToken ct)
+    {
+        using var body = new MemoryStream();
+        await request.Body.CopyToAsync(body, ct);
+        body.Position = 0;
+        try
+        {
+            return KubernetesJson.Deserialize<AdmissionReview>(body);
+        }
+        catch (Exception e) when (e is System.Text.Json.JsonException or NotSupportedException)
+        {
+            return null;
+        }
     }
 }

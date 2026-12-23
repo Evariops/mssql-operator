@@ -93,7 +93,7 @@ NAME                       RESOURCE                      ACTION     RISK        
 orders.failover.241a8913   SqlAvailabilityGroup/orders   Failover   Disruptive   Withheld   false      Failover:orders-1:15:241a8913
 ```
 
-`operatorplans` lists the latest decisions for each resource: executed, withheld, or waiting for approval. The list is kept in the leader's memory, not in etcd, and is emptied by a restart. Each decision is also published as an event: `ActionPlanned`, `ActionRequiresApproval` or `ActionDenied`.
+`operatorplans` lists the latest decisions for each resource: executed, withheld, or waiting for approval. The list is kept in the leader's memory, not in etcd: it is emptied by a restart, and the decisions about a resource go when the resource is deleted. Each decision is also published as an event: `ActionPlanned`, `ActionRequiresApproval` or `ActionDenied`.
 
 ## Safety levels
 
@@ -118,7 +118,7 @@ The recommended setting is `safety-level: "1"` on every AG with the ceiling at 1
 
 ### NeedsAttention
 
-Every resource has a `NeedsAttention` condition. It is `True` only when a human decision is required, and its reason and message describe the decision. It is exported as the gauge `mssqloperator_needs_attention{kind,namespace,name}`. The following command lists the resources that need attention:
+Every resource has a `NeedsAttention` condition. It is `True` only when a human decision is required, and its reason and message describe the decision. It is exported as the gauge `mssqloperator_needs_attention{kind,namespace,name}`, which is 1 while the condition is `True` and absent otherwise. The following command lists the resources that need attention:
 
 ```bash
 kubectl get sqlavailabilitygroup,sagdb,sqldb,sqlinstance -A \

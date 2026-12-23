@@ -74,16 +74,20 @@ public sealed class DestructiveAttribute(ActionType action) : Attribute
 
 /// <summary>
 /// An action and its deterministic identifier, <c>&lt;type&gt;:&lt;target&gt;:&lt;epoch&gt;:&lt;fingerprint&gt;</c>
-/// — the one an approval names, the one the event and the plan show.
+/// — the one an approval names, the one the event and the plan show. Not a record: the identifier is
+/// computed once, and a copy made by <c>with</c> would keep the identifier of another action.
 /// </summary>
-public sealed record ActionRequest(ActionType Type, string Target, string Epoch, string Description, params string[] Parameters)
+public sealed class ActionRequest(ActionType type, string target, string epoch, string description, params string[] parameters)
 {
+    public ActionType Type { get; } = type;
+    public string Target { get; } = target;
+    public string Description { get; } = description;
     public RiskClass Risk => ActionCatalog.Risk(Type);
 
-    public string Id => $"{Type}:{Target}:{Epoch}:{Fingerprint}";
+    public string Id { get; } = $"{type}:{target}:{epoch}:{Fingerprint(parameters)}";
 
-    public string Fingerprint
-        => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\u001f', Parameters))))[..8];
+    private static string Fingerprint(string[] parameters)
+        => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\u001f', parameters))))[..8];
 }
 
 /// <summary>What the policy decided.</summary>

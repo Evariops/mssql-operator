@@ -28,6 +28,23 @@ public sealed class LeaderPlans(IKubernetesClient client, OperatorOptions option
     public const string Path = "/internal/v1alpha1/operatorplans";
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
 
+    /// <summary>The client of the current leader, kept with its connection until the address or the
+    /// certificate changes. The previous one is not disposed: another request may still use it, and its
+    /// idle connections close on their own.</summary>
+    private sealed record Peer(string Address, X509Certificate2 Certificate, HttpClient Http);
+
+    private volatile Peer? _peer;
+
+    private HttpClient ClientOf(string address)
+    {
+        var own = certificate();
+        if (_peer is { } peer && peer.Address == address && ReferenceEquals(peer.Certificate, own))
+            return peer.Http;
+        var http = new HttpClient(handler?.Invoke() ?? PinnedHandler(own), disposeHandler: true) { Timeout = Timeout };
+        _peer = new Peer(address, own, http);
+        return http;
+    }
+
     /// <summary>The plans of the leader, or null when this pod is the leader.</summary>
     public async Task<IReadOnlyList<(string Key, IReadOnlyList<PlannedAction> Actions)>?> FetchAsync(CancellationToken ct)
     {
@@ -42,10 +59,9 @@ public sealed class LeaderPlans(IKubernetesClient client, OperatorOptions option
         if ((await client.GetAsync<V1Pod>(holder, ns, ct))?.Status?.PodIP is not { Length: > 0 } ip)
             throw new ViewUnavailableException($"The plans live on the leader {holder}, which has no address: retry shortly.");
 
-        using var http = new HttpClient(handler?.Invoke() ?? PinnedHandler(), disposeHandler: true) { Timeout = Timeout };
         try
         {
-            var body = await http.GetStringAsync($"https://{(ip.Contains(':') ? $"[{ip}]" : ip)}:{port}{Path}", ct);
+            var body = await ClientOf(ip).GetStringAsync($"https://{(ip.Contains(':') ? $"[{ip}]" : ip)}:{port}{Path}", ct);
             return (JsonSerializer.Deserialize<List<RemotePlan>>(body, ViewApiJson.Options) ?? [])
                 .Select(p => (p.Key, (IReadOnlyList<PlannedAction>)p.Actions)).ToList();
         }
@@ -59,13 +75,13 @@ public sealed class LeaderPlans(IKubernetesClient client, OperatorOptions option
     public static bool SameCertificate(X509Certificate? presented, X509Certificate2 own)
         => presented is not null && presented.GetCertHash().AsSpan().SequenceEqual(own.GetCertHash());
 
-    private SocketsHttpHandler PinnedHandler() => new()
+    private static SocketsHttpHandler PinnedHandler(X509Certificate2 own) => new()
     {
         SslOptions = new SslClientAuthenticationOptions
         {
-            ClientCertificates = [certificate()],
+            ClientCertificates = [own],
             // The leader is reached by its pod address, which no certificate names: it is pinned instead.
-            RemoteCertificateValidationCallback = (_, presented, _, _) => SameCertificate(presented, certificate()),
+            RemoteCertificateValidationCallback = (_, presented, _, _) => SameCertificate(presented, own),
         },
     };
 }

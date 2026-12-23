@@ -76,12 +76,7 @@ var servingCertificate = string.IsNullOrEmpty(certificateDirectory)
     ? null
     : new ServingCertificate(certificateDirectory, TimeProvider.System);
 builder.WebHost.ConfigureKestrel(kestrel =>
-    kestrel.ConfigureHttpsDefaults(https =>
-    {
-        https.ClientCertificateValidation = (_, _, _) => true;
-        if (servingCertificate is not null)
-            https.ServerCertificateSelector = (_, _) => servingCertificate.Current;
-    }));
+    kestrel.ConfigureHttpsDefaults(https => ServingCertificate.ConfigureHttps(https, servingCertificate)));
 
 // Operator:Role (see OperatorOptions.Role) — the breakout controller can run in a dedicated
 // Deployment, with its own ServiceAccount, instead of inside the process that serves the webhook.
@@ -314,14 +309,7 @@ if (breakoutHere)
 
 // OpenTelemetry Prometheus metrics
 builder.Services.AddOpenTelemetry()
-    .WithMetrics(metrics =>
-    {
-        metrics
-            .AddMeter(OperatorMetrics.MeterName)
-            .AddPrometheusExporter();
-        if (breakoutHere)
-            metrics.AddMeter(BreakoutMetrics.MeterName);
-    })
+    .WithMetrics(metrics => metrics.AddOperatorMetrics(breakoutHere))
     // One trace per operation (failover, fencing, re-seed, rotation, deployment), one span
     // per step, exported over OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is set.
     .WithTracing(tracing =>

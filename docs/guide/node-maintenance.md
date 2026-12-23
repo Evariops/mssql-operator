@@ -27,7 +27,7 @@ For an availability group or a `SqlInstance` whose pods carry a signal:
 - `status.maintenance` lists each pod with its node, the kinds of signals seen and when the operator first saw one, along with the mode in force;
 - the condition `NodeMaintenance` is `True`, with reason `SignalsObserved` in `Shadow`;
 - an event `MaintenanceSignal` is published for each new signal, and `MaintenanceEnded` once no pod carries a signal any more, when the condition goes back to `False` (`NoSignal`);
-- the gauge `mssqloperator_maintenance_in_progress` is 1.
+- the gauge `mssqloperator_maintenance_in_progress` is 1 (it is absent without a signal).
 
 For a pod whose eviction was requested, `status.maintenance` also gives `requestedAt`, `requestedBy`, `deadline`, and the verdict of the eviction webhook (`verdict`, `reason`); see below.
 

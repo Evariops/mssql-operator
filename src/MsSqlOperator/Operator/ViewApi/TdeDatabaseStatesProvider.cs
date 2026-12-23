@@ -38,57 +38,39 @@ public sealed class TdeDatabaseStatesProvider(
         new() { Name = "State", Type = "string" },
     ];
 
-    public async Task<List<Dictionary<string, object?>>> ListAsync(string? @namespace, string? name, CancellationToken ct)
+    public async Task<ViewListing> ListAsync(string? @namespace, CancellationToken ct)
     {
-        var items = new List<Dictionary<string, object?>>();
-        var certs = await kubernetesClient.ListAsync<SqlTdeCertificate>(@namespace, null, ct);
-
-        foreach (var cert in certs)
+        var certs = (await kubernetesClient.ListAsync<SqlTdeCertificate>(@namespace, null, ct)).ToList();
+        return await ViewTargets.ReadAsync(certs, c => c.Spec.Target, targetResolver, connectionFactory, logger, target =>
         {
-            var certNs = cert.Metadata.NamespaceProperty;
-            List<ResolvedTarget> targets;
-            try { targets = await targetResolver.ResolveAsync(cert.Spec.Target, certNs, ct); }
-            catch (Exception ex) { logger.LogWarning(ex, "view: resolve targets for {Cert}", cert.Metadata.Name); continue; }
-
-            foreach (var target in targets)
+            // Both reads cover the whole server: once, whatever the number of certificates.
+            List<string>? allDatabases = null;
+            Dictionary<string, string>? states = null;
+            return async (conn, cert) =>
             {
-                try
+                allDatabases ??= await tdeManager.GetUserDatabaseNamesAsync(conn, ct);
+                states ??= await tdeManager.GetDatabaseEncryptionStatesAsync(conn, ct);
+                return DatabaseSelector.Select(cert.Spec.Databases.Selector, allDatabases).Select(db =>
                 {
-                    await using var conn = await ViewTargets.OpenAsync(target, connectionFactory, targetResolver, ct);
-                    if (conn is null)
+                    var state = states.GetValueOrDefault(db);
+                    return new Dictionary<string, object?>
                     {
-                        logger.LogWarning("view: no reachable primary for {Cert}/{Target}", cert.Metadata.Name, target.Name);
-                        continue;
-                    }
-
-                    var allDbs = await tdeManager.GetUserDatabaseNamesAsync(conn, ct);
-                    var selected = DatabaseSelector.Select(cert.Spec.Databases.Selector, allDbs);
-                    var states = await tdeManager.GetDatabaseEncryptionStatesAsync(conn, ct);
-                    foreach (var db in selected)
-                    {
-                        var state = states.GetValueOrDefault(db);
-                        var itemName = ViewItems.Sanitize($"{cert.Metadata.Name}.{target.Name}.{db}");
-                        items.Add(new Dictionary<string, object?>
+                        ["apiVersion"] = "view.mssql-operator.evariops.com/v1alpha1",
+                        ["kind"] = "TdeDatabaseState",
+                        ["metadata"] = new Dictionary<string, object?>
                         {
-                            ["apiVersion"] = "view.mssql-operator.evariops.com/v1alpha1",
-                            ["kind"] = "TdeDatabaseState",
-                            ["metadata"] = new Dictionary<string, object?> { ["name"] = itemName, ["namespace"] = certNs },
-                            ["certificate"] = cert.Metadata.Name,
-                            ["target"] = target.Name,
-                            ["database"] = db,
-                            ["encryptionState"] = state ?? "Unknown",
-                            ["encrypted"] = state is "Encrypted",
-                        });
-                    }
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "view: tde state for {Cert}/{Target}", cert.Metadata.Name, target.Name);
-                }
-            }
-        }
-
-        return name is null ? items : items.Where(i => ViewItems.Name(i) == name).ToList();
+                            ["name"] = ViewItems.Sanitize($"{cert.Metadata.Name}.{target.Name}.{db}"),
+                            ["namespace"] = cert.Metadata.NamespaceProperty,
+                        },
+                        ["certificate"] = cert.Metadata.Name,
+                        ["target"] = target.Name,
+                        ["database"] = db,
+                        ["encryptionState"] = state ?? "Unknown",
+                        ["encrypted"] = state is "Encrypted",
+                    };
+                }).ToList();
+            };
+        }, ct);
     }
 
     public TableRow ToRow(Dictionary<string, object?> item) => new()

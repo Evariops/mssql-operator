@@ -17,13 +17,13 @@ public partial class SqlDatabaseValidator(
     private static readonly string[] RecoveryModels = ["Full", "Simple", "BulkLogged"];
     private static readonly int[] CompatibilityLevels = [100, 110, 120, 130, 140, 150, 160, 170];
 
-    [GeneratedRegex(@"^[a-zA-Z_][a-zA-Z0-9_]{0,127}$")]
-    private static partial Regex DatabaseName();
+    [GeneratedRegex(@"^[a-zA-Z_][a-zA-Z0-9_]{0,127}\z")]
+    internal static partial Regex DatabaseName();
 
-    [GeneratedRegex("^[A-Za-z0-9_]{1,128}$")]
+    [GeneratedRegex(@"^[A-Za-z0-9_]{1,128}\z")]
     private static partial Regex CollationName();
 
-    [GeneratedRegex(@"^([1-9][0-9]?|100)%$")]
+    [GeneratedRegex(@"^([1-9][0-9]?|100)%\z")]
     private static partial Regex Percent();
 
     public override async Task<ValidationResult> CreateAsync(SqlDatabase entity, bool dryRun, CancellationToken ct)
@@ -137,17 +137,23 @@ public partial class SqlDatabaseValidator(
         }
     }
 
+    private static List<SqlDatabase> OthersThan(SqlDatabase entity, IList<SqlDatabase> declared)
+        => declared.Where(d => d.Metadata.Uid != entity.Metadata.Uid).ToList();
+
     private async Task<ValidationResult> ValidateCrossResourceAsync(SqlDatabase entity, CancellationToken ct)
     {
         var ns = entity.Metadata.NamespaceProperty;
         var spec = entity.Spec;
+        using var api = new AdmissionBudget(ct);
         try
         {
-            var siblings = (await kubernetesClient.ListAsync<SqlDatabase>(ns, null, ct))
-                .Where(d => d.Metadata.Uid != entity.Metadata.Uid).ToList();
+            var declared = api.CallAsync(t => kubernetesClient.ListAsync<SqlDatabase>(ns, null, t));
             if (spec.InstanceRef is { Name: { Length: > 0 } instanceName })
             {
-                if (await kubernetesClient.GetAsync<SqlInstance>(instanceName, ns, ct) is null)
+                var instance = api.CallAsync(t => kubernetesClient.GetAsync<SqlInstance>(instanceName, ns, t));
+                await Task.WhenAll(declared, instance);
+                var siblings = OthersThan(entity, await declared);
+                if (await instance is null)
                     return Fail($"SqlInstance '{instanceName}' not found", 422);
                 if (siblings.Any(d => d.Spec.InstanceRef?.Name == instanceName
                                       && d.Spec.DatabaseName.Equals(spec.DatabaseName, StringComparison.OrdinalIgnoreCase)))
@@ -156,8 +162,10 @@ public partial class SqlDatabaseValidator(
             else
             {
                 var agName = spec.AvailabilityGroupRef!.Name;
-                var ag = await kubernetesClient.GetAsync<SqlAvailabilityGroup>(agName, ns, ct);
-                if (ag is null)
+                var target = api.CallAsync(t => kubernetesClient.GetAsync<SqlAvailabilityGroup>(agName, ns, t));
+                await Task.WhenAll(declared, target);
+                var siblings = OthersThan(entity, await declared);
+                if (await target is not { } ag)
                     return Fail($"SqlAvailabilityGroup '{agName}' not found", 422);
                 var onThisAg = siblings.Where(d => d.Spec.AvailabilityGroupRef?.Name == agName).ToList();
                 if (onThisAg.Any(d => d.Spec.DatabaseName.Equals(spec.DatabaseName, StringComparison.OrdinalIgnoreCase)))
@@ -165,7 +173,7 @@ public partial class SqlDatabaseValidator(
                 // A Basic availability group (Standard edition) holds one database.
                 if (ag.Spec.Edition.Equals("Standard", StringComparison.OrdinalIgnoreCase))
                 {
-                    var joined = (await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, ct))
+                    var joined = (await api.CallAsync(t => kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, t)))
                         .Where(d => d.Spec.AvailabilityGroupRef.Name == agName
                                     && !d.Spec.DatabaseName.Equals(spec.DatabaseName, StringComparison.OrdinalIgnoreCase));
                     if (onThisAg.Count > 0 || joined.Any())
@@ -173,7 +181,7 @@ public partial class SqlDatabaseValidator(
                 }
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             // Fail-open, as the other cross-resource checks: the reconcile checks ownership on the
             // server itself, which is the authority.

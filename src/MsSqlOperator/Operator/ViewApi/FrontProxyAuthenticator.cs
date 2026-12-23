@@ -14,7 +14,8 @@ namespace MsSqlOperator.Operator.ViewApi;
 /// The aggregator opens an mTLS connection presenting its front-proxy client certificate. We:
 ///   1. read the trust anchors and policy from the <c>extension-apiserver-authentication</c> ConfigMap
 ///      in kube-system (<c>requestheader-client-ca-file</c>, <c>requestheader-allowed-names</c>,
-///      <c>requestheader-username-headers</c>, <c>requestheader-group-headers</c>);
+///      <c>requestheader-username-headers</c>, <c>requestheader-group-headers</c>,
+///      <c>requestheader-extra-headers-prefix</c>);
 ///   2. validate the presented client certificate chains to that CA and (when allowed-names is set) its
 ///      CN is whitelisted;
 ///   3. only then trust the identity headers it forwarded.
@@ -40,20 +41,32 @@ public sealed class FrontProxyAuthenticator(IKubernetes client, ILogger<FrontPro
     /// <summary>The ConfigMap changed — the next request reloads it.</summary>
     public void Invalidate() => Volatile.Write(ref _loaded, Volatile.Read(ref _loaded) is { } l ? l with { At = DateTimeOffset.MinValue } : null);
 
-    public sealed record AuthResult(bool Ok, string? User, List<string> Groups, int Status, string? Reason);
+    /// <summary>The identity the front proxy forwarded: user, groups, and the extra attributes of the
+    /// authenticator (<c>X-Remote-Extra-*</c>).</summary>
+    public sealed record AuthResult(bool Ok, string? User, List<string> Groups, int Status, string? Reason,
+        IReadOnlyDictionary<string, IList<string>>? Extra = null);
+
+    /// <summary>The last configuration each client certificate chained to, and until when the chain is
+    /// valid. Kestrel keeps one certificate object per connection, the persistent one of the aggregator:
+    /// keyed by that object, a verdict never outlives its connection, nor the configuration it was given
+    /// under.</summary>
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<X509Certificate2, Trusted> _trusted = [];
+
+    private sealed record Trusted(Snapshot Config, DateTimeOffset Until);
 
     public async Task<AuthResult> AuthenticateAsync(HttpContext ctx, CancellationToken ct)
     {
-        var config = await GetConfigAsync(ct);
-        if (config is null)
-            return new AuthResult(false, null, [], StatusCodes.Status403Forbidden, "front-proxy authentication config unavailable");
-
+        // Before the configuration: a client without a certificate costs no request to the API server.
         var clientCert = await ctx.Connection.GetClientCertificateAsync(ct);
         if (clientCert is null)
             return new AuthResult(false, null, [], StatusCodes.Status401Unauthorized,
                 "no client certificate (request did not arrive through the kube-aggregator)");
 
-        if (!ChainsToCa(clientCert, config.CaCerts))
+        var config = await GetConfigAsync(ct);
+        if (config is null)
+            return new AuthResult(false, null, [], StatusCodes.Status403Forbidden, "front-proxy authentication config unavailable");
+
+        if (!IsTrusted(clientCert, config))
             return new AuthResult(false, null, [], StatusCodes.Status401Unauthorized,
                 "client certificate does not chain to requestheader-client-ca");
 
@@ -73,7 +86,36 @@ public sealed class FrontProxyAuthenticator(IKubernetes client, ILogger<FrontPro
             .SelectMany(h => ctx.Request.Headers[h].Where(v => v is not null).Cast<string>())
             .Distinct().ToList();
 
-        return new AuthResult(true, user, groups, StatusCodes.Status200OK, null);
+        return new AuthResult(true, user, groups, StatusCodes.Status200OK, null, ExtraOf(ctx.Request.Headers, config.ExtraPrefixes));
+    }
+
+    /// <summary><c>X-Remote-Extra-Scopes: a</c> is the attribute <c>scopes</c>, as the API server reads
+    /// it: the name in lower case, percent-decoded.</summary>
+    internal static Dictionary<string, IList<string>> ExtraOf(IHeaderDictionary headers, List<string> prefixes)
+    {
+        var extra = new Dictionary<string, IList<string>>(StringComparer.Ordinal);
+        foreach (var prefix in prefixes)
+            foreach (var (header, values) in headers)
+            {
+                if (!header.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var key = Uri.UnescapeDataString(header[prefix.Length..].ToLowerInvariant());
+                if (!extra.TryGetValue(key, out var all))
+                    extra[key] = all = [];
+                foreach (var value in values)
+                    all.Add(value ?? string.Empty);
+            }
+        return extra;
+    }
+
+    private bool IsTrusted(X509Certificate2 cert, Snapshot config)
+    {
+        if (_trusted.TryGetValue(cert, out var known) && ReferenceEquals(known.Config, config) && _clock.GetUtcNow() < known.Until)
+            return true;
+        if (!ChainsToCa(cert, config.CaCerts, out var until))
+            return false;
+        _trusted.AddOrUpdate(cert, new Trusted(config, until));
+        return true;
     }
 
     private static string? FirstHeader(HttpContext ctx, List<string> headers) =>
@@ -81,17 +123,25 @@ public sealed class FrontProxyAuthenticator(IKubernetes client, ILogger<FrontPro
 
     // internal for unit testing — this chain decision is the entire trust boundary of the
     // aggregated API (TLS-layer client-cert validation is intentionally disabled; see Program.cs).
-    internal static bool ChainsToCa(X509Certificate2 cert, X509Certificate2Collection caCerts)
+    internal static bool ChainsToCa(X509Certificate2 cert, X509Certificate2Collection caCerts) => ChainsToCa(cert, caCerts, out _);
+
+    /// <summary>The same, with when the first certificate of the chain expires (<paramref name="until"/>).</summary>
+    private static bool ChainsToCa(X509Certificate2 cert, X509Certificate2Collection caCerts, out DateTimeOffset until)
     {
         using var chain = new X509Chain();
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        // The issuer of an incomplete chain is otherwise downloaded from the URL the certificate gives:
+        // any client that reaches the port would choose what the operator connects to. The CA is given below.
+        chain.ChainPolicy.DisableCertificateDownloads = true;
         // A certificate the requestheader CA issued for another purpose (a server certificate,
         // say) is not a front-proxy client certificate.
         chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.2")); // clientAuth
         chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
         chain.ChainPolicy.CustomTrustStore.AddRange(caCerts);
         chain.ChainPolicy.ExtraStore.AddRange(caCerts);
-        return chain.Build(cert);
+        var valid = chain.Build(cert);
+        until = valid ? chain.ChainElements.Min(e => new DateTimeOffset(e.Certificate.NotAfter)) : default;
+        return valid;
     }
 
     private async Task<Snapshot?> GetConfigAsync(CancellationToken ct)
@@ -145,9 +195,10 @@ public sealed class FrontProxyAuthenticator(IKubernetes client, ILogger<FrontPro
                 caCerts,
                 ParseJsonStringArray(data.GetValueOrDefault("requestheader-allowed-names")),
                 Defaulted(ParseJsonStringArray(data.GetValueOrDefault("requestheader-username-headers")), "X-Remote-User"),
-                Defaulted(ParseJsonStringArray(data.GetValueOrDefault("requestheader-group-headers")), "X-Remote-Group"));
+                Defaulted(ParseJsonStringArray(data.GetValueOrDefault("requestheader-group-headers")), "X-Remote-Group"),
+                Defaulted(ParseJsonStringArray(data.GetValueOrDefault("requestheader-extra-headers-prefix")), "X-Remote-Extra-"));
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             logger.LogWarning(ex, "view: failed to read extension-apiserver-authentication ConfigMap");
             return null;
@@ -174,5 +225,6 @@ public sealed class FrontProxyAuthenticator(IKubernetes client, ILogger<FrontPro
         X509Certificate2Collection CaCerts,
         List<string> AllowedNames,
         List<string> UserHeaders,
-        List<string> GroupHeaders);
+        List<string> GroupHeaders,
+        List<string> ExtraPrefixes);
 }

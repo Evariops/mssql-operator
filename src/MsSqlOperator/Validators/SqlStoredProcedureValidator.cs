@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using MsSqlOperator.Operator.Webhooks;
 using MsSqlOperator.Entities.V1Alpha1;
 using MsSqlOperator.Services.SqlServer;
@@ -5,8 +6,14 @@ using MsSqlOperator.Services.SqlServer;
 namespace MsSqlOperator.Validators;
 
 [ValidationWebhook(typeof(SqlStoredProcedure))]
-public class SqlStoredProcedureValidator : ValidationWebhook<SqlStoredProcedure>
+public partial class SqlStoredProcedureValidator : ValidationWebhook<SqlStoredProcedure>
 {
+    [GeneratedRegex(@"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z")]
+    private static partial Regex Repository();
+
+    [GeneratedRegex(@"^[0-9a-fA-F]{40}\z")]
+    private static partial Regex CommitSha();
+
     public override ValidationResult Create(SqlStoredProcedure entity, bool dryRun) => Validate(entity);
     public override ValidationResult Update(SqlStoredProcedure oldEntity, SqlStoredProcedure entity, bool dryRun) => Validate(entity, oldEntity);
 
@@ -25,13 +32,13 @@ public class SqlStoredProcedureValidator : ValidationWebhook<SqlStoredProcedure>
 
         if (entity.Spec.GitHub is { } gh)
         {
-            if (!System.Text.RegularExpressions.Regex.IsMatch(gh.Repository ?? "", "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"))
+            if (!Repository().IsMatch(gh.Repository ?? ""))
                 return Fail("github.repository must be in 'owner/repo' form", 422);
 
             if (gh.Ref?.Tag != null && gh.Ref?.Sha != null)
                 return Fail("github.ref.tag and github.ref.sha are mutually exclusive", 422);
 
-            if (gh.Ref?.Sha is { } sha && !System.Text.RegularExpressions.Regex.IsMatch(sha, "^[0-9a-fA-F]{40}$"))
+            if (gh.Ref?.Sha is { } sha && !CommitSha().IsMatch(sha))
                 return Fail("github.ref.sha must be a full 40-hex commit SHA (strong pinning)", 422);
 
             if (entity.Spec.Sync?.FollowLatestRelease == true && (gh.Ref?.Tag != null || gh.Ref?.Sha != null))
