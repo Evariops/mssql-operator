@@ -102,11 +102,38 @@ public class ReplicaFencer(
     /// neither the preStop CHECKPOINT nor its SIGTERM: only the SIGKILL at the end of its own grace
     /// period (180 s by default) stopped it, and the failover waited for it. An orderly shutdown is
     /// worth little on a replica being replaced — the next startup replays its log either way — and
-    /// a responsive one is down in seconds.
+    /// a responsive one is down in seconds. Never 0: that is a forced deletion, which removes the
+    /// object without any kubelet confirming the stop.
     /// </summary>
-    internal const int FencingGracePeriodSeconds = 30;
+    private int FencingGracePeriodSeconds => Math.Max(1, (breakoutOptions?.Value ?? new BreakoutOptions()).FencingGracePeriodSeconds);
+
+    /// <summary>How often the node of a pod being deleted is read again.</summary>
+    internal static readonly TimeSpan NodeCheckInterval = TimeSpan.FromSeconds(5);
+
+    /// <summary>What a fencing in progress remembers between two calls, by UID of the fenced pod.
+    /// Losing it (operator restart) only costs a few reads.</summary>
+    private sealed class Progress
+    {
+        public DateTime NodeCheckedAt;
+        /// <summary>The attachments whose deletion was asked for.</summary>
+        public List<string>? Attachments;
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Progress> _progress = new(StringComparer.Ordinal);
+
+    private Progress ProgressOf(Entities.V1Alpha1.AgFencingStatus state, string podName, string ns)
+        => _progress.GetOrAdd(state.PodUid ?? $"{ns}/{podName}", _ => new Progress());
 
     public async Task<FenceResult> FenceAsync(string podName, string ns, Entities.V1Alpha1.AgFencingStatus state,
+        TimeSpan storageTimeout, CancellationToken ct)
+    {
+        var result = await AdvanceAsync(podName, ns, state, storageTimeout, ct);
+        if (!result.InProgress)
+            _progress.TryRemove(state.PodUid ?? $"{ns}/{podName}", out _);
+        return result;
+    }
+
+    private async Task<FenceResult> AdvanceAsync(string podName, string ns, Entities.V1Alpha1.AgFencingStatus state,
         TimeSpan storageTimeout, CancellationToken ct)
     {
         using var operation = MsSqlOperator.Services.Metrics.OperatorTracing.Start(logger, "fencing", $"{ns}/{podName}", ("stage", state.Stage));
@@ -126,7 +153,19 @@ public class ReplicaFencer(
                     return new FenceResult(FenceMethod.GracefulPodDeletion,
                         $"pod {podName} gracefully deleted and confirmed gone by the kubelet");
                 if (now < state.Deadline)
-                    return FenceResult.Pending($"waiting for the kubelet to stop {podName} (until {state.Deadline:O})");
+                {
+                    // The node looked alive when the deletion was sent. Lost since — its Lease only
+                    // goes stale 40 s after the last renewal — its kubelet will never confirm
+                    // anything: the storage is fenced now, not at the deadline.
+                    var progress = ProgressOf(state, podName, ns);
+                    if (now - progress.NodeCheckedAt < NodeCheckInterval)
+                        return FenceResult.Pending($"waiting for the kubelet to stop {podName} (until {state.Deadline:O})");
+                    progress.NodeCheckedAt = now;
+                    if (await NodeAliveAsync(pod.Spec?.NodeName, now, ct))
+                        return FenceResult.Pending($"waiting for the kubelet to stop {podName} (until {state.Deadline:O})");
+                    logger.LogWarning("FENCING {Pod}: its node was lost after the graceful deletion was requested; falling back to storage fencing", podName);
+                    return await StartStorageFencingAsync(state, pod, podName, ns, now, storageTimeout, ct);
+                }
                 logger.LogWarning("FENCING {Pod}: graceful deletion not acknowledged in time; falling back to storage fencing", podName);
                 return await StartStorageFencingAsync(state, pod, podName, ns, now, storageTimeout, ct);
 
@@ -153,8 +192,7 @@ public class ReplicaFencer(
 
         if (pod is not null && !string.IsNullOrEmpty(pod.Spec?.NodeName))
         {
-            var node = await kubernetesClient.GetAsync<V1Node>(pod.Spec.NodeName, null, ct);
-            if (node is not null && FailoverBreakoutService.IsNodeReady(node) && !await NodeLeaseStaleAsync(pod.Spec.NodeName, now, ct))
+            if (await NodeAliveAsync(pod.Spec.NodeName, now, ct))
             {
                 // A live kubelet honours a normal delete: SIGTERM → SIGKILL → containers stopped. Its
                 // acknowledgement (the object leaving etcd) is real proof of termination.
@@ -166,12 +204,25 @@ public class ReplicaFencer(
                 await Gateway.DeletePodAsync(pod, kubernetesClient, graceSeconds, ct);
                 state.Stage = GracefulDeletionStage;
                 state.Deadline = now + grace;
+                ProgressOf(state, podName, ns).NodeCheckedAt = now;
                 return FenceResult.Pending($"graceful deletion of {podName} requested on Ready node {pod.Spec.NodeName}");
             }
         }
 
         // Node is NotReady/absent: the only proof left is that the storage is detached.
         return await StartStorageFencingAsync(state, pod, podName, ns, now, storageTimeout, ct);
+    }
+
+    /// <summary>Whether the kubelet of the node can confirm the end of a pod: the node exists, is Ready
+    /// and still renews its Lease.</summary>
+    private async Task<bool> NodeAliveAsync(string? nodeName, DateTime now, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(nodeName))
+            return false;
+        var node = kubernetesClient.GetAsync<V1Node>(nodeName, null, ct);
+        var leaseStale = NodeLeaseStaleAsync(nodeName, now, ct);
+        await Task.WhenAll(node, leaseStale);
+        return await node is { } found && FailoverBreakoutService.IsNodeReady(found) && !await leaseStale;
     }
 
     /// <summary>True when the node's Lease has not been renewed for <see cref="NodeLeaseStaleAfter"/>.
@@ -202,13 +253,8 @@ public class ReplicaFencer(
             return FenceResult.No(
                 $"no PersistentVolumeClaim could be resolved for {podName}: nothing proves the SQL Server process is stopped");
 
-        var pvNames = new List<string>();
-        foreach (var pvcName in pvcNames)
-        {
-            var pvc = await kubernetesClient.GetAsync<V1PersistentVolumeClaim>(pvcName, ns, ct);
-            if (pvc?.Spec?.VolumeName is { Length: > 0 } pv)
-                pvNames.Add(pv);
-        }
+        var pvcs = await Task.WhenAll(pvcNames.Select(pvc => kubernetesClient.GetAsync<V1PersistentVolumeClaim>(pvc, ns, ct)));
+        var pvNames = pvcs.Select(pvc => pvc?.Spec?.VolumeName).OfType<string>().Where(pv => pv.Length > 0).ToList();
 
         if (pvNames.Count == 0)
             return FenceResult.No($"PVCs of {podName} are not bound to any PersistentVolume; fencing cannot be proven");
@@ -223,12 +269,14 @@ public class ReplicaFencer(
 
         // The pod object may be gone already (the attachment outlives it): the request still names it.
         var owner = pod ?? new V1Pod { Metadata = new V1ObjectMeta { Name = podName, NamespaceProperty = ns } };
-        foreach (var attachment in await FindAttachmentsAsync(pvNames, ct))
+        var attachments = await FindAttachmentsAsync(pvNames, ct);
+        await Task.WhenAll(attachments.Select(attachment =>
         {
             logger.LogWarning("FENCING {Pod}: deleting VolumeAttachment {Attachment} on node {Node}",
                 podName, attachment.Metadata.Name, attachment.Spec.NodeName);
-            await Gateway.DeleteVolumeAttachmentAsync(owner, kubernetesClient, attachment, ct);
-        }
+            return Gateway.DeleteVolumeAttachmentAsync(owner, kubernetesClient, attachment, ct);
+        }));
+        ProgressOf(state, podName, ns).Attachments = attachments.Select(a => a.Metadata.Name).ToList();
 
         state.Stage = StorageDetachStage;
         state.Volumes = pvNames;
@@ -239,6 +287,13 @@ public class ReplicaFencer(
     private async Task<FenceResult> ContinueStorageFencingAsync(Entities.V1Alpha1.AgFencingStatus state, V1Pod? pod,
         string podName, string ns, DateTime now, CancellationToken ct)
     {
+        // The wait asks for the attachments being deleted, by name: listing those of the whole
+        // cluster at each turn read megabytes a second on a large one. The proof stays a full list.
+        if (now < state.Deadline && ProgressOf(state, podName, ns).Attachments is { Count: > 0 } deleting
+            && (await Task.WhenAll(deleting.Select(name => kubernetesClient.GetAsync<V1VolumeAttachment>(name, null, ct))))
+                .Count(a => a is not null) is > 0 and var present)
+            return FenceResult.Pending($"waiting for {present} VolumeAttachment(s) of {podName} to be released");
+
         var remaining = await FindAttachmentsAsync(state.Volumes ?? [], ct);
         if (remaining.Count > 0)
         {
@@ -277,13 +332,9 @@ public class ReplicaFencer(
         if (fromPod is { Count: > 0 })
             return fromPod;
 
-        var names = new List<string>();
-        foreach (var candidate in CandidatePvcNames(podName))
-        {
-            if (await kubernetesClient.GetAsync<V1PersistentVolumeClaim>(candidate, ns, ct) is not null)
-                names.Add(candidate);
-        }
-        return names;
+        var candidates = CandidatePvcNames(podName).ToList();
+        var found = await Task.WhenAll(candidates.Select(c => kubernetesClient.GetAsync<V1PersistentVolumeClaim>(c, ns, ct)));
+        return candidates.Where((_, i) => found[i] is not null).ToList();
     }
 
     /// <summary>The exact PVC names an operator-built StatefulSet can have produced for this pod.</summary>
@@ -308,16 +359,19 @@ public class ReplicaFencer(
     /// </summary>
     private async Task<(bool IsProof, string Reason)> AttachmentsAreProofAsync(List<string> pvNames, CancellationToken ct)
     {
-        foreach (var pvName in pvNames)
+        var pvs = await Task.WhenAll(pvNames.Select(pv => kubernetesClient.GetAsync<V1PersistentVolume>(pv, null, ct)));
+        var drivers = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < pvs.Length; i++)
         {
-            var pv = await kubernetesClient.GetAsync<V1PersistentVolume>(pvName, null, ct);
-            if (pv is null)
-                return (false, $"PersistentVolume {pvName} not found");
+            if (pvs[i] is not { } pv)
+                return (false, $"PersistentVolume {pvNames[i]} not found");
+            if (pv.Spec?.Csi?.Driver is not { Length: > 0 } driver)
+                return (false, $"PersistentVolume {pvNames[i]} is not CSI-backed");
+            drivers.Add(driver);
+        }
 
-            var driver = pv.Spec?.Csi?.Driver;
-            if (string.IsNullOrEmpty(driver))
-                return (false, $"PersistentVolume {pvName} is not CSI-backed");
-
+        foreach (var driver in drivers)
+        {
             var csiDriver = await kubernetesClient.GetAsync<V1CSIDriver>(driver, null, ct);
             if (csiDriver is null)
                 return (false, $"CSIDriver {driver} not found");

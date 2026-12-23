@@ -10,6 +10,9 @@ namespace MsSqlOperator.Tests.Fakes;
 public sealed class FakeAgPodManager : FakeBase, IAgPodManager
 {
     public List<V1Pod> AgPods { get; set; } = [];
+    /// <summary>When set, the labels of a replica cannot be written.</summary>
+    public Exception? LabelFailure { get; set; }
+
     public Func<string, bool> PodReady { get; set; } = _ => true;
 
     public readonly List<(string Pod, string Role)> RoleLabelCalls = [];
@@ -35,9 +38,11 @@ public sealed class FakeAgPodManager : FakeBase, IAgPodManager
         }, ct, GetThenPatch(ReadabilityChanges(podName, readable, readIntentReady, listenerReady, readOnlyTarget)));
 
     public Task SetReplicaLabelsAsync(string podName, string ns, string agName, string role, string syncState, bool failoverReady,
-        bool readable, bool readIntentReady, string listenerReady, CancellationToken ct = default, bool? readOnlyTarget = null)
+        bool readable, bool readIntentReady, string listenerReady, CancellationToken ct = default, bool? readOnlyTarget = null, V1Pod? pod = null)
         => Reply([podName, role, syncState, failoverReady, readable, readIntentReady, listenerReady, readOnlyTarget], () =>
         {
+            if (LabelFailure is not null)
+                throw LabelFailure;
             RoleLabelCalls.Add((podName, role));
             SyncLabelCalls.Add((podName, syncState, failoverReady));
             ReadabilityCalls.Add((podName, readable, readIntentReady, listenerReady));
@@ -45,6 +50,16 @@ public sealed class FakeAgPodManager : FakeBase, IAgPodManager
         }, ct, GetThenPatch(RoleChanges(podName, role)
                             | SyncChanges(podName, syncState, failoverReady)
                             | ReadabilityChanges(podName, readable, readIntentReady, listenerReady, readOnlyTarget)));
+
+    /// <summary>One patch, sent without reading the pod.</summary>
+    public Task SetRoutingAsync(string podName, string ns, string agName, string role, bool readable, bool readIntentReady,
+        string listenerReady, CancellationToken ct = default)
+        => Reply([podName, role, readable, readIntentReady, listenerReady], () =>
+        {
+            RoleLabelCalls.Add((podName, role));
+            ReadabilityCalls.Add((podName, readable, readIntentReady, listenerReady));
+            ReadOnlyTargets[podName] = readIntentReady;
+        }, ct);
 
     public Task<bool> IsPodReadyAsync(string podName, string ns, CancellationToken ct = default)
         => Reply([podName], () => PodReady(podName), ct);

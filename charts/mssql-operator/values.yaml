@@ -209,6 +209,11 @@ breakout:
   # volumeattachment = real fencing by deleting VolumeAttachments off the dead node;
   # none = dry-run (emits events, performs no destructive action) — use to observe before enabling.
   fencingDriver: volumeattachment
+  # Longest grace period of the pod of an unreachable AG primary fenced by a failover. A frozen
+  # primary uses it in full, and the AG has no writer meanwhile; one that still answers stops within
+  # seconds. The kubelet confirms the stop whatever the value. Raise it to let a slow but live primary
+  # finish its preStop CHECKPOINT (up to 15 s), which only shortens its next recovery.
+  fencingGracePeriodSeconds: 10
   maxConcurrentFencing: 3
   # CSI drivers whose detach really withdraws a lost node's access to the data, such as
   # network block storage with attachRequired: true (e.g. ebs.csi.aws.com). A pod stuck on a lost

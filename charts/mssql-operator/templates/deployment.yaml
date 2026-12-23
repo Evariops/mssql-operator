@@ -126,6 +126,8 @@ spec:
             # CSI drivers: when the list is set, a detachment proves the isolation only for them.
             - name: FailoverBreakout__FencingDriver
               value: {{ .Values.breakout.fencingDriver | quote }}
+            - name: FailoverBreakout__FencingGracePeriodSeconds
+              value: {{ .Values.breakout.fencingGracePeriodSeconds | quote }}
             {{- range $i, $driver := .Values.breakout.trustedFencingCsiDrivers }}
             - name: FailoverBreakout__TrustedFencingCsiDrivers__{{ $i }}
               value: {{ $driver | quote }}

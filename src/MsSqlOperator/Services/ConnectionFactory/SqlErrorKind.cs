@@ -82,6 +82,7 @@ public static class SqlErrors
         [10053] = SqlErrorKind.Transient, // connection aborted
         [10054] = SqlErrorKind.Transient, // connection forcibly closed
         [10060] = SqlErrorKind.Transient, // network timeout
+        [11001] = SqlErrorKind.Transient, // host not found: the DNS name of a restarting pod
         [10928] = SqlErrorKind.Transient, // resource limit reached
         [10929] = SqlErrorKind.Transient, // server busy
         [40143] = SqlErrorKind.Transient,
@@ -99,7 +100,20 @@ public static class SqlErrors
         foreach (SqlError error in ex.Errors)
             if (Kinds.TryGetValue(error.Number, out var kind))
                 return kind;
-        return Kinds.GetValueOrDefault(ex.Number, SqlErrorKind.Other);
+        if (Kinds.TryGetValue(ex.Number, out var own))
+            return own;
+        // On Linux a refused, reset or cut connection carries no number — the table has the Windows
+        // ones — but its cause is a socket error, or its severity (20 and above) ends the connection.
+        // Never from the number 0 alone: a command cancelled by its caller carries it too.
+        return ex.Class >= 20 || HasSocketCause(ex) ? SqlErrorKind.Transient : SqlErrorKind.Other;
+    }
+
+    private static bool HasSocketCause(Exception ex)
+    {
+        for (var cause = ex.InnerException; cause is not null; cause = cause.InnerException)
+            if (cause is System.Net.Sockets.SocketException or IOException)
+                return true;
+        return false;
     }
 
     public static SqlErrorKind Classify(int number) => Kinds.GetValueOrDefault(number, SqlErrorKind.Other);

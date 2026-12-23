@@ -101,24 +101,51 @@ public sealed class FakeSqlAgManager : FakeBase, ISqlAgManager
         => Reply([connection, agName], () => ConnectedToPrimaryResolver is { } resolve ? resolve(connection) : ConnectedToPrimary, ct);
 
     public Task<string?> GetLocalReplicaRoleAsync(SqlConnection connection, string agName, CancellationToken ct = default)
-        => Reply<string?>([connection, agName], () =>
+        => Reply([connection, agName], () => RoleOf(connection), ct);
+
+    private string? RoleOf(SqlConnection connection)
+    {
+        // Once demoted, a replica reports SECONDARY — that is exactly what the orchestrator re-reads
+        // to confirm SET (ROLE = SECONDARY) actually landed.
+        var host = connection.DataSource ?? string.Empty;
+        if (host.Length > 0 && _promoted.Contains(host))
         {
-            // Once demoted, a replica reports SECONDARY — that is exactly what the orchestrator re-reads
-            // to confirm SET (ROLE = SECONDARY) actually landed.
-            var host = connection.DataSource ?? string.Empty;
-            if (host.Length > 0 && _promoted.Contains(host))
+            // The ALTER returns before the role flip is observable.
+            if (PromotionHiddenForChecks > 0)
             {
-                // The ALTER returns before the role flip is observable.
-                if (PromotionHiddenForChecks > 0)
-                {
-                    PromotionHiddenForChecks--;
-                    return "SECONDARY";
-                }
-                return "PRIMARY";
-            }
-            if (host.Length > 0 && _demoted.Contains(host))
+                PromotionHiddenForChecks--;
                 return "SECONDARY";
-            return RoleResolver is not null ? RoleResolver(connection) : LocalReplicaRole;
+            }
+            return "PRIMARY";
+        }
+        if (host.Length > 0 && _demoted.Contains(host))
+            return "SECONDARY";
+        return RoleResolver is not null ? RoleResolver(connection) : LocalReplicaRole;
+    }
+
+    /// <summary>One batch, as the real one: a secondary whose states cannot be read keeps its version
+    /// and its role.</summary>
+    public Task<ReplicaHealthRead> ReadReplicaHealthAsync(SqlConnection connection, string agName, CancellationToken ct = default)
+        => Reply([connection, agName], () =>
+        {
+            if (AgExistsResolver?.Invoke(connection, agName) != true)
+                return new ReplicaHealthRead(ProductVersion, false);
+            var read = new ReplicaHealthRead(ProductVersion, true, RoleOf(connection), Volumes: FileVolumesResolver?.Invoke(connection));
+            try
+            {
+                read = read with
+                {
+                    ReplicaStates = ReplicaStatesResolver?.Invoke(connection) ?? [],
+                    DatabaseStates = DatabaseStatesResolver?.Invoke(connection) ?? DatabaseStates,
+                };
+            }
+            catch when (!read.IsPrimary)
+            {
+                return read;
+            }
+            return read.IsPrimary
+                ? read with { RequiredSynchronizedSecondaries = RequiredSyncSecondaries, BackupPreference = BackupPreference }
+                : read;
         }, ct);
 
     /// <summary>Makes the demotion (OFFLINE) fail on the connections it returns true for: a primary
@@ -388,14 +415,23 @@ public sealed class FakeSqlAgManager : FakeBase, ISqlAgManager
         => Reply([c, agName], () => ReplicaStatesResolver is not null ? ReplicaStatesResolver(c) : new List<AgReplicaStateInfo>(), ct);
     public Task<List<AgDatabaseStateInfo>> GetDatabaseStatesAsync(SqlConnection c, string agName, CancellationToken ct = default)
         => Reply([c, agName], () => DatabaseStatesResolver is not null ? DatabaseStatesResolver(c) : DatabaseStates, ct);
+    public Task<List<AgDatabaseStateInfo>> GetLocalLogPositionsAsync(SqlConnection c, string agName, CancellationToken ct = default)
+        => Reply([c, agName], () => DatabaseStatesResolver is not null ? DatabaseStatesResolver(c) : DatabaseStates, ct);
     public Task<bool> IsPrimaryAsync(SqlConnection c, string agName, CancellationToken ct = default)
         => Reply([c, agName], () => false, ct);
     /// <summary>Every read-only routing list configured on a primary, in order.</summary>
     public readonly List<List<string>> ReadOnlyRoutingLists = [];
+    public bool ReadOnlyRoutingFails { get; set; }
+
     public Task ConfigureReadOnlyRoutingAsync(SqlConnection c, string agName, string primaryName, List<string> secondaryNames, string headlessService, string ns, CancellationToken ct = default,
         bool endWithPrimary = false)
         => Reply([c, agName, primaryName, secondaryNames, headlessService, ns, endWithPrimary],
-            () => ReadOnlyRoutingLists.Add(endWithPrimary ? [.. secondaryNames, primaryName] : [.. secondaryNames]), ct);
+            () =>
+            {
+                if (ReadOnlyRoutingFails)
+                    throw new InvalidOperationException("the routing list was refused");
+                ReadOnlyRoutingLists.Add(endWithPrimary ? [.. secondaryNames, primaryName] : [.. secondaryNames]);
+            }, ct);
     public Task SetBackupPreferenceAsync(SqlConnection c, string agName, string preference, CancellationToken ct = default)
         => Reply([c, agName, preference], () =>
         {

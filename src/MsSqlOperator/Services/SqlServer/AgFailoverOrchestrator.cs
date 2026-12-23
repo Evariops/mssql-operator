@@ -34,6 +34,13 @@ namespace MsSqlOperator.Services.SqlServer;
 public interface IAgFailoverOrchestrator
 {
     Task<FailoverOutcome> ReconcileFailoverAsync(SqlAvailabilityGroup ag, string saPassword, AgHealthReport health, CancellationToken ct);
+
+    /// <summary>True while a RESOLVING replica of the AG has just refused the secondary role: the next
+    /// pass, which asks it again, comes soon — for a minute at most, then at the normal pace.</summary>
+    bool IsReattaching(string ns, string name) => false;
+
+    /// <summary>Drops what is remembered of a deleted AG.</summary>
+    void Forget(string ns, string name) { }
 }
 
 public enum FailoverOutcome
@@ -86,8 +93,8 @@ public class AgFailoverOrchestrator(
 
     /// <summary>The role flip after FORCE_FAILOVER is observable only once the engine finished the
     /// transition. Bounded by attempts (not a wall clock) so the loop is deterministic.</summary>
-    private const int RoleConfirmAttempts = 15;
-    private static readonly TimeSpan RoleConfirmInterval = TimeSpan.FromSeconds(2);
+    private const int RoleConfirmAttempts = 60;
+    private static readonly TimeSpan RoleConfirmInterval = TimeSpan.FromMilliseconds(500);
     /// <summary>The first 2 s of the promotion are checked every 200 ms.</summary>
     private const int RoleConfirmFastAttempts = 10;
     private static readonly TimeSpan RoleConfirmFastInterval = TimeSpan.FromMilliseconds(200);
@@ -96,14 +103,22 @@ public class AgFailoverOrchestrator(
     /// The kubelet stopped the fenced pod at the end of its grace period and the
     /// StatefulSet recreated it at once, but the next pass only saw it 10 s later — by then the new
     /// pod's SQL Server had started the AG as PRIMARY, before the promotion, and a secondary followed
-    /// it. A graceful deletion is followed within the pass, long enough to cover the whole grace
-    /// period (a 10 s watch ended 3 s before the pod left, 34 s after the deletion, and the
-    /// promotion came one pass later). Waiting 45 s inside the pass held one of the workers of the
-    /// kind as long, and every other AG queued behind it: the pass now waits 10 s, and an AG whose
+    /// it. The fencing is followed within the pass, both the deletion of the pod and the detachment of
+    /// its volumes, long enough to cover the default grace period (10 s) and the time the kubelet takes
+    /// to report the end. Between two passes, 1 s of requeue and the 3 s probe of the dead primary go
+    /// by without looking. Longer waits would hold a worker of the kind each: past 15 s, an AG whose
     /// fencing is in progress is requeued every second, ahead of the others (urgent lane).
     /// </summary>
-    private const int FencingPollAttempts = 20;
+    private const int FencingPollAttempts = 30;
     private static readonly TimeSpan FencingPollInterval = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>The demotion of a primary this pass already failed to reach gets one short try: a
+    /// demotion is better than a fencing, but its connection timed out moments ago.</summary>
+    private static readonly TimeSpan LastDemotionTry = TimeSpan.FromSeconds(1);
+
+    /// <summary>How much of the time the primary was silent to the operator, but still connected for
+    /// its secondaries, counts in the window: their SESSION_TIMEOUT, 10 s.</summary>
+    private static readonly TimeSpan MaxSilenceCredit = TimeSpan.FromSeconds(10);
 
     public async Task<FailoverOutcome> ReconcileFailoverAsync(SqlAvailabilityGroup ag, string saPassword, AgHealthReport health, CancellationToken ct)
     {
@@ -222,6 +237,30 @@ public class AgFailoverOrchestrator(
     internal static TimeSpan UnreachableWindow(AgFailoverSpec failoverSpec)
         => TimeSpan.FromSeconds(Math.Max(MinUnreachableWindow.TotalSeconds,
             Math.Max(1, failoverSpec.PrimaryUnreachableThreshold) * Math.Max(1, failoverSpec.HealthCheckIntervalSeconds)));
+
+    /// <summary>How long the probe of a dead primary takes: its connection timeout.</summary>
+    private const int DeadPrimaryProbeSeconds = 3;
+
+    /// <summary>
+    /// The delay before the next pass of an AG without a reachable primary: the passes still needed
+    /// are spread over the rest of the window, so that the last one ends right after it. At a fixed
+    /// interval counted from the end of a pass, the pass before last fell a few seconds short of the
+    /// window and the failover waited for one more. The window and the number of passes do not change.
+    /// </summary>
+    internal static TimeSpan NextPassWithoutPrimary(AgFailoverSpec failoverSpec, SqlAvailabilityGroupStatus status, DateTime now)
+    {
+        var interval = Math.Clamp(failoverSpec.HealthCheckIntervalSeconds, 1, 10);
+        // The secondaries still see the primary: they lose it within 10 s when it is really gone.
+        if (status.PrimaryUnreachableFromOperatorSince is { } fromOperator)
+            return TimeSpan.FromSeconds(now - fromOperator < TimeSpan.FromSeconds(30) ? Math.Min(2, interval) : interval);
+        if (status.PrimaryUnreachableSince is not { } since)
+            return TimeSpan.FromSeconds(interval);
+        var left = since + UnreachableWindow(failoverSpec) - now;
+        var passes = Math.Max(1, failoverSpec.PrimaryUnreachableThreshold) - status.PrimaryUnreachableCount;
+        if (left <= TimeSpan.Zero && passes <= 0)
+            return TimeSpan.FromSeconds(interval); // decided already: a failover that failed, or waits for a human
+        return TimeSpan.FromSeconds(Math.Clamp(left.TotalSeconds / Math.Max(1, passes) - DeadPrimaryProbeSeconds, 1, interval));
+    }
 
     /// <summary>
     /// Why the previous primary does not serve its clients although its secondaries see it connected,
@@ -416,6 +455,14 @@ public class AgFailoverOrchestrator(
                 $"The operator cannot reach the primary {lastKnownPrimary} and {notServing}, although " +
                 $"{string.Join(", ", stillConnected)} still sees it connected: it is treated as lost.", "Warning", ct);
         }
+        // The secondaries report the primary connected until their SESSION_TIMEOUT: the time it already
+        // spent silent counts, up to 10 s, and never leaves less than the 20 s minimum to wait — a
+        // connection cut by a reset, and not by silence, shows a primary alive a moment ago.
+        if (status.PrimaryUnreachableFromOperatorSince is { } fromOperator && status.PrimaryUnreachableSince is null)
+        {
+            var credit = new[] { now - fromOperator, MaxSilenceCredit, window - MinUnreachableWindow }.Min();
+            status.PrimaryUnreachableSince = now - (credit > TimeSpan.Zero ? credit : TimeSpan.Zero);
+        }
         status.PrimaryUnreachableFromOperatorSince = null;
 
         // A pass counter alone is not a delay. Every increment writes the
@@ -606,8 +653,8 @@ public class AgFailoverOrchestrator(
             throw;
         }
         // The same intent in the control registry — Shadow by default, Enforce at level 1.
-        if (controlMirror is not null)
-            await controlMirror.BeginAsync(ag, intent, ct);
+        if (controlMirror?.BeginAsync(ag, intent, ct) is { } mirrored && controlMirror.Enforces(ag))
+            await mirrored;
     }
 
     /// <summary>
@@ -708,21 +755,19 @@ public class AgFailoverOrchestrator(
         if (candidates.Count == 0)
             return null;
 
-        bool IsCandidate(string replica) => candidates.Any(c => c.Name.Equals(replica, StringComparison.OrdinalIgnoreCase));
-        var rows = health.DatabaseStates.Where(d => IsCandidate(d.ReplicaName)).ToList();
-        var databases = rows.Select(d => d.DatabaseName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var maxLsn = databases.ToDictionary(
-            db => db,
-            db => rows.Where(d => d.DatabaseName.Equals(db, StringComparison.OrdinalIgnoreCase) && d.LastHardenedLsn is not null)
-                .Select(d => d.LastHardenedLsn!.Value)
-                .DefaultIfEmpty(0)
-                .Max(),
-            StringComparer.OrdinalIgnoreCase);
-
-        int DatabasesAtMax(string replica) => databases.Count(db =>
-            rows.FirstOrDefault(d => d.ReplicaName.Equals(replica, StringComparison.OrdinalIgnoreCase)
-                                     && d.DatabaseName.Equals(db, StringComparison.OrdinalIgnoreCase)) is { LastHardenedLsn: { } lsn }
-            && lsn >= maxLsn[db]);
+        var names = candidates.Select(c => c.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        bool IsCandidate(string replica) => names.Contains(replica);
+        var maxLsn = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        var lsnByReplica = new Dictionary<string, Dictionary<string, decimal?>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in health.DatabaseStates.Where(d => IsCandidate(d.ReplicaName)))
+        {
+            maxLsn[row.DatabaseName] = Math.Max(maxLsn.GetValueOrDefault(row.DatabaseName), row.LastHardenedLsn ?? 0);
+            if (!lsnByReplica.TryGetValue(row.ReplicaName, out var own))
+                lsnByReplica[row.ReplicaName] = own = new(StringComparer.OrdinalIgnoreCase);
+            own.TryAdd(row.DatabaseName, row.LastHardenedLsn);
+        }
+        var atMax = lsnByReplica.ToDictionary(r => r.Key, r => r.Value.Count(db => db.Value >= maxLsn[db.Key]), StringComparer.OrdinalIgnoreCase);
+        int DatabasesAtMax(string replica) => atMax.GetValueOrDefault(replica);
 
         var previousPrimary = ag.Status?.PrimaryReplica;
         // The previous primary taken offline by the operator (RESOLVING) holds every commit it ever
@@ -743,7 +788,7 @@ public class AgFailoverOrchestrator(
             .ThenBy(c => c.Name, StringComparer.Ordinal)
             .First();
 
-        if (DatabasesAtMax(best.Name) != databases.Count)
+        if (DatabasesAtMax(best.Name) != maxLsn.Count)
             return new PromotionDecision(best.Name, false, "no single survivor holds the most recent log of every database");
         if (IsPreviousPrimaryOffline(best))
             return new PromotionDecision(best.Name, true,
@@ -832,11 +877,7 @@ public class AgFailoverOrchestrator(
         Normalize(d.SynchronizationState) is "SYNCHRONIZED";
 
     /// <summary>DMV values use spaces ("NOT SYNCHRONIZING"); older code compared underscores.</summary>
-    private static string Normalize(string s) => s.Replace('_', ' ').Trim().ToUpperInvariant() switch
-    {
-        "NOT SYNCHRONIZING" => "NOT SYNCHRONIZING",
-        var v => v,
-    };
+    private static string Normalize(string s) => s.Replace('_', ' ').Trim().ToUpperInvariant();
 
     internal static bool IsLosslessTarget(AgReplicaStateInfo? target, AgHealthReport health, out string reason)
     {
@@ -930,6 +971,7 @@ public class AgFailoverOrchestrator(
             // old primary de-routed or fenced.
             await using var targetConn = await connectionFactory.OpenAsync(
                 Fqdn(ag, targetReplica), SqlEndpoints.ContainerPort, saPassword, SqlProfile.Hadr, "master", ct);
+            await Gateway.PrepareStampAsync(ag, targetConn, ct);
 
             // The promotion is decided before the first effect. In Plan mode the previous
             // primary was de-routed and demoted, then the promotion withheld — and the rollback,
@@ -960,16 +1002,21 @@ public class AgFailoverOrchestrator(
                 if (writesStopped is not null)
                     return;
                 writesStopped = timeProvider.GetTimestamp();
-                await agPodManager.SetPodRoleLabelAsync(oldPrimary, ns, name, "resolving", ct);
-                await agPodManager.SetReadabilityLabelsAsync(oldPrimary, ns, readable: false, readIntentReady: false, listenerReady: "none", ct);
+                await agPodManager.SetRoutingAsync(oldPrimary, ns, name, "resolving", readable: false, readIntentReady: false, listenerReady: "none", ct);
             }
+
+            // A primary this pass did not reach has no pre-check to pass: it is de-routed first. Alive
+            // but cut from the operator, it kept its writer label while the demotion was attempted.
+            var reached = health.ReachableReplicas.Contains(oldPrimary, StringComparer.OrdinalIgnoreCase);
+            if (!reached)
+                await DerouteAsync();
 
             // 1. Reachable → demote it: the documented clusterless procedure, which leaves the replica
             //    ready to rejoin as a secondary.
             Demotion demotion;
             try
             {
-                demotion = await TryDemoteAsync(ag, oldPrimary, targetReplica, targetConn, saPassword, allowDataLoss, DerouteAsync, ct);
+                demotion = await TryDemoteAsync(ag, oldPrimary, targetReplica, targetConn, saPassword, allowDataLoss, reached, DerouteAsync, ct);
             }
             catch (FailoverPreconditionException ex)
             {
@@ -1115,10 +1162,11 @@ public class AgFailoverOrchestrator(
         var storageTimeout = TimeSpan.FromSeconds(Math.Max(10, ag.Spec.Failover?.SplitBrainProtection?.FencingTimeoutSeconds ?? 30));
 
         var result = await replicaFencer.FenceAsync(oldPrimary, ns, fencing, storageTimeout, ct);
-        for (var attempt = 0; attempt < FencingPollAttempts && result.InProgress
-                              && fencing.Stage == ReplicaFencer.GracefulDeletionStage; attempt++)
+        var waited = false;
+        for (var attempt = 0; attempt < FencingPollAttempts && result.InProgress; attempt++)
         {
-            await Task.Delay(FencingPollInterval, ct);
+            waited = true;
+            await Task.Delay(FencingPollInterval, timeProvider, ct);
             result = await replicaFencer.FenceAsync(oldPrimary, ns, fencing, storageTimeout, ct);
         }
         if (result.InProgress)
@@ -1137,12 +1185,44 @@ public class AgFailoverOrchestrator(
             return await AbortFailoverAsync(ag, saPassword, oldPrimary, target, result.Detail, ct);
         }
 
+        // The health report dates from before the wait: a survivor someone promoted meanwhile is not
+        // promoted over.
+        if (waited && await PrimaryAmongAsync(ag, saPassword,
+                health.ReachableReplicas.Where(r => !r.Equals(oldPrimary, StringComparison.OrdinalIgnoreCase)), ct) is { } other)
+        {
+            await eventPublisher.PublishAsync(ag, "FailoverCancelled",
+                $"Failover to {target} cancelled: {other} became the primary while {oldPrimary} was being fenced", "Warning", ct);
+            return FailoverOutcome.NoAction;
+        }
+
         await eventPublisher.PublishAsync(ag, "ReplicaFenced",
             $"Previous primary {oldPrimary} fenced before failover ({result.Method}: {result.Detail})", "Warning", ct);
         logger.LogWarning("AG {Ag}: previous primary {OldPrimary} isolated ({Method}: {Detail})",
             ag.Metadata.Name, oldPrimary, result.Method, result.Detail);
         return await PromoteAsync(ag, saPassword, health, target, oldPrimary, fencing.AllowDataLoss,
             fencing.Reason ?? "Failover", fencing.AllowDataLoss ? null : 0, null, null, ct);
+    }
+
+    /// <summary>The first of these replicas that answers as PRIMARY, or null.</summary>
+    private async Task<string?> PrimaryAmongAsync(SqlAvailabilityGroup ag, string saPassword, IEnumerable<string> replicas, CancellationToken ct)
+    {
+        var primaries = await Task.WhenAll(replicas.Select(async replica =>
+        {
+            try
+            {
+                await using var conn = await connectionFactory.OpenAsync(
+                    Fqdn(ag, replica), SqlEndpoints.ContainerPort, saPassword, SqlProfile.Probe, "master", ct);
+                return string.Equals(await agManager.GetLocalReplicaRoleAsync(conn, ag.Metadata.Name, ct), "PRIMARY", StringComparison.OrdinalIgnoreCase)
+                    ? replica
+                    : null;
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                logger.LogDebug(ex, "AG {Ag}: {Replica} does not answer after the fencing", ag.Metadata.Name, replica);
+                return null;
+            }
+        }));
+        return primaries.FirstOrDefault(p => p is not null);
     }
 
     /// <summary>
@@ -1167,8 +1247,7 @@ public class AgFailoverOrchestrator(
                 Fqdn(ag, oldPrimary), SqlEndpoints.ContainerPort, saPassword, "master", ct);
             if (string.Equals(await agManager.GetLocalReplicaRoleAsync(conn, name, ct), "PRIMARY", StringComparison.OrdinalIgnoreCase))
             {
-                await agPodManager.SetPodRoleLabelAsync(oldPrimary, ns, name, "primary", ct);
-                await agPodManager.SetReadabilityLabelsAsync(oldPrimary, ns, readable: false, readIntentReady: false, listenerReady: "writer", ct);
+                await agPodManager.SetRoutingAsync(oldPrimary, ns, name, "primary", readable: false, readIntentReady: false, listenerReady: "writer", ct);
                 await eventPublisher.PublishAsync(ag, "WriterRestored",
                     $"{oldPrimary} still holds the primary role: its writer label is restored", "Warning", ct);
             }
@@ -1212,6 +1291,8 @@ public class AgFailoverOrchestrator(
             : null;
         var conn = targetConnection ?? ownConnection!;
 
+        // Read while the promotion runs, for the resume that follows it.
+        var keptSuspended = allowDataLoss ? null : KeptSuspendedAsync(ag, ct);
         try
         {
             // In a clusterless AG this is the ONLY promotion command — lossless or not depends on
@@ -1231,7 +1312,7 @@ public class AgFailoverOrchestrator(
         // PRIMARY on the target before promoting labels and status — otherwise a failed
         // post-command transition leaves a lying writer label.
         // The writes are paused meanwhile; the first checks come every 200 ms, the
-        // later ones every 2 s, for about the same 30-second budget.
+        // later ones every 500 ms, for about the same 30-second budget.
         var promoted = false;
         for (var attempt = 0; attempt < RoleConfirmFastAttempts + RoleConfirmAttempts; attempt++)
         {
@@ -1241,7 +1322,7 @@ public class AgFailoverOrchestrator(
                 promoted = true;
                 break;
             }
-            await Task.Delay(attempt < RoleConfirmFastAttempts ? RoleConfirmFastInterval : RoleConfirmInterval, ct);
+            await Task.Delay(attempt < RoleConfirmFastAttempts ? RoleConfirmFastInterval : RoleConfirmInterval, timeProvider, ct);
         }
         if (!promoted)
         {
@@ -1252,8 +1333,8 @@ public class AgFailoverOrchestrator(
 
         // Promote labels immediately so the listener follows the new primary without waiting
         // for the next health cycle.
-        await agPodManager.SetPodRoleLabelAsync(targetReplica, ns, name, "primary", ct);
-        await agPodManager.SetReadabilityLabelsAsync(targetReplica, ns, readable: false, readIntentReady: false, listenerReady: "writer", ct);
+        await agPodManager.SetRoutingAsync(targetReplica, ns, name, "primary", readable: false, readIntentReady: false, listenerReady: "writer", ct);
+        var promotedAt = timeProvider.GetTimestamp();
         // A planned failover's write pause, as the operator sees it: from the old primary
         // de-routed to the new one routed (the Service endpoints then follow).
         if (writesStopped is { } stopped && !allowDataLoss)
@@ -1265,11 +1346,7 @@ public class AgFailoverOrchestrator(
             ? intent
             : NewFailoverRecord(health, targetReplica, oldPrimary, allowDataLoss, reason, lagKb);
         ag.Status.LastFailover.PromotedAt = timeProvider.GetUtcNow().UtcDateTime;
-        if (controlMirror is not null)
-            await controlMirror.CompleteAsync(ag, ag.Status.LastFailover, ct);
-        // The divergence goes into the data, on the new primary, replicated with each database.
-        if (allowDataLoss)
-            await RecordDivergenceMarkersAsync(conn, name, ag.Status.LastFailover, ct);
+        var mirrored = controlMirror?.CompleteAsync(ag, ag.Status.LastFailover, ct);
         ag.Status.FailoverIntent = null;
         ag.Status.PrimaryReplica = targetReplica;
         ag.Status.PrimaryUnreachableCount = 0;
@@ -1282,37 +1359,75 @@ public class AgFailoverOrchestrator(
             (allowDataLoss && lagKb is { } kb ? $" (unsent log at promotion: {kb} KB)" : ""), ct: ct);
         logger.LogWarning("AG {Ag} {Kind}failover to {Target} completed", name, allowDataLoss ? "force-" : "", targetReplica);
 
-        // The previous primary was taken OFFLINE (RESOLVING): now that the target is primary, it takes
-        // the secondary role and rejoins as a secondary (its databases are resumed by the AG database
-        // controller). A failure leaves it RESOLVING — not writing — and is said.
-        if (demotedOldPrimary != null && oldPrimary != null)
-        {
-            try
-            {
-                await SetSecondaryRoleWithRetryAsync(demotedOldPrimary, name, ct);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogWarning(ex, "AG {Ag}: {OldPrimary} could not take the secondary role after the failover", name, oldPrimary);
-                await eventPublisher.PublishAsync(ag, "OldPrimaryStillResolving",
-                    $"{oldPrimary} was taken offline for the failover to {targetReplica} but could not take the secondary role: {ex.Message}. " +
-                    "Give it the secondary role by hand (SET (ROLE = SECONDARY) on that replica).", "Warning", ct);
-            }
-        }
-
+        // Until k secondaries synchronize with the new primary, its commits wait: the previous primary
+        // and the other secondaries rejoin at the same time, each on its own connection.
+        var rejoined = demotedOldPrimary != null && oldPrimary != null
+            ? RejoinDemotedPrimaryAsync(ag, demotedOldPrimary, oldPrimary, targetReplica, ct)
+            : Task.FromResult(false);
         await ReattachOtherSecondariesAsync(ag, saPassword, health, targetReplica, oldPrimary, ct);
 
         // A lossless promotion leaves nothing divergent behind: the secondaries resume now. Left to
         // the SqlAvailabilityGroupDatabases, the RESUME waited for their next pass (their gate still
         // saw the AG failing over when the transitions woke them), and under Quorum no commit went
         // through until then.
-        if (!allowDataLoss)
-            await ResumeAfterPromotionAsync(ag, saPassword, conn, targetReplica, ct);
+        if (keptSuspended is not null)
+            await ResumeAfterPromotionAsync(ag, saPassword, conn, targetReplica, health, keptSuspended,
+                oldPrimary, demotedOldPrimary is null ? null : rejoined, reason, promotedAt, ct);
+        await rejoined;
+
+        // The divergence goes into the data, on the new primary, replicated with each database. It is
+        // already in the status and the registry: the secondaries do not wait for it.
+        if (allowDataLoss)
+            await RecordDivergenceMarkersAsync(conn, name, ag.Status.LastFailover, ct);
+        if (mirrored is not null)
+            await SettleMirrorAsync(ag, mirrored, ct);
 
         return allowDataLoss ? FailoverOutcome.ForcedFailover : FailoverOutcome.PlannedFailover;
     }
 
-    /// <summary>How long the resume after a promotion waits for the secondaries to reconnect to the
+    /// <summary>Waits for a write of the control registry: to its end when it is enforced, 2 s when it
+    /// only observes.</summary>
+    private async Task SettleMirrorAsync(SqlAvailabilityGroup ag, Task mirrored, CancellationToken ct)
+    {
+        if (controlMirror!.Enforces(ag))
+        {
+            await mirrored;
+            return;
+        }
+        try
+        {
+            await mirrored.WaitAsync(TimeSpan.FromSeconds(2), timeProvider, ct);
+        }
+        catch (TimeoutException)
+        {
+            logger.LogDebug("AG {Ag}: the control registry (Shadow) is still being written", ag.Metadata.Name);
+        }
+    }
+
+    /// <summary>
+    /// The previous primary was taken OFFLINE (RESOLVING): now that the target is primary, it takes
+    /// the secondary role and rejoins as a secondary. A failure leaves it RESOLVING — not writing — and
+    /// is said. Returns whether it took the role.
+    /// </summary>
+    private async Task<bool> RejoinDemotedPrimaryAsync(SqlAvailabilityGroup ag, Microsoft.Data.SqlClient.SqlConnection demotedOldPrimary,
+        string oldPrimary, string targetReplica, CancellationToken ct)
+    {
+        try
+        {
+            await SetSecondaryRoleWithRetryAsync(demotedOldPrimary, ag.Metadata.Name, ct);
+            return true;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "AG {Ag}: {OldPrimary} could not take the secondary role after the failover", ag.Metadata.Name, oldPrimary);
+            await eventPublisher.PublishAsync(ag, "OldPrimaryStillResolving",
+                $"{oldPrimary} was taken offline for the failover to {targetReplica} but could not take the secondary role: {ex.Message}. " +
+                "Give it the secondary role by hand (SET (ROLE = SECONDARY) on that replica).", "Warning", ct);
+            return false;
+        }
+    }
+
+    /// <summary>How long the resume after a promotion waits for the secondaries to synchronize with the
     /// new primary. Tried once, right after the promotion, it found none connected yet (a few seconds
     /// on a lab cluster), and the database controller resumed them 12 s later — with Quorum, 12 s more
     /// without writes.</summary>
@@ -1321,136 +1436,240 @@ public class AgFailoverOrchestrator(
     private static readonly TimeSpan ResumeAfterPromotionPoll = TimeSpan.FromMilliseconds(500);
 
     /// <summary>
-    /// RESUME, on each secondary that sees the new primary, of the databases the new primary lists
-    /// as suspended or not synchronizing there — but those a SqlAvailabilityGroupDatabase keeps
-    /// suspended. Followed for <see cref="ResumeAfterPromotionWindow"/> while a secondary has not
-    /// reconnected yet. Best effort: what is not resumed here is by the database controller.
+    /// Gets the data moving again from the new primary to each secondary, but for the databases a
+    /// SqlAvailabilityGroupDatabase keeps suspended. After FORCE_FAILOVER a surviving secondary does not
+    /// follow the new primary by itself, and RESUME alone does nothing: it has to take the secondary role
+    /// again, then SUSPEND and RESUME to open the session — upon which the engine suspends the database
+    /// itself, some 50 ms later (SUSPEND_FROM_PARTNER), and only a second RESUME starts it. Under Quorum
+    /// the new primary refuses every connection to the database until then (error 988): 22 s, when
+    /// the second RESUME was left to the next pass of the database. Followed until each secondary moves
+    /// data, for <see cref="ResumeAfterPromotionWindow"/> at most. Best effort: what is not resumed here
+    /// is by the database controller. <paramref name="rejoined"/> tells whether the previous primary took
+    /// the secondary role, once known; it is null when that one was fenced: its pod is only being
+    /// recreated, there is nothing to wait for.
     /// </summary>
     private async Task ResumeAfterPromotionAsync(SqlAvailabilityGroup ag, string saPassword,
-        Microsoft.Data.SqlClient.SqlConnection primary, string targetReplica, CancellationToken ct)
+        Microsoft.Data.SqlClient.SqlConnection primary, string targetReplica, AgHealthReport health, Task<HashSet<string>> keptSuspended,
+        string? oldPrimary, Task<bool>? rejoined, string reason, long promotedAt, CancellationToken ct)
     {
         var name = ag.Metadata.Name;
-        var resumed = new List<string>();
-        // Real time: the wait is for the replicas, not for the clock the decisions are taken on.
-        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var started = timeProvider.GetTimestamp();
+        var requiredSync = health.RequiredSynchronizedSecondaries ?? ag.Status?.LastRequiredSynchronizedSecondaries ?? 0;
+        var expected = health.ReachableReplicas
+            .Where(r => !r.Equals(targetReplica, StringComparison.OrdinalIgnoreCase) && !r.Equals(oldPrimary, StringComparison.OrdinalIgnoreCase))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (rejoined is not null)
+            expected.Add(oldPrimary!);
+        var resume = new PromotionResume(ag, saPassword);
         try
         {
-            var keptSuspended = (await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ag.Metadata.NamespaceProperty, null, ct))
-                .Where(d => d.Spec.AvailabilityGroupRef.Name == name && d.Spec.DataMovement?.Suspended == true)
-                .Select(d => d.Spec.DatabaseName)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var done = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            while (true)
+            var kept = await keptSuspended;
+            var commitsPossible = requiredSync < 1;
+            for (var settledReads = 0; ;)
             {
-                var stalled = (await agManager.GetDatabaseStatesAsync(primary, name, ct))
-                    .Where(d => !d.ReplicaName.Equals(targetReplica, StringComparison.OrdinalIgnoreCase)
-                                && (d.IsSuspended || Normalize(d.SynchronizationState) is "NOT SYNCHRONIZING" or "SUSPENDED")
-                                && !keptSuspended.Contains(d.DatabaseName)
-                                && !done.Contains($"{d.DatabaseName}@{d.ReplicaName}"))
+                var states = (await agManager.GetDatabaseStatesAsync(primary, name, ct))
+                    .Where(d => !kept.Contains(d.DatabaseName))
+                    .ToList();
+                if (!commitsPossible && HasQuorum(states, targetReplica, requiredSync))
+                {
+                    commitsPossible = true;
+                    metrics.RecordFailoverCommitDelay(ag.Metadata.NamespaceProperty ?? "", name, reason, timeProvider.GetElapsedTime(promotedAt).TotalSeconds);
+                }
+
+                if (rejoined is { IsCompletedSuccessfully: true } && !await rejoined)
+                    expected.Remove(oldPrimary!); // still RESOLVING: said, and retried on the next pass
+                var stalled = states
+                    .Where(d => expected.Contains(d.ReplicaName)
+                                && (d.IsSuspended || Normalize(d.SynchronizationState) is not ("SYNCHRONIZED" or "SYNCHRONIZING"))
+                                && !resume.GivenUp.ContainsKey($"{d.DatabaseName}@{d.ReplicaName}"))
                     .GroupBy(d => d.ReplicaName, StringComparer.OrdinalIgnoreCase)
                     .ToList();
-                var waiting = false;
-                foreach (var replica in stalled)
-                {
-                    try
-                    {
-                        await using var conn = await connectionFactory.CreateProbeConnectionAsync(
-                            Fqdn(ag, replica.Key), SqlEndpoints.ContainerPort, saPassword, "master", ct);
-                        if (!string.Equals(await agManager.GetLocalReplicaRoleAsync(conn, name, ct), "SECONDARY", StringComparison.OrdinalIgnoreCase)
-                            || await agManager.IsConnectedToPrimaryAsync(conn, name, ct) == false)
-                        {
-                            waiting = true; // not reconnected to the new primary yet
-                            continue;
-                        }
-                        foreach (var database in replica.Select(d => d.DatabaseName).Distinct(StringComparer.OrdinalIgnoreCase))
-                        {
-                            try
-                            {
-                                await agManager.ResumeDataMovementAsync(conn, database, ct);
-                                resumed.Add($"{database}@{replica.Key}");
-                            }
-                            catch (Microsoft.Data.SqlClient.SqlException ex) when (!ct.IsCancellationRequested)
-                            {
-                                // Still seeding, or not joined yet (35242): the database controller follows it.
-                                logger.LogDebug(ex, "AG {Ag}: {Database} on {Replica} not resumed after the failover", name, database, replica.Key);
-                            }
-                            done.Add($"{database}@{replica.Key}");
-                        }
-                    }
-                    catch (Exception ex) when (!ct.IsCancellationRequested)
-                    {
-                        logger.LogInformation(ex, "AG {Ag}: {Replica} not resumed after the failover; its databases resume on their next pass",
-                            name, replica.Key);
-                    }
-                }
-                if (!waiting || elapsed.Elapsed + ResumeAfterPromotionPoll > ResumeAfterPromotionWindow)
+                // The new primary may not list a secondary yet. An AG without a database has nothing to
+                // wait for.
+                var listed = states.Select(d => d.ReplicaName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var waiting = stalled.Count > 0 || (listed.Contains(targetReplica) && !expected.IsSubsetOf(listed));
+                await Task.WhenAll(stalled.Select(replica => ResumeReplicaAsync(resume, replica.Key,
+                    replica.Select(d => d.DatabaseName).Distinct(StringComparer.OrdinalIgnoreCase).ToList(), ct)));
+
+                // A read taken right after the promotion may still show the state of before it.
+                settledReads = waiting ? 0 : settledReads + 1;
+                if (settledReads >= 2 || timeProvider.GetElapsedTime(started) + ResumeAfterPromotionPoll > ResumeAfterPromotionWindow)
                     break;
-                await Task.Delay(ResumeAfterPromotionPoll, ct);
+                await Task.Delay(ResumeAfterPromotionPoll, timeProvider, ct);
             }
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             logger.LogInformation(ex, "AG {Ag}: the databases are resumed on their next pass", name);
         }
-        if (resumed.Count > 0)
+        if (!resume.Resumed.IsEmpty)
             await eventPublisher.PublishAsync(ag, "DataMovementResumedAfterFailover",
-                $"Data movement resumed right after the failover to {targetReplica}: {string.Join(", ", resumed)}", ct: ct);
+                $"Data movement resumed right after the failover to {targetReplica}: {string.Join(", ", resume.Resumed.Keys.Order(StringComparer.Ordinal))}", ct: ct);
         else
             logger.LogInformation("AG {Ag}: no secondary to resume right after the failover to {Target}", name, targetReplica);
     }
 
+    /// <summary>The databases of the AG whose SqlAvailabilityGroupDatabase keeps the data movement suspended.</summary>
+    private async Task<HashSet<string>> KeptSuspendedAsync(SqlAvailabilityGroup ag, CancellationToken ct)
+        => (await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ag.Metadata.NamespaceProperty, null, ct))
+            .Where(d => d.Spec.AvailabilityGroupRef.Name == ag.Metadata.Name && d.Spec.DataMovement?.Suspended == true)
+            .Select(d => d.Spec.DatabaseName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>What the resume after a promotion did so far, by <c>database@replica</c>.</summary>
+    private sealed class PromotionResume(SqlAvailabilityGroup ag, string saPassword)
+    {
+        public SqlAvailabilityGroup Ag { get; } = ag;
+        public string SaPassword { get; } = saPassword;
+        /// <summary>Those that went through SECONDARY, SUSPEND, RESUME: only RESUME is sent again.</summary>
+        public System.Collections.Concurrent.ConcurrentDictionary<string, bool> Cycled { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public System.Collections.Concurrent.ConcurrentDictionary<string, bool> Resumed { get; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Those that refused, left to the database controller.</summary>
+        public System.Collections.Concurrent.ConcurrentDictionary<string, bool> GivenUp { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Whether every database has <paramref name="requiredSync"/> synchronized secondaries on the
+    /// new primary: its commits go through.</summary>
+    private static bool HasQuorum(List<AgDatabaseStateInfo> states, string primary, int requiredSync)
+    {
+        var databases = states.GroupBy(d => d.DatabaseName, StringComparer.OrdinalIgnoreCase).ToList();
+        return databases.Count > 0 && databases.All(db =>
+            db.Count(d => !d.ReplicaName.Equals(primary, StringComparison.OrdinalIgnoreCase) && !d.IsSuspended && IsSynchronized(d)) >= requiredSync);
+    }
+
+    private async Task ResumeReplicaAsync(PromotionResume resume, string replica, IReadOnlyList<string> databases, CancellationToken ct)
+    {
+        var name = resume.Ag.Metadata.Name;
+        try
+        {
+            await using var conn = await connectionFactory.CreateProbeConnectionAsync(
+                Fqdn(resume.Ag, replica), SqlEndpoints.ContainerPort, resume.SaPassword, "master", ct);
+            if (!string.Equals(await agManager.GetLocalReplicaRoleAsync(conn, name, ct), "SECONDARY", StringComparison.OrdinalIgnoreCase)
+                || await agManager.IsConnectedToPrimaryAsync(conn, name, ct) == false)
+                return; // not reconnected to the new primary yet
+            foreach (var database in databases)
+            {
+                var key = $"{database}@{replica}";
+                try
+                {
+                    if (resume.Cycled.TryAdd(key, true))
+                    {
+                        try
+                        {
+                            await agManager.SetSecondaryRoleAsync(conn, name, ct);
+                        }
+                        catch (Microsoft.Data.SqlClient.SqlException ex)
+                        {
+                            logger.LogDebug(ex, "AG {Ag}: {Replica} already follows the new primary", name, replica);
+                        }
+                        await agManager.SuspendDataMovementAsync(conn, database, ct);
+                    }
+                    await agManager.ResumeDataMovementAsync(conn, database, ct);
+                    resume.Resumed.TryAdd(key, true);
+                }
+                catch (Microsoft.Data.SqlClient.SqlException ex) when (!ct.IsCancellationRequested)
+                {
+                    // Still seeding, or not joined yet (35242): the database controller follows it.
+                    logger.LogDebug(ex, "AG {Ag}: {Database} on {Replica} not resumed after the failover", name, database, replica);
+                    resume.GivenUp.TryAdd(key, true);
+                }
+            }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogInformation(ex, "AG {Ag}: {Replica} not resumed after the failover; its databases resume on their next pass",
+                name, replica);
+        }
+    }
+
     /// <summary>Attempts of SET (ROLE = SECONDARY) right after OFFLINE: the transition
     /// to RESOLVING completes asynchronously, and the statement issued immediately after it failed
-    /// with 41104 where the same statement a few seconds later succeeded.</summary>
-    private const int SecondaryRoleAttempts = 5;
+    /// with 41104 where the same statement a few seconds later succeeded. The delays before each new
+    /// attempt grow: the writes may be waiting for this replica.</summary>
+    private static readonly TimeSpan[] SecondaryRoleRetryDelays =
+        [TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(500), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4)];
 
     private async Task SetSecondaryRoleWithRetryAsync(Microsoft.Data.SqlClient.SqlConnection connection, string agName, CancellationToken ct)
     {
-        for (var attempt = 1; ; attempt++)
+        foreach (var delay in SecondaryRoleRetryDelays)
         {
             try
             {
                 await agManager.SetSecondaryRoleAsync(connection, agName, ct);
                 return;
             }
-            catch (Exception) when (attempt < SecondaryRoleAttempts && !ct.IsCancellationRequested)
+            catch (Exception) when (!ct.IsCancellationRequested)
             {
-                await Task.Delay(RoleConfirmInterval, ct);
+                await Task.Delay(delay, timeProvider, ct);
             }
         }
+        await agManager.SetSecondaryRoleAsync(connection, agName, ct);
     }
 
+    /// <summary>Passes a RESOLVING replica refused the secondary role before its endpoint is restarted.</summary>
+    private const int RefusalsBeforeEndpointRestart = 4;
+
+    /// <summary>The refusals of each RESOLVING replica since its endpoint was last restarted, and when
+    /// it first refused.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Ns, string Ag, string Replica), (int Count, DateTimeOffset Since)>
+        _roleRefusals = new();
+
+    private static readonly TimeSpan ReattachingSoonFor = TimeSpan.FromMinutes(1);
+
+    public bool IsReattaching(string ns, string name)
+        => _roleRefusals.Any(r => r.Key.Ns == ns && r.Key.Ag == name && timeProvider.GetUtcNow() - r.Value.Since < ReattachingSoonFor);
+
+    public void Forget(string ns, string name)
+    {
+        foreach (var key in _roleRefusals.Keys.Where(k => k.Ns == ns && k.Ag == name))
+            _roleRefusals.TryRemove(key, out _);
+    }
+
+    /// <summary>One attempt per replica and pass — the controller comes back in 2 s while one is left.
+    /// The attempts used to follow each other in the pass, up to 16 s per replica and before anything
+    /// else, a worker held all along.</summary>
     private async Task ReattachResolvingReplicasAsync(SqlAvailabilityGroup ag, string saPassword, AgHealthReport health,
         string primary, CancellationToken ct)
+        => await Task.WhenAll(health.ResolvingReplicas
+            .Where(r => !r.Equals(primary, StringComparison.OrdinalIgnoreCase))
+            .Select(replica => ReattachResolvingReplicaAsync(ag, saPassword, replica, primary, ct)));
+
+    private async Task ReattachResolvingReplicaAsync(SqlAvailabilityGroup ag, string saPassword, string replica, string primary, CancellationToken ct)
     {
         var name = ag.Metadata.Name;
-        foreach (var replica in health.ResolvingReplicas.Where(r => !r.Equals(primary, StringComparison.OrdinalIgnoreCase)))
+        var key = (ag.Metadata.NamespaceProperty, name, replica);
+        try
         {
+            await using var conn = await connectionFactory.CreateProbeConnectionAsync(
+                Fqdn(ag, replica), SqlEndpoints.ContainerPort, saPassword, "master", ct);
             try
             {
-                await using var conn = await connectionFactory.CreateProbeConnectionAsync(
-                    Fqdn(ag, replica), SqlEndpoints.ContainerPort, saPassword, "master", ct);
-                try
-                {
-                    await SetSecondaryRoleWithRetryAsync(conn, name, ct);
-                }
-                catch (Exception ex) when (!ct.IsCancellationRequested)
-                {
-                    // The secondary role needs a connection to the primary. A pod recreated
-                    // with a new address had its first one time out, and the engine waited two minutes
-                    // before dialing again — refusing the role all along. Restarting the endpoint of a
-                    // replica that serves nothing makes it dial at once.
-                    logger.LogWarning(ex, "AG {Ag}: RESOLVING replica {Replica} refused the secondary role; restarting its endpoint", name, replica);
-                    await agManager.RestartEndpointAsync(conn, (ag.Spec.Endpoint ?? new AgEndpointSpec()).Name, ct);
-                    await SetSecondaryRoleWithRetryAsync(conn, name, ct);
-                }
-                await eventPublisher.PublishAsync(ag, "ResolvingReplicaReattached",
-                    $"{replica} was RESOLVING while {primary} is the primary; it took the secondary role", "Warning", ct);
+                await agManager.SetSecondaryRoleAsync(conn, name, ct);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                logger.LogWarning(ex, "AG {Ag}: RESOLVING replica {Replica} could not take the secondary role", name, replica);
+                var refusals = _roleRefusals.AddOrUpdate(key, _ => (1, timeProvider.GetUtcNow()), (_, known) => (known.Count + 1, known.Since));
+                if (refusals.Count < RefusalsBeforeEndpointRestart)
+                {
+                    logger.LogInformation(ex, "AG {Ag}: RESOLVING replica {Replica} refused the secondary role for now", name, replica);
+                    return;
+                }
+                // The secondary role needs a connection to the primary. A pod recreated
+                // with a new address had its first one time out, and the engine waited two minutes
+                // before dialing again — refusing the role all along. Restarting the endpoint of a
+                // replica that serves nothing makes it dial at once.
+                logger.LogWarning(ex, "AG {Ag}: RESOLVING replica {Replica} refused the secondary role; restarting its endpoint", name, replica);
+                _roleRefusals[key] = (0, refusals.Since);
+                await agManager.RestartEndpointAsync(conn, (ag.Spec.Endpoint ?? new AgEndpointSpec()).Name, ct);
+                await agManager.SetSecondaryRoleAsync(conn, name, ct);
             }
+            _roleRefusals.TryRemove(key, out _);
+            await eventPublisher.PublishAsync(ag, "ResolvingReplicaReattached",
+                $"{replica} was RESOLVING while {primary} is the primary; it took the secondary role", "Warning", ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "AG {Ag}: RESOLVING replica {Replica} could not take the secondary role", name, replica);
         }
     }
 
@@ -1465,11 +1684,10 @@ public class AgFailoverOrchestrator(
         string targetReplica, string? oldPrimary, CancellationToken ct)
     {
         var name = ag.Metadata.Name;
-        foreach (var replica in health.ReachableReplicas)
+        var others = health.ReachableReplicas.Where(r => !r.Equals(targetReplica, StringComparison.OrdinalIgnoreCase)
+                                                         && !r.Equals(oldPrimary, StringComparison.OrdinalIgnoreCase));
+        await Task.WhenAll(others.Select(async replica =>
         {
-            if (replica.Equals(targetReplica, StringComparison.OrdinalIgnoreCase)
-                || (oldPrimary != null && replica.Equals(oldPrimary, StringComparison.OrdinalIgnoreCase)))
-                continue;
             try
             {
                 await using var conn = await connectionFactory.CreateProbeConnectionAsync(
@@ -1481,7 +1699,7 @@ public class AgFailoverOrchestrator(
                 logger.LogWarning(ex, "AG {Ag}: {Replica} could not re-take the secondary role after the failover to {Target}",
                     name, replica, targetReplica);
             }
-        }
+        }));
     }
 
     /// <summary>After a promotion with data loss, each database of the AG carries the
@@ -1514,8 +1732,7 @@ public class AgFailoverOrchestrator(
         try
         {
             await Gateway.PromoteAsync(ag, agManager, demotedOldPrimary, name, oldPrimary, allowDataLoss: false, ActuationIntent.Operator, ct);
-            await agPodManager.SetPodRoleLabelAsync(oldPrimary, ns, name, "primary", ct);
-            await agPodManager.SetReadabilityLabelsAsync(oldPrimary, ns, readable: false, readIntentReady: false, listenerReady: "writer", ct);
+            await agPodManager.SetRoutingAsync(oldPrimary, ns, name, "primary", readable: false, readIntentReady: false, listenerReady: "writer", ct);
             await eventPublisher.PublishAsync(ag, "FailoverRolledBack",
                 $"Failover of AG {name} rolled back: {why}. {oldPrimary}, demoted for the failover, was promoted again.", "Warning", ct);
         }
@@ -1573,8 +1790,7 @@ public class AgFailoverOrchestrator(
             return false;
 
         // De-route the resurrected side first, so no client reaches it while it is being demoted.
-        await agPodManager.SetPodRoleLabelAsync(from, ns, name, "resolving", ct);
-        await agPodManager.SetReadabilityLabelsAsync(from, ns, readable: false, readIntentReady: false, listenerReady: "none", ct);
+        await agPodManager.SetRoutingAsync(from, ns, name, "resolving", readable: false, readIntentReady: false, listenerReady: "none", ct);
 
         try
         {
@@ -1650,18 +1866,23 @@ public class AgFailoverOrchestrator(
     /// have been lowered to 0, and the target must then harden every commit up to the demotion), the
     /// target must be SYNCHRONIZED on every database as seen by the primary, and both replicas must
     /// share the same configuration sequence number. A failed precondition aborts the failover.
+    ///
+    /// When the health read of this pass did not reach it (<paramref name="reached"/>), one second is
+    /// enough to know whether it came back.
     /// </summary>
     private async Task<Demotion> TryDemoteAsync(SqlAvailabilityGroup ag, string oldPrimary,
         string target, Microsoft.Data.SqlClient.SqlConnection targetConn, string saPassword, bool allowDataLoss,
-        Func<Task> deroute, CancellationToken ct)
+        bool reached, Func<Task> deroute, CancellationToken ct)
     {
         var name = ag.Metadata.Name;
         Microsoft.Data.SqlClient.SqlConnection? conn = null;
         var reachable = false;
         try
         {
-            conn = await connectionFactory.CreateProbeConnectionAsync(
-                Fqdn(ag, oldPrimary), SqlEndpoints.ContainerPort, saPassword, "master", ct);
+            using (var limit = new CancellationTokenSource(reached ? Timeout.InfiniteTimeSpan : LastDemotionTry, timeProvider))
+            using (var open = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token))
+                conn = await connectionFactory.CreateProbeConnectionAsync(
+                    Fqdn(ag, oldPrimary), SqlEndpoints.ContainerPort, saPassword, "master", open.Token);
 
             var role = await agManager.GetLocalReplicaRoleAsync(conn, name, ct);
             reachable = true;
@@ -1736,8 +1957,8 @@ public class AgFailoverOrchestrator(
             throw new FailoverPreconditionException(
                 $"{target} is not SYNCHRONIZED on {string.Join(", ", notSynchronized)}");
 
-        var primarySequence = await agManager.GetAgSequenceNumberAsync(primaryConn, agName, ct);
-        var targetSequence = await agManager.GetAgSequenceNumberAsync(targetConn, agName, ct);
+        var reads = await Task.WhenAll(agManager.GetAgSequenceNumberAsync(primaryConn, agName, ct), agManager.GetAgSequenceNumberAsync(targetConn, agName, ct));
+        var (primarySequence, targetSequence) = (reads[0], reads[1]);
         if (primarySequence != targetSequence)
             throw new FailoverPreconditionException(
                 $"{target} has not caught up with the availability group configuration (sequence {targetSequence?.ToString() ?? "unknown"} " +
@@ -1775,9 +1996,10 @@ public class AgFailoverOrchestrator(
             PlannedFailoverHandoff.Result result;
             try
             {
-                result = PlannedFailoverHandoff.Compare(databases,
-                    await agManager.GetDatabaseStatesAsync(demotedConn, name, ct), oldPrimary,
-                    await agManager.GetDatabaseStatesAsync(targetConn, name, ct), target);
+                // The writes are paused: both servers are read at the same time.
+                var positions = await Task.WhenAll(agManager.GetLocalLogPositionsAsync(demotedConn, name, ct),
+                    agManager.GetLocalLogPositionsAsync(targetConn, name, ct));
+                result = PlannedFailoverHandoff.Compare(databases, positions[0], oldPrimary, positions[1], target);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
@@ -1808,7 +2030,7 @@ public class AgFailoverOrchestrator(
                 throw new PlannedFailoverAbortedException(why);
             }
 
-            await Task.Delay(HandoffPollInterval, ct);
+            await Task.Delay(HandoffPollInterval, timeProvider, ct);
         }
     }
 
@@ -1871,32 +2093,28 @@ public class AgFailoverOrchestrator(
     {
         var ns = ag.Metadata.NamespaceProperty;
         var name = ag.Metadata.Name;
-        foreach (var replica in health.ReachableReplicas)
+        await Task.WhenAll(health.ReachableReplicas.Select(async replica =>
         {
             try
             {
                 var state = health.ReplicaStates.FirstOrDefault(r => r.Name.Equals(replica, StringComparison.OrdinalIgnoreCase));
-                var reportsPrimary = state != null && state.Role.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase);
-
-                if (state is null || reportsPrimary)
+                if (state is null || state.Role.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase))
                 {
                     // Ambiguous or stale primary → fence both paths.
-                    await agPodManager.SetPodRoleLabelAsync(replica, ns, name, "resolving", ct);
-                    await agPodManager.SetReadabilityLabelsAsync(replica, ns, readable: false, readIntentReady: false, listenerReady: "none", ct);
+                    await agPodManager.SetRoutingAsync(replica, ns, name, "resolving", readable: false, readIntentReady: false, listenerReady: "none", ct);
                 }
                 else
                 {
                     // Confirmed secondary → keep serving reads; only strip any writer designation.
                     var (readable, readIntentReady, listenerReady) = AgReadRouting.Compute(state, isPrimary: false);
-                    await agPodManager.SetPodRoleLabelAsync(replica, ns, name, "secondary", ct);
-                    await agPodManager.SetReadabilityLabelsAsync(replica, ns, readable, readIntentReady, listenerReady, ct);
+                    await agPodManager.SetRoutingAsync(replica, ns, name, "secondary", readable, readIntentReady, listenerReady, ct);
                 }
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 logger.LogDebug(ex, "Could not drain write path on {Replica}", replica);
             }
-        }
+        }));
     }
 
     /// <summary>Removes the failover annotations and persists. Returns false when the write

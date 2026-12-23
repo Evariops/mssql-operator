@@ -41,6 +41,7 @@ public sealed class OperatorMetrics : IReconcileMetrics, IDisposable
     private readonly Counter<long> _agFailoverTotal;
     private readonly Histogram<double> _agHealthCheckDuration;
     private readonly Histogram<double> _failoverWritePause;
+    private readonly Histogram<double> _failoverCommitDelay;
     private readonly Counter<long> _ownedWatchEnqueuesTotal;
     private readonly Counter<long> _operatorLogBackupsTotal;
     private readonly Counter<long> _writesDroppedTotal;
@@ -125,6 +126,11 @@ public sealed class OperatorMetrics : IReconcileMetrics, IDisposable
             unit: "s",
             description: "How long a planned failover routed no writer, in seconds",
             advice: WritePauses);
+
+        _failoverCommitDelay = _meter.CreateHistogram<double>(
+            "mssqloperator.ag.failover.commit_delay",
+            unit: "s",
+            description: "How long after a promotion enough secondaries were synchronized for commits to go through, in seconds");
 
         _evictionDelay = _meter.CreateHistogram<double>(
             "mssqloperator.eviction.delay",
@@ -376,6 +382,11 @@ public sealed class OperatorMetrics : IReconcileMetrics, IDisposable
     /// to the new one routed; reason PlannedFailover, NodeMaintenance, ….</summary>
     public void RecordFailoverWritePause(string ns, string agName, string reason, double seconds) =>
         _failoverWritePause.Record(seconds, new TagList { { "namespace", ns }, { "ag", agName }, { "reason", reason } });
+
+    /// <summary>How long a new primary, already routed, held its commits: until the secondaries that
+    /// REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT asks for were synchronized.</summary>
+    public void RecordFailoverCommitDelay(string ns, string agName, string reason, double seconds) =>
+        _failoverCommitDelay.Record(seconds, new TagList { { "namespace", ns }, { "ag", agName }, { "reason", reason } });
 
     /// <summary>A child-resource watch event routed a reconcile to its parent runtime.</summary>
     public void RecordOwnedWatchEnqueue(string childKind, string parentKind) =>

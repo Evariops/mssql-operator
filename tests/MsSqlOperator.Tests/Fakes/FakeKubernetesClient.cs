@@ -253,10 +253,23 @@ public sealed class FakeKubernetesClient : FakeBase, IKubernetesClient
             PatchPodAnnotationsCalls.Add((name, @namespace, annotations));
         }, ct);
 
+    private readonly Dictionary<string, Func<Exception>> _applyFailures = [];
+
+    /// <summary>Every apply of this kind fails with what <paramref name="failure"/> returns; null ends it.</summary>
+    public void SetApplyFailure<T>(Func<Exception>? failure)
+    {
+        if (failure is null)
+            _applyFailures.Remove(typeof(T).Name);
+        else
+            _applyFailures[typeof(T).Name] = failure;
+    }
+
     public Task<T> ApplyAsync<T>(T entity, CancellationToken ct = default)
         where T : class, IKubernetesObject<V1ObjectMeta>
         => Reply([typeof(T).Name, entity], () =>
         {
+            if (_applyFailures.TryGetValue(typeof(T).Name, out var failure))
+                throw failure();
             ApplyCalls.Add(entity);
             return _applyReturns.TryGetValue(typeof(T).Name, out var v) ? (T)v : entity;
         }, ct);

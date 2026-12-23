@@ -27,7 +27,8 @@ public sealed class EndpointHealth(SwitchMode mode = SwitchMode.Shadow, TimeProv
 
     public void MarkDown(string host, string reason) => _down[host] = (Clock.GetUtcNow(), reason);
 
-    public void MarkUp(string host) => _down.TryRemove(host, out _);
+    /// <summary>True when the endpoint was marked down: it just came back.</summary>
+    public bool MarkUp(string host) => _down.TryRemove(host, out _);
 
     /// <summary>Throws <see cref="EndpointUnavailableException"/> (Enforce) when <paramref name="host"/>
     /// was marked down less than <see cref="MarkFor"/> ago; in Shadow, only says it would have.</summary>

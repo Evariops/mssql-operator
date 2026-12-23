@@ -4,6 +4,7 @@ using k8s.Models;
 using MsSqlOperator.Operator;
 using MsSqlOperator.Operator.Abstractions;
 using MsSqlOperator.Operator.Client;
+using MsSqlOperator.Operator.Runtime;
 using Microsoft.Extensions.Logging;
 using MsSqlOperator.Configuration;
 using MsSqlOperator.Entities.Common;
@@ -18,7 +19,7 @@ namespace MsSqlOperator.Controllers;
 [EntityRbac(typeof(SqlAvailabilityGroup), Verbs = RbacVerb.All)]
 [EntityRbac(typeof(V1PodDisruptionBudget), Verbs = RbacVerb.Get | RbacVerb.List | RbacVerb.Create | RbacVerb.Update | RbacVerb.Patch | RbacVerb.Delete)]
 [EntityRbac(typeof(V1StorageClass), Verbs = RbacVerb.Get | RbacVerb.List)]
-public class SqlAvailabilityGroupController(
+public partial class SqlAvailabilityGroupController(
     ILogger<SqlAvailabilityGroupController> logger,
     IKubernetesClient kubernetesClient,
     IStatefulSetBuilder statefulSetBuilder,
@@ -51,7 +52,8 @@ public class SqlAvailabilityGroupController(
     Services.Control.KeyFingerprints? keyFingerprints = null,
     Services.ConnectionFactory.TargetLimiter? targetLimiter = null,
     Services.Maintenance.MaintenanceObserver? maintenanceObserver = null,
-    Services.Maintenance.EvictionVerdictPublisher? evictionVerdicts = null) : IEntityController<SqlAvailabilityGroup>
+    Services.Maintenance.EvictionVerdictPublisher? evictionVerdicts = null,
+    Operator.Runtime.IResourceCache? resourceCache = null) : IEntityController<SqlAvailabilityGroup>
 {
     /// <summary>The way to a disruptive or destructive action.</summary>
     private MsSqlOperator.Services.Actuation.ActuationGateway Gateway => gateway ?? MsSqlOperator.Services.Actuation.ActuationGateway.Default;
@@ -148,22 +150,30 @@ public class SqlAvailabilityGroupController(
         // without touching the CR would otherwise never be re-detected (no event watch fires).
         if (currentPhase is Phases.Running or Phases.Degraded or Phases.FailingOver)
         {
+            var status = entity.Status!;
             // An AG losing or changing its primary is served ahead of the steady ones of the fleet.
-            var urgent = currentPhase == Phases.FailingOver || entity.Status?.Fencing is not null
-                         || entity.Status?.FailoverIntent is not null || entity.Status?.PrimaryUnreachableCount > 0;
+            ReconciliationResult<SqlAvailabilityGroup> Urgently(TimeSpan after) => new() { Entity = entity, RequeueAfter = after, Urgent = true };
             // A fencing in progress is followed every second, outside the pass: waiting for it inside
             // the pass held one of the two workers of the kind for up to 45 s.
-            if (entity.Status?.Fencing is not null)
-                return new ReconciliationResult<SqlAvailabilityGroup> { Entity = entity, RequeueAfter = FencingFollowInterval, Urgent = true };
+            if (status.Fencing is not null)
+                return Urgently(FencingFollowInterval);
             // Right after a failover, the previous primary may come back as PRIMARY any second.
             if (WatchedResurrection(entity) is not null)
-                return new ReconciliationResult<SqlAvailabilityGroup> { Entity = entity, RequeueAfter = ResurrectionWatchInterval, Urgent = true };
-            // A maintenance failover asked in this pass runs on the next one, at once.
-            if (entity.Status?.Maintenance?.FailoverTarget is not null)
-                return new ReconciliationResult<SqlAvailabilityGroup> { Entity = entity, RequeueAfter = TimeSpan.FromSeconds(1), Urgent = true };
+                return Urgently(ResurrectionWatchInterval);
+            // A failover asked by a maintenance or by the rolling update in this pass runs on the next one, at once.
+            if (status.Maintenance?.FailoverTarget is not null || status.RollingUpdate?.FailoverTarget is not null)
+                return Urgently(TimeSpan.FromSeconds(1));
+            // Without a primary, the next pass comes when it can decide something.
+            if (status.PrimaryUnreachableCount > 0 || status.PrimaryUnreachableFromOperatorSince is not null)
+                return Urgently(AgFailoverOrchestrator.NextPassWithoutPrimary(entity.Spec.Failover ?? new AgFailoverSpec(), status,
+                    timeProvider.GetUtcNow().UtcDateTime));
+            // A replica that refused the secondary role is asked again shortly.
+            if (failoverOrchestrator.IsReattaching(ns, name))
+                return Urgently(TimeSpan.FromSeconds(2));
+            var urgent = currentPhase == Phases.FailingOver || status.FailoverIntent is not null;
             var interval = entity.Spec.Failover?.HealthCheckIntervalSeconds ?? 10;
             // A verdict lives 30 s; while an eviction waits, it follows the AG every 5 s.
-            if (entity.Status?.Maintenance?.Pods.Any(p => p.RequestedAt is not null) == true)
+            if (status.Maintenance?.Pods.Any(p => p.RequestedAt is not null) == true)
                 interval = Math.Min(interval, EvictionVerdictPassSeconds);
             // A primary being lost is followed at least every 10 s, whatever the configured interval.
             if (urgent)
@@ -234,7 +244,7 @@ public class SqlAvailabilityGroupController(
     /// makes the AG rolling-update orchestrator operative (it reads sts.Status.UpdateRevision,
     /// which never changed before because Running never re-applied the STS).
     /// </summary>
-    private async Task ApplyAgInfrastructureAsync(SqlAvailabilityGroup entity, bool isStandard, CancellationToken ct)
+    private async Task ApplyAgInfrastructureAsync(SqlAvailabilityGroup entity, bool isStandard, CancellationToken ct, V1StatefulSet? existing = null)
     {
         var ns = entity.Metadata.NamespaceProperty;
         var name = entity.Metadata.Name;
@@ -292,12 +302,16 @@ public class SqlAvailabilityGroupController(
             sts.Spec.UpdateStrategy = new V1StatefulSetUpdateStrategy { Type = "OnDelete" };
             ChildOwnershipGuard.StampOwner(sts, entity);
             await OwnedChildren.GuardExistingDataVolumesAsync(kubernetesClient, eventPublisher, logger, entity, sts, entity.Spec.Replicas.Count, ct);
-            await GuardReplicaCountAsync(entity, sts, ct);
+            // Read once for the guards below. A StatefulSet of that name may belong to a SqlInstance:
+            // nothing is written into it.
+            existing ??= await kubernetesClient.GetAsync<V1StatefulSet>(name, ns, ct);
+            ChildOwnershipGuard.EnsureOwnedBy(existing, entity, $"StatefulSet {ns}/{name}");
+            await GuardReplicaCountAsync(entity, existing, ct);
 
             // mssql.conf only after the StatefulSet was accepted. Written first, a ConfigMap
             // pointing masterdatafile/errorlogfile at a volume the refused StatefulSet never mounted
             // was read at the next restart (crash, or a blank master on a writable root).
-            if (await ApplyStatefulSetAsync(sts, entity, ct))
+            if (await ApplyStatefulSetAsync(sts, existing, entity, ct))
                 await OwnedChildren.ApplyMssqlConfAsync(kubernetesClient, entity, OperatorLabels.Ag, confContent, ct);
         }
 
@@ -356,7 +370,7 @@ public class SqlAvailabilityGroupController(
             try
             {
                 // Server-side apply — no GET+PUT that wrote back what others had set.
-                await kubernetesClient.ApplyAsync(netpol, ct);
+                await kubernetesClient.EnsureAppliedAsync(netpol, ct);
 
                 // The condition was set to False on a failure and never raised back.
                 entity.Status ??= new SqlAvailabilityGroupStatus();
@@ -445,8 +459,8 @@ public class SqlAvailabilityGroupController(
         }
 
         // 1b. Backup SMK on each replica
-        await BackupSmkForAgAsync(entity, saPassword, ns, Enumerable.Range(0, replicaCount).Select(i => $"{name}-{i}"),
-            headlessService, ct);
+        var replicas = Enumerable.Range(0, replicaCount).Select(i => $"{name}-{i}").ToList();
+        await VisitReplicasAsync(entity, saPassword, replicas, ReplicaChecks.ServiceMasterKey, pods: null, headlessService, ns, ct);
 
         // 2. PerReplica certificate model: each replica creates its own cert, then cross-import public keys
         var certPublicKeys = new Dictionary<string, byte[]>(); // podName -> public cert bytes
@@ -590,13 +604,7 @@ public class SqlAvailabilityGroupController(
         await eventPublisher.PublishAsync(entity, "AgInitialized", $"AG {name} fully initialized with {replicaCount} replicas (PerReplica cert model)", ct: ct);
 
         // Apply memory alignment on all replicas if memory spec is defined
-        var tmpl = entity.Spec.InstanceTemplate ?? new AgInstanceTemplateSpec();
-        if (tmpl.Memory != null)
-        {
-            entity.Status ??= new SqlAvailabilityGroupStatus();
-            // Initializing: every pod was just confirmed Ready, so all replicas are reachable.
-            entity.Status.Memory = await ApplyMemoryAlignmentOnReplicasAsync(entity, tmpl.Memory, saPassword, null, ct);
-        }
+        await VisitReplicasAsync(entity, saPassword, replicas, ReplicaChecks.Memory, pods: null, headlessService, ns, ct);
 
         // Update status
         entity.Status ??= new SqlAvailabilityGroupStatus();
@@ -692,15 +700,63 @@ public class SqlAvailabilityGroupController(
     // ── Phase: Running / Degraded ─────────────────────────
 
     /// <summary>
-    /// When the owned infrastructure of each AG was last converged, and for which generation.
+    /// When the owned infrastructure of each AG is converged next, and for which generation it was last.
     /// The fast loop (health, failover, labels) runs every few seconds; re-applying the ConfigMap,
     /// StatefulSet, Services, PDB and network policy and re-reading PVCs and StorageClasses on every
     /// one of those passes made the cadence collapse past a few dozen AGs. In memory: after a
     /// restart, the first pass converges everything once.
     /// </summary>
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Generation, DateTimeOffset At)> InfrastructureConverged = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Convergence> InfrastructureConverged = new();
+
+    /// <param name="Generation">The generation of the spec that was converged, or tried.</param>
+    /// <param name="NextAt">When it is due again.</param>
+    /// <param name="Failures">The failures in a row.</param>
+    /// <param name="Error">What the last try failed on; reported until a later one succeeds.</param>
+    /// <param name="Foreign">The last try found a child of another resource: the next pass checks that first.</param>
+    private sealed record Convergence(long Generation, DateTimeOffset NextAt, int Failures = 0, (string Reason, string Message)? Error = null,
+        bool Foreign = false);
 
     private static readonly TimeSpan InfrastructureInterval = TimeSpan.FromSeconds(60);
+
+    /// <summary>What a convergence may take from the pass. An admission webhook that no longer answers
+    /// costs 10 s per write; what was applied before the limit is not applied again the next time.</summary>
+    private static readonly TimeSpan InfrastructureBudget = TimeSpan.FromSeconds(20);
+
+    /// <summary>The same while the AG has no primary: the next health check decides the failover.</summary>
+    private static readonly TimeSpan InfrastructureBudgetInAnIncident = TimeSpan.FromSeconds(3);
+
+    /// <summary>How long an AG without a primary puts its upkeep off; past that, it waits for a human.</summary>
+    private static readonly TimeSpan IncidentLastsAtMost = TimeSpan.FromMinutes(2);
+
+    private static string MemoryKey(SqlAvailabilityGroup entity) => entity.Metadata.Uid ?? $"{entity.Metadata.NamespaceProperty}/{entity.Metadata.Name}";
+
+    private bool IsLosingItsPrimary(SqlAvailabilityGroupStatus status)
+        => status.Fencing is not null || status.FailoverIntent is not null
+           || ((status.PrimaryUnreachableSince ?? status.PrimaryUnreachableFromOperatorSince) is { } since
+               && timeProvider.GetUtcNow().UtcDateTime - since < IncidentLastsAtMost);
+
+    /// <summary>
+    /// The StatefulSet of the AG, read before anything touches its pods: the pods of a StatefulSet of
+    /// another resource carry this AG's names, and labelling or fencing them would hit someone else's
+    /// instance (<see cref="ForeignChildException"/> then ends the reconcile). An API error does not
+    /// stop the health check: <c>Missing</c> is true only when the API server says it does not exist.
+    /// </summary>
+    private async Task<(V1StatefulSet? StatefulSet, bool Missing)> ReadOwnStatefulSetAsync(SqlAvailabilityGroup entity, CancellationToken ct)
+    {
+        var name = entity.Metadata.Name;
+        var ns = entity.Metadata.NamespaceProperty;
+        try
+        {
+            var statefulSet = await kubernetesClient.GetAsync<V1StatefulSet>(name, ns, ct);
+            ChildOwnershipGuard.EnsureOwnedBy(statefulSet, entity, $"StatefulSet {ns}/{name}");
+            return (statefulSet, statefulSet is null);
+        }
+        catch (Exception ex) when (ex is not ForeignChildException && !ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "AG {Name}: its StatefulSet could not be read; the health check goes on", name);
+            return (null, false);
+        }
+    }
 
     private async Task<SqlAvailabilityGroup> ReconcileRunningAsync(SqlAvailabilityGroup entity, string saPassword, bool isStandard, CancellationToken ct)
     {
@@ -709,10 +765,10 @@ public class SqlAvailabilityGroupController(
         var headlessService = $"{name}-headless";
         entity.Status ??= new SqlAvailabilityGroupStatus();
 
-        // The infrastructure is converged on its own, slower cadence, and a failure there no
-        // longer stops the health check, the failover and the routing labels below — an SSA 422, a
-        // policy webhook refusal, a quota or an API 5xx used to switch the HA off.
-        var (slowPass, infrastructureError) = await ConvergeInfrastructureAsync(entity, isStandard, ct);
+        var (statefulSet, statefulSetMissing) = await ReadOwnStatefulSetAsync(entity, ct);
+        // The other children that belong to someone else stop the reconcile too, until they no longer do.
+        if (InfrastructureConverged.TryGetValue(MemoryKey(entity), out var last) && last.Foreign)
+            await ConvergeInfrastructureAsync(entity, isStandard, statefulSet, losingItsPrimary: false, ct);
 
         // A profile the spec does not set lives in the control record. Read before any floor
         // is applied: after a restart, the floors and the rolling update fell back to Legacy until the
@@ -746,21 +802,23 @@ public class SqlAvailabilityGroupController(
                 "The sa password could not be converged this pass (see the operator logs)");
         }
 
-        await GuardedAsync(entity, "ContainResurrectedPrimary", () => ContainResurrectedPrimaryAsync(entity, saPassword, ct), ct);
-
-        // Health check (timed for the ag_health_check_duration_seconds histogram).
+        // Health check (timed for the ag_health_check_duration_seconds histogram). The previous primary,
+        // watched for a comeback after a failover, is looked at in the meantime; when it had to be taken
+        // offline, the health is read again: nothing is decided on the role it had.
+        var containment = ContainResurrectedPrimaryAsync(entity, saPassword, ct);
         var healthSw = System.Diagnostics.Stopwatch.StartNew();
         var health = await agHealthChecker.CheckHealthAsync(entity, saPassword, ct);
+        metrics.RecordAgHealthCheckDuration(ns, name, healthSw.Elapsed.TotalSeconds);
+        if (await containment)
+            health = await agHealthChecker.CheckHealthAsync(entity, saPassword, ct);
         // A single replica answering PRIMARY is not taken for the primary when it is the one the last
         // failover moved away from (see ScreenResurrectedPrimaryAsync).
         string? untrustedPrimary;
         (health, untrustedPrimary) = await ScreenResurrectedPrimaryAsync(entity, health, saPassword, ct);
         // The freshness of the health check, and the operations in progress, as metrics.
         metrics.AgHealthChecked(ns, name, entity.Spec.Replicas.Count);
-        // The read goes to the state store; its transitions wake the AGDs at once.
-        if (stateStore is not null)
-            await PublishTransitionsAsync(entity, stateStore.Update(ns, name,
-                Services.Health.AgStateStore.FromHealth(name, health, timeProvider.GetUtcNow())), ct);
+        // The read goes to the state store.
+        var transitions = stateStore?.Update(ns, name, Services.Health.AgStateStore.FromHealth(name, health, timeProvider.GetUtcNow())) ?? [];
         // Every reconcile (a CR change, a pod event routed here) signals the AG's actor.
         supervisor?.Signal(entity, "reconcile");
         // The endpoints this read reached, and those it could not.
@@ -768,18 +826,22 @@ public class SqlAvailabilityGroupController(
             for (var i = 0; i < entity.Spec.Replicas.Count; i++)
             {
                 var replica = $"{name}-{i}";
-                var host = $"{replica}.{name}-headless.{ns}.svc.cluster.local";
-                if (health.ReachableReplicas.Contains(replica)) endpointHealth.MarkUp(host);
-                else endpointHealth.MarkDown(host, "unreachable at the last health read");
+                var host = $"{replica}.{headlessService}.{ns}.svc.cluster.local";
+                if (!health.ReachableReplicas.Contains(replica))
+                    endpointHealth.MarkDown(host, "unreachable at the last health read");
+                // Back: the connections pooled before it left, and the failures the pools remember, go.
+                else if (endpointHealth.MarkUp(host))
+                    connectionFactory.ClearPools(host);
             }
         metrics.SetOperationsInProgress(ns, name, OperationsInProgress(entity.Status));
-        metrics.RecordAgHealthCheckDuration(ns, name, healthSw.Elapsed.TotalSeconds);
 
         // Failover orchestration: handle manual failover annotations and, when no primary is
         // reachable, automatically promote a secondary.
         var failover = untrustedPrimary is null
             ? await failoverOrchestrator.ReconcileFailoverAsync(entity, saPassword, health, ct)
             : FailoverOutcome.AwaitingManualIntervention;
+        // What changed wakes the AGDs at once — after the failover, which does not wait for it.
+        await GuardedAsync(entity, "DatabaseWakeup", () => PublishTransitionsAsync(entity, transitions, ct), ct);
         // At safety level 2 (Shadow or Enforce), the quorum watchdogs and the election core.
         if (electionShell is not null)
         {
@@ -827,7 +889,15 @@ public class SqlAvailabilityGroupController(
         // Subsequent steps (labels, routing, REQUIRED_SYNC) still run so the AG stays consistent.
         // An error there (an API refusal, an action withheld) used to skip the labels, REQUIRED_SYNC,
         // the volume growth and the status of the pass.
-        await GuardedAsync(entity, "RollingUpdate", () => rollingUpdateOrchestrator.ReconcileAsync(entity, health, saPassword, ct), ct);
+        // One list of the pods serves the rollout, their labels and the report of their nodes.
+        IReadOnlyList<V1Pod>? pods = null;
+        await GuardedAsync(entity, "RollingUpdate", async () =>
+        {
+            pods = await agPodManager.GetAgPodsAsync(name, ns, name, ct);
+            await rollingUpdateOrchestrator.ReconcileAsync(entity, health, saPassword, ct, statefulSet, pods);
+        }, ct);
+
+        var routing = health.ReplicaStates.ToDictionary(r => r.Name, r => ComputeReadRouting(r, IsPrimary(r)), StringComparer.OrdinalIgnoreCase);
 
         // Update pod labels: role, sync, and the read-routing labels (readable / read-intent-ready /
         // listener-ready) that drive the listener selectors.
@@ -841,18 +911,23 @@ public class SqlAvailabilityGroupController(
         if (health.PrimaryReplica != null)
         {
             var primaryServesReads = await ReconcileReadOnlyFallbackAsync(entity, health, isStandard, ct);
-            foreach (var replica in health.ReplicaStates)
+            Task LabelAsync(AgReplicaStateInfo replica)
             {
-                // A replica whose role the report cannot determine must not be relabelled from a guess.
-                if (replica.Role.Equals("UNKNOWN", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                var isPrimary = replica.Role.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase);
-                var (readable, readIntentReady, listenerReady) = ComputeReadRouting(replica, isPrimary);
-                await agPodManager.SetReplicaLabelsAsync(replica.Name, ns, name, isPrimary ? "primary" : "secondary",
+                var isPrimary = IsPrimary(replica);
+                var (readable, readIntentReady, listenerReady) = routing[replica.Name];
+                return agPodManager.SetReplicaLabelsAsync(replica.Name, ns, name, isPrimary ? "primary" : "secondary",
                     replica.SynchronizationHealth, replica.IsFailoverReady, readable, readIntentReady, listenerReady, ct,
-                    readOnlyTarget: isPrimary ? primaryServesReads : readIntentReady);
+                    readOnlyTarget: isPrimary ? primaryServesReads : readIntentReady,
+                    pod: pods?.FirstOrDefault(p => p.Metadata.Name.Equals(replica.Name, StringComparison.OrdinalIgnoreCase)));
             }
+            await GuardedAsync(entity, "RoutingLabels", async () =>
+            {
+                // The writer label is withdrawn everywhere else before the primary gets it. A replica
+                // whose role the report cannot determine must not be relabelled from a guess.
+                await Task.WhenAll(health.ReplicaStates
+                    .Where(r => !IsPrimary(r) && !r.Role.Equals("UNKNOWN", StringComparison.OrdinalIgnoreCase)).Select(LabelAsync));
+                await Task.WhenAll(health.ReplicaStates.Where(IsPrimary).Select(LabelAsync));
+            }, ct);
         }
         else
         {
@@ -874,8 +949,8 @@ public class SqlAvailabilityGroupController(
         entity.Status.ClusterType = "None";
         entity.Status.Replicas = health.ReplicaStates.Select(r =>
         {
-            var isPrimary = r.Role.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase);
-            var (readable, readIntentReady, listenerReady) = ComputeReadRouting(r, isPrimary);
+            var isPrimary = IsPrimary(r);
+            var (readable, _, listenerReady) = routing[r.Name];
             return new AgReplicaStatus
             {
                 Name = r.Name,
@@ -908,73 +983,32 @@ public class SqlAvailabilityGroupController(
         foreach (var (replica, lag) in lagByReplica)
             metrics.SetReplicaLag(ns, name, replica, lag.LogSend * 1024, lag.Redo * 1024);
 
-        // While we hold a primary connection, reconcile read-only routing against the live topology
-        // and keep REQUIRED_SYNC safe under degradation.
+        // The settings only the primary can change, compared with what it just said of them.
         if (health.PrimaryReplica != null)
         {
-            var primaryFqdn = $"{health.PrimaryReplica}.{headlessService}.{ns}.svc.cluster.local";
-            try
-            {
-                await using var primaryConn = await connectionFactory.CreateProbeConnectionAsync(primaryFqdn, SqlEndpoints.ContainerPort, saPassword, "master", ct);
-                if (!isStandard && entity.Spec.ReadOnlyRouting?.Enabled == true)
-                    await ReconcileReadOnlyRoutingAsync(entity, primaryConn, health, headlessService, ns, ct);
-                await ReconcileMaintenanceModesAsync(entity, primaryConn, health, ct);
-                await ConvergeAvailabilityModesAsync(entity, primaryConn, health, isStandard, ct);
-                // No REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT on a basic availability group.
-                if (!isStandard)
-                    await AdjustRequiredSyncAsync(entity, primaryConn, health, ct);
-                // The backup preference used to be applied once, at initialization.
-                if (!isStandard && entity.Spec.BackupPreference is { } preference)
-                    await ReconcileBackupPreferenceAsync(entity, primaryConn, preference, ct);
-                await ReconcileDeadReplicasAsync(entity, primaryConn, saPassword, health, headlessService, ns, isStandard, ct);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogWarning(ex, "Could not reconcile routing/required-sync for AG {Name}", name);
-            }
+            await ConvergePrimarySettingsAsync(entity, health, saPassword, isStandard, headlessService, ns, ct);
 
             // Converge replicas that lost AG membership (e.g. recreated on a blank PV) by
             // re-joining them where their crypto survived.
             if (health.ReplicasMissingMembership.Count > 0)
-                await ConvergeMissingReplicasAsync(entity, saPassword, health, headlessService, ns, ct);
+                await GuardedAsync(entity, "MissingReplicas", () => ConvergeMissingReplicasAsync(entity, saPassword, health, headlessService, ns, ct), ct);
         }
+
+        // Everything above keeps the writes going; the rest is upkeep. An AG that is losing its primary
+        // only keeps its children applied (a headless Service deleted by mistake is what the replicas
+        // resolve each other with), within a short budget: the next health check decides the failover.
+        var losingItsPrimary = IsLosingItsPrimary(entity.Status);
+        var infrastructureDue = InfrastructureIsDue(entity, statefulSetMissing);
+        var slowPass = infrastructureDue && !losingItsPrimary;
 
         // Data and log volumes grow before they fill; one that cannot is a human's call.
-        var volumeFull = await volumeAutoGrower.ReconcileAsync(entity, health.ReachableReplicas, saPassword, alignWithPeers: slowPass, ct);
-        if (volumeFull is not null)
-        {
-            await eventPublisher.PublishAsync(entity, VolumeFullCondition, volumeFull, "Warning", ct);
-            ConditionOps.Set(entity.Status.Conditions ??= [], VolumeFullCondition, "True", "AutoGrowBlocked", volumeFull);
-        }
-        else if (entity.Status.Conditions?.FirstOrDefault(c => c.Type == VolumeFullCondition) is { Status: "True" })
-            ConditionOps.Set(entity.Status.Conditions, VolumeFullCondition, "False", "Room",
-                "The data and log volumes have room, or can still grow.");
-        // A replica stuck on a lost node, not relocated, is a human's call.
+        await GuardedAsync(entity, "VolumeGrowth", () => ReconcileVolumesAsync(entity, health, saPassword, alignWithPeers: slowPass, ct), ct);
+        if (infrastructureDue)
+            await ConvergeInfrastructureAsync(entity, isStandard, statefulSet, losingItsPrimary, ct);
+        var infrastructureError = InfrastructureConverged.GetValueOrDefault(MemoryKey(entity))?.Error;
         if (slowPass)
-            await ReportReplicasOnLostNodesAsync(entity, health, ct);
-        // An endpoint key that stays unusable is a human's call, raised by NeedsAttention below.
-        if (slowPass)
-        {
-            await RecoverEndpointKeysAsync(entity, saPassword, health.ReachableReplicas, headlessService, ns, ct);
-            // A key that changed since the last backup gets a new version.
-            await BackupSmkForAgAsync(entity, saPassword, ns, health.ReachableReplicas, headlessService, ct);
-        }
+            await RunUpkeepAsync(entity, health, pods, saPassword, headlessService, ns, ct);
         UpdateNeedsAttention(entity, failover);
-
-        // The database roll-up and the memory alignment move with the infrastructure cadence.
-        if (slowPass)
-        {
-            entity.Status.DatabaseSummary = await BuildDatabaseSummaryAsync(name, ns, ct);
-            await PruneSettledDivergencesAsync(entity, ns, ct);
-            await TrackDurabilityAsync(entity, ct);
-            await ReportColocationAsync(entity, ct);
-            await ConvergeHandoffMarkerAsync(entity, saPassword, health.ReachableReplicas, ct);
-
-            // Memory alignment only on replicas the health pass just reached.
-            var tmplRunning = entity.Spec.InstanceTemplate ?? new AgInstanceTemplateSpec();
-            if (tmplRunning.Memory != null)
-                entity.Status.Memory = await ApplyMemoryAlignmentOnReplicasAsync(entity, tmplRunning.Memory, saPassword, health.ReachableReplicas, ct);
-        }
 
         // The health report predates the demotion of a resurrected primary in this pass;
         // its split-brain is resolved — no SplitBrainDetected event, no SplitBrainSafe=False.
@@ -1119,66 +1153,156 @@ public class SqlAvailabilityGroupController(
     private static int DetectedPrimaryCount(Services.Health.AgHealthReport health)
         => health.DetectedPrimaries?.Count ?? (health.PrimaryReplica is null ? 0 : 1);
 
-    /// <summary>
-    /// Converges the owned infrastructure when the spec changed or the interval elapsed,
-    /// best-effort. Returns whether this was a slow pass, and a stable description of the
-    /// failure, if any. A child owned by another resource still stops the whole reconcile: its pods
-    /// share this AG's names, and labelling or fencing them would hit someone else's instance.
-    /// </summary>
-    private async Task<(bool SlowPass, (string Reason, string Message)? Error)> ConvergeInfrastructureAsync(
-        SqlAvailabilityGroup entity, bool isStandard, CancellationToken ct)
+    /// <summary>Whether the owned infrastructure is converged in this pass: the spec changed, the interval
+    /// elapsed, or a child is known to be gone.</summary>
+    private bool InfrastructureIsDue(SqlAvailabilityGroup entity, bool statefulSetMissing)
     {
-        var key = entity.Metadata.Uid ?? $"{entity.Metadata.NamespaceProperty}/{entity.Metadata.Name}";
-        var generation = entity.Metadata.Generation ?? 0;
-        var now = timeProvider.GetUtcNow();
         // A key Secret deleted since the last slow pass is rebuilt now, not up to a minute later.
-        var keySecretGone = entity.Metadata.Uid is { } uid && MsSqlOperator.Operator.Runtime.InfrastructureDue.Consume(uid);
-        if (!keySecretGone && InfrastructureConverged.TryGetValue(key, out var last) && last.Generation == generation
-            && now - last.At < InfrastructureInterval)
-            return (false, null);
+        if (entity.Metadata.Uid is { } uid && MsSqlOperator.Operator.Runtime.InfrastructureDue.Consume(uid))
+            return true;
+        if (!InfrastructureConverged.TryGetValue(MemoryKey(entity), out var last) || last.Generation != (entity.Metadata.Generation ?? 0))
+            return true;
+        // A StatefulSet deleted by mistake, or left between its two halves by a recreation cut short.
+        return (statefulSetMissing && last.Failures == 0 && entity.Spec.AcceptEula) || timeProvider.GetUtcNow() >= last.NextAt;
+    }
 
+    /// <summary>
+    /// Converges the owned infrastructure, best-effort and within a budget. A failure is remembered
+    /// (<see cref="Convergence.Error"/>) and tried again later and later, up to the normal interval: an
+    /// admission webhook that no longer answers used to take its timeouts from every pass. A child owned
+    /// by another resource still stops the whole reconcile: its pods share this AG's names, and
+    /// labelling or fencing them would hit someone else's instance.
+    /// </summary>
+    private async Task ConvergeInfrastructureAsync(SqlAvailabilityGroup entity, bool isStandard, V1StatefulSet? statefulSet,
+        bool losingItsPrimary, CancellationToken ct)
+    {
+        var key = MemoryKey(entity);
+        var generation = entity.Metadata.Generation ?? 0;
+        var last = InfrastructureConverged.GetValueOrDefault(key);
+        var failures = last?.Generation == generation ? last.Failures : 0;
         var conditions = entity.Status!.Conditions ??= [];
+
+        void Remember(TimeSpan next, (string Reason, string Message)? error, bool counts = true, bool foreign = false)
+            => InfrastructureConverged[key] = new(generation, timeProvider.GetUtcNow() + next, error is null || !counts ? 0 : failures + 1, error, foreign);
+
+        var budget = losingItsPrimary ? InfrastructureBudgetInAnIncident : InfrastructureBudget;
+        using var elapsed = new CancellationTokenSource(budget, timeProvider);
+        using var limited = CancellationTokenSource.CreateLinkedTokenSource(ct, elapsed.Token);
         try
         {
-            await ApplyAgInfrastructureAsync(entity, isStandard, ct);
-            InfrastructureConverged[key] = (generation, now);
+            await ApplyAgInfrastructureAsync(entity, isStandard, limited.Token, statefulSet);
+            Remember(InfrastructureInterval, error: null);
             ConditionOps.Set(conditions, "InfrastructureReady", "True", "Applied",
                 "ConfigMap, StatefulSet, Services, PodDisruptionBudget and network policy are converged");
-            return (true, null);
         }
-        catch (ForeignChildException)
+        catch (ForeignChildException ex)
         {
+            Remember(TimeSpan.Zero, ("ForeignChildResource", ex.Message), counts: false, foreign: true);
             throw;
         }
         catch (MachineKeySecretMissingException ex)
         {
-            // A condition, not a "Failed" phase; the AG self-heals when the secret returns.
+            // A condition, not a "Failed" phase; the AG self-heals when the secret returns. Found
+            // before anything is written: it costs one read to look again on the next pass.
+            Remember(TimeSpan.Zero, ("MachineKeySecretMissing", ex.Message), counts: false);
             await eventPublisher.PublishAsync(entity, "MachineKeySecretMissing", ex.Message, "Warning", ct);
             ConditionOps.Set(conditions, "InfrastructureReady", "False", "MachineKeySecretMissing", ex.Message);
-            return (true, ("MachineKeySecretMissing", ex.Message));
         }
         catch (StatefulSetNameNotReleasedException ex)
         {
             // The orphan-deleted StatefulSet is still terminating; the next pass re-applies it.
+            Remember(TimeSpan.Zero, ("StatefulSetRecreating", ex.Message), counts: false);
             ConditionOps.Set(conditions, "InfrastructureReady", "False", "StatefulSetRecreating", ex.Message);
-            return (true, ("StatefulSetRecreating", ex.Message));
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && losingItsPrimary && elapsed.IsCancellationRequested)
+        {
+            // The short budget of an AG without a primary says nothing of the children themselves.
+            logger.LogInformation(ex, "AG {Name}: its children were not converged within {Budget}, the AG has no primary", entity.Metadata.Name, budget);
+            InfrastructureConverged[key] = new(generation, timeProvider.GetUtcNow() + FirstRetry, failures, last?.Error);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            logger.LogWarning(ex, "AG {Name}: owned infrastructure could not be converged; health checks and failover continue", entity.Metadata.Name);
-            await eventPublisher.PublishAsync(entity, "InfrastructureApplyFailed",
-                $"Owned resources could not be converged: {ex.Message}", "Warning", ct);
+            var why = elapsed.IsCancellationRequested ? $"not done after {budget.TotalSeconds:0} s" : ex.Message;
+            logger.LogWarning(ex, "AG {Name}: owned infrastructure could not be converged ({Why}); health checks and failover continue", entity.Metadata.Name, why);
             const string message = "The owned resources could not be converged (see the InfrastructureApplyFailed event); health checks and failover continue";
+            Remember(RetryAfter(failures), ("InfrastructureNotConverged", message));
+            await eventPublisher.PublishAsync(entity, "InfrastructureApplyFailed", $"Owned resources could not be converged: {why}", "Warning", ct);
             ConditionOps.Set(conditions, "InfrastructureReady", "False", "ApplyFailed", message);
-            return (true, ("InfrastructureNotConverged", message));
         }
     }
 
+    private static readonly TimeSpan FirstRetry = TimeSpan.FromSeconds(10);
+
+    /// <summary>10, 20, 40, then 60 s: a corrected spec (a new generation) is applied at once.</summary>
+    private static TimeSpan RetryAfter(int failures)
+        => TimeSpan.FromSeconds(Math.Min(InfrastructureInterval.TotalSeconds, FirstRetry.TotalSeconds * (1 << Math.Min(failures, 3))));
+
+    /// <summary>A connection opened by the first step that needs it, shared by the others; when it
+    /// cannot be opened, they all fail on that one attempt.</summary>
+    private sealed class SharedConnection(Func<Task<Microsoft.Data.SqlClient.SqlConnection>> open) : IAsyncDisposable
+    {
+        private Task<Microsoft.Data.SqlClient.SqlConnection>? _opening;
+
+        public Task<Microsoft.Data.SqlClient.SqlConnection> GetAsync() => _opening ??= open();
+
+        public async ValueTask DisposeAsync()
+        {
+            if (_opening is { IsCompletedSuccessfully: true } opened)
+                await (await opened).DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// The settings of the AG only its primary can change. The health report says what they are: in an
+    /// AG where nothing has to change, no connection is opened and nothing is read a second time. A
+    /// step that has something to change reads it again on the primary first. Each step stands alone:
+    /// a refused routing list used to leave REQUIRED_SYNC, and the writes it holds, as they were.
+    /// </summary>
+    private async Task ConvergePrimarySettingsAsync(SqlAvailabilityGroup entity, Services.Health.AgHealthReport health, string saPassword,
+        bool isStandard, string headlessService, string ns, CancellationToken ct)
+    {
+        await using var primary = new SharedConnection(() => connectionFactory.OpenAsync(
+            $"{health.PrimaryReplica}.{headlessService}.{ns}.svc.cluster.local", SqlEndpoints.ContainerPort, saPassword, SqlProfile.Hadr, "master", ct));
+        async Task StepAsync(string step, Func<Task> run)
+        {
+            try
+            {
+                await run();
+            }
+            catch (ActionWithheldException ex)
+            {
+                logger.LogInformation("AG {Name}: {Step} withheld: {Reason}", entity.Metadata.Name, step, ex.Message);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                logger.LogWarning(ex, "AG {Name}: step {Step} failed on the primary; the others go on", entity.Metadata.Name, step);
+            }
+        }
+
+        await StepAsync("MaintenanceModes", async () => health = await ReconcileMaintenanceModesAsync(entity, primary, health, ct));
+        await StepAsync("AvailabilityModes", () => ConvergeAvailabilityModesAsync(entity, primary, health, isStandard, ct));
+        if (!isStandard)
+        {
+            // No REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT on a basic availability group.
+            await StepAsync("RequiredSync", () => AdjustRequiredSyncAsync(entity, primary, health, ct));
+            if (entity.Spec.ReadOnlyRouting?.Enabled == true)
+                await StepAsync("ReadOnlyRouting", () => ReconcileReadOnlyRoutingAsync(entity, primary, health, headlessService, ns, ct));
+            // The backup preference used to be applied once, at initialization.
+            if (entity.Spec.BackupPreference is { } preference)
+                await StepAsync("BackupPreference", () => ReconcileBackupPreferenceAsync(entity, primary, health, preference, ct));
+        }
+        await StepAsync("Membership", () => ReconcileMembershipAsync(entity, primary, saPassword, health, headlessService, ns, isStandard, ct));
+        await StepAsync("DeadReplicas", () => ReconcileDeadReplicasAsync(entity, primary, health, ct));
+    }
+
     /// <summary>Applies the spec's backup preference when SQL Server reports another one.</summary>
-    private async Task ReconcileBackupPreferenceAsync(SqlAvailabilityGroup entity, Microsoft.Data.SqlClient.SqlConnection primaryConn,
-        string preference, CancellationToken ct)
+    private async Task ReconcileBackupPreferenceAsync(SqlAvailabilityGroup entity, SharedConnection primary,
+        Services.Health.AgHealthReport health, string preference, CancellationToken ct)
     {
         var desired = SqlAgManager.ToSqlBackupPreference(preference);
+        if (string.Equals(health.BackupPreference, desired, StringComparison.OrdinalIgnoreCase))
+            return;
+        var primaryConn = await primary.GetAsync();
         var current = await agManager.GetBackupPreferenceAsync(primaryConn, entity.Metadata.Name, ct);
         if (string.Equals(current, desired, StringComparison.OrdinalIgnoreCase))
             return;
@@ -1193,10 +1317,13 @@ public class SqlAvailabilityGroupController(
         metrics.ForgetAg(entity.Metadata.NamespaceProperty, entity.Metadata.Name);
         // The target's DDL slots go with it.
         targetLimiter?.ForgetTarget(TargetKinds.AvailabilityGroup, entity.Metadata.NamespaceProperty, entity.Metadata.Name);
-        InfrastructureConverged.TryRemove(entity.Metadata.Uid ?? $"{entity.Metadata.NamespaceProperty}/{entity.Metadata.Name}", out _);
+        InfrastructureConverged.TryRemove(MemoryKey(entity), out _);
         // The per-AG memories of this process go with it: keyed by UID, they stayed for the life of
         // the process, and the state store kept serving the last snapshot of a deleted AG.
-        ResurrectionSettled.TryRemove(entity.Metadata.Uid ?? $"{entity.Metadata.NamespaceProperty}/{entity.Metadata.Name}", out _);
+        ResurrectionSettled.TryRemove(MemoryKey(entity), out _);
+        HandoffMarked.TryRemove(MemoryKey(entity), out _);
+        agHealthChecker.Forget(entity.Metadata.NamespaceProperty, entity.Metadata.Name);
+        failoverOrchestrator.Forget(entity.Metadata.NamespaceProperty, entity.Metadata.Name);
         QuorumConverging.TryRemove(entity.Metadata.Uid ?? entity.Metadata.Name, out _);
         Services.Control.DurabilityProfile.Forget(entity);
         stateStore?.Forget(entity.Metadata.NamespaceProperty, entity.Metadata.Name);
@@ -1205,11 +1332,8 @@ public class SqlAvailabilityGroupController(
 
     // ── Read-routing & quorum helpers ─────────────────────
 
-    /// <summary>
-    /// Derive the read-routing labels for a replica: a secondary is <c>readable</c> when it is
-    /// connected and its <c>ALLOW_CONNECTIONS</c> is not <c>NO</c>; it is <c>read-intent-ready</c>
-    /// only when also synchronized. The primary is the writer; everything else is <c>none</c>.
-    /// </summary>
+    private static bool IsPrimary(AgReplicaStateInfo replica) => replica.Role.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase);
+
     private const string ReadOnlyOnPrimaryCondition = "ReadOnlyOnPrimary";
 
     /// <summary>
@@ -1246,6 +1370,11 @@ public class SqlAvailabilityGroupController(
         return onPrimary;
     }
 
+    /// <summary>
+    /// Derive the read-routing labels for a replica: a secondary is <c>readable</c> when it is
+    /// connected and its <c>ALLOW_CONNECTIONS</c> is not <c>NO</c>; it is <c>read-intent-ready</c>
+    /// only when also synchronized. The primary is the writer; everything else is <c>none</c>.
+    /// </summary>
     private static (bool Readable, bool ReadIntentReady, string ListenerReady) ComputeReadRouting(
         Services.SqlServer.AgReplicaStateInfo r, bool isPrimary)
         => Services.SqlServer.AgReadRouting.Compute(r, isPrimary);
@@ -1256,7 +1385,7 @@ public class SqlAvailabilityGroupController(
     /// configuration is static and breaks after the first failover; this keeps it correct.
     /// </summary>
     private async Task ReconcileReadOnlyRoutingAsync(
-        SqlAvailabilityGroup entity, Microsoft.Data.SqlClient.SqlConnection primaryConn,
+        SqlAvailabilityGroup entity, SharedConnection primaryConnection,
         Services.Health.AgHealthReport health, string headlessService, string ns, CancellationToken ct)
     {
         var name = entity.Metadata.Name;
@@ -1286,7 +1415,7 @@ public class SqlAvailabilityGroupController(
         if (entity.Status?.ReadOnlyRoutingSignature == signature)
             return;
 
-        await agManager.ConfigureReadOnlyRoutingAsync(primaryConn, name, primary, readableSecondaries,
+        await agManager.ConfigureReadOnlyRoutingAsync(await primaryConnection.GetAsync(), name, primary, readableSecondaries,
             headlessService, ns, ct, endWithPrimary);
         entity.Status!.ReadOnlyRoutingSignature = signature;
     }
@@ -1298,7 +1427,7 @@ public class SqlAvailabilityGroupController(
     /// soon as the secondary reconnects. Only issues an ALTER when the value actually changes.
     /// </summary>
     private async Task AdjustRequiredSyncAsync(
-        SqlAvailabilityGroup entity, Microsoft.Data.SqlClient.SqlConnection primaryConn,
+        SqlAvailabilityGroup entity, SharedConnection primary,
         Services.Health.AgHealthReport health, CancellationToken ct)
     {
         var name = entity.Metadata.Name;
@@ -1331,6 +1460,9 @@ public class SqlAvailabilityGroupController(
                 "secondary resynchronizes. This is the configured trade-off (durability Quorum, or spec.replicas.requiredSyncFloor).",
                 "Warning", ct);
 
+        if (health.RequiredSynchronizedSecondaries == desired)
+            return;
+        var primaryConn = await primary.GetAsync();
         var current = await agManager.GetRequiredSyncSecondariesAsync(primaryConn, name, ct);
         if (current == desired)
             return;
@@ -1355,65 +1487,6 @@ public class SqlAvailabilityGroupController(
     }
 
     // ── Helpers ───────────────────────────────────────────
-
-    /// <summary>
-    /// A replica whose pod was recreated with another machine key (every pod before the
-    /// machine key was mounted where the engine reads it) cannot decrypt its Service Master Key; its
-    /// HADR endpoint certificate is then unusable, every handshake fails with 15581, and it never
-    /// rejoins. The master key is opened with its password and bound to the service master key again.
-    /// When that is not enough, nothing is regenerated; EndpointKeyUsable=False says which
-    /// replicas are stuck and why, and NeedsAttention carries it to a human.
-    /// </summary>
-    private async Task RecoverEndpointKeysAsync(SqlAvailabilityGroup entity, string saPassword,
-        IReadOnlyCollection<string> reachableReplicas, string headlessService, string ns, CancellationToken ct)
-    {
-        var endpointName = (entity.Spec.Endpoint ?? new AgEndpointSpec()).Name;
-        var masterKeyPassword = entity.Spec.MasterKeyPasswordSecretRef is { } mkRef
-            ? await ResolveSecretAsync(mkRef, ns, ct)
-            : saPassword;
-        if (masterKeyPassword is null)
-            return;
-
-        var unusable = new List<(string Replica, EndpointKeyUnusableException Error)>();
-        foreach (var replica in reachableReplicas)
-        {
-            try
-            {
-                await using var conn = await connectionFactory.CreateConnectionAsync(
-                    $"{replica}.{headlessService}.{ns}.svc.cluster.local", SqlEndpoints.ContainerPort, saPassword, "master", ct);
-                if (await agManager.EnsureEndpointKeyUsableAsync(conn, endpointName, masterKeyPassword, ct) is { } done)
-                    await eventPublisher.PublishAsync(entity, "EndpointKeyRecovered",
-                        $"The HADR endpoint certificate of {replica} was unusable (its Service Master Key could not be decrypted " +
-                        $"after the pod was recreated): {done}, and the endpoint was restarted.", "Warning", ct);
-            }
-            catch (EndpointKeyUnusableException ex)
-            {
-                unusable.Add((replica, ex));
-                await eventPublisher.PublishAsync(entity, "EndpointKeyUnusable",
-                    $"The HADR endpoint certificate of {replica} is unusable ({ex.Reason}): {ex.Message}", "Warning", ct);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogWarning(ex, "AG {Ag}: could not make the endpoint key of {Replica} usable", entity.Metadata.Name, replica);
-                await eventPublisher.PublishAsync(entity, "EndpointKeyUnusable",
-                    $"The HADR endpoint certificate of {replica} could not be checked: {ex.Message}", "Warning", ct);
-            }
-        }
-
-        var conditions = entity.Status!.Conditions ??= [];
-        if (unusable.Count > 0)
-        {
-            var replicas = string.Join(", ", unusable.Select(u => $"{u.Replica} ({u.Error.Reason})"));
-            ConditionOps.Set(conditions, EndpointKeyUsableCondition, "False", unusable[0].Error.Reason,
-                $"The HADR endpoint certificate is unusable on {replicas}. The operator never regenerates the Service " +
-                "Master Key, which would lose what it protects. Check first that the machine key Secret is the one the " +
-                "data was created with (its sha256 annotation), then the database master key password " +
-                "(masterKeyPasswordSecretRef).");
-        }
-        else if (conditions.FirstOrDefault(c => c.Type == EndpointKeyUsableCondition) is { Status: "False" })
-            ConditionOps.Set(conditions, EndpointKeyUsableCondition, "True", "Usable",
-                "The HADR endpoint certificate is usable on every reachable replica.");
-    }
 
     /// <summary>The machine key mounted must be the one the data was created with. Its
     /// fingerprint is recorded on first sight; another key later sets MachineKeyChanged, which
@@ -1451,20 +1524,8 @@ public class SqlAvailabilityGroupController(
     /// only a preference: when replicas end up sharing a node, ReplicasColocated says which. A
     /// signal, not a decision to take: NeedsAttention is left alone.
     /// </summary>
-    private async Task ReportColocationAsync(SqlAvailabilityGroup entity, CancellationToken ct)
+    private async Task ReportColocationAsync(SqlAvailabilityGroup entity, IReadOnlyList<V1Pod> pods, CancellationToken ct)
     {
-        var name = entity.Metadata.Name;
-        List<V1Pod> pods;
-        try
-        {
-            pods = await agPodManager.GetAgPodsAsync(name, entity.Metadata.NamespaceProperty, name, ct);
-        }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
-        {
-            logger.LogDebug(ex, "AG {Ag}: could not list the replica pods", name);
-            return;
-        }
-
         var shared = pods
             .Where(p => p.Spec?.NodeName is { Length: > 0 })
             .GroupBy(p => p.Spec.NodeName)
@@ -1491,17 +1552,57 @@ public class SqlAvailabilityGroupController(
     internal const int HeldLogRemovalPercent = 85;
 
     /// <summary>
+    /// The replicas of the spec the primary does not list come back as soon as they answer. Only a
+    /// replica the operator took out itself, or one that holds no copy of the AG's databases (a new or
+    /// blank replica), is added back. Any other may hold data of its own (taken out by hand, restored
+    /// WITH RECOVERY): it is reported, and left alone.
+    /// </summary>
+    private async Task ReconcileMembershipAsync(SqlAvailabilityGroup entity, SharedConnection primary, string saPassword,
+        Services.Health.AgHealthReport health, string headlessService, string ns, bool isStandard, CancellationToken ct)
+    {
+        var name = entity.Metadata.Name;
+        var seen = health.ReplicaStates.Select(r => r.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (!seen.Contains(health.PrimaryReplica!))
+            return;
+        var drift = new List<string>();
+        var absent = Enumerable.Range(0, entity.Spec.Replicas.Count).Select(i => $"{name}-{i}")
+            .Where(r => !seen.Contains(r) && health.ReachableReplicas.Contains(r)).ToList();
+        if (absent.Count > 0)
+        {
+            // The primary's own list is read again: a health report is not proof enough to touch the AG.
+            var primaryConn = await primary.GetAsync();
+            var listed = (await agManager.GetReplicaStatesAsync(primaryConn, name, ct)).Select(r => r.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!listed.Contains(health.PrimaryReplica!))
+                return;
+            var topology = BuildTopology(entity, headlessService, ns, (entity.Spec.Endpoint ?? new AgEndpointSpec()).Port, isStandard);
+            foreach (var replica in topology.Replicas.Where(r => absent.Contains(r.Name) && !listed.Contains(r.Name)))
+            {
+                var fqdn = $"{replica.Name}.{headlessService}.{ns}.svc.cluster.local";
+                var removedByOperator = entity.Status!.RemovedReplicas?.ContainsKey(replica.Name) == true;
+                List<string>? copies = removedByOperator ? [] : await LocalCopiesAsync(entity, primaryConn, saPassword, fqdn, ct);
+                if (copies is null)
+                    continue;
+                if (copies.Count > 0)
+                    drift.Add($"{replica.Name} (holds {string.Join(", ", copies)})");
+                else if (await ReaddReplicaAsync(entity, primaryConn, saPassword, replica, fqdn, ct) is { } refused)
+                    drift.Add($"{replica.Name} ({refused})");
+            }
+        }
+        await ReportMembershipDriftAsync(entity, drift, ct);
+    }
+
+    /// <summary>
     /// A secondary on blank volumes held the whole log of the primary back
     /// (log_reuse_wait AVAILABILITY_REPLICA). No backup can truncate such a log: it grows to the end
     /// of its volume, then every write fails with 9002 — for as long as the replica stays away, which
     /// may be forever (a lost node). A replica the primary has seen DISCONNECTED for
     /// failover.removeDisconnectedReplicaAfterMinutes, while it holds back the log of an AG database
     /// at least 85% full, is taken out of the AG, which releases the log. It is added back, and
-    /// re-seeded, as soon as it answers again — and so is any replica of the spec the primary does
-    /// not list. Its old copy holds nothing the primary lacks: it was disconnected all along.
+    /// re-seeded, as soon as it answers again (see <see cref="ReconcileMembershipAsync"/>). Its old copy
+    /// holds nothing the primary lacks: it was disconnected all along.
     /// </summary>
-    private async Task ReconcileDeadReplicasAsync(SqlAvailabilityGroup entity, Microsoft.Data.SqlClient.SqlConnection primaryConn,
-        string saPassword, Services.Health.AgHealthReport health, string headlessService, string ns, bool isStandard, CancellationToken ct)
+    private async Task ReconcileDeadReplicasAsync(SqlAvailabilityGroup entity, SharedConnection primaryConnection,
+        Services.Health.AgHealthReport health, CancellationToken ct)
     {
         var name = entity.Metadata.Name;
         var status = entity.Status!;
@@ -1521,32 +1622,6 @@ public class SqlAvailabilityGroupController(
             since.TryAdd(replica, now);
         status.ReplicaDisconnectedSince = since.Count > 0 ? since : null;
 
-        // The replicas of the spec the primary does not list come back as soon as they answer. The
-        // primary's own list is read again: a health report is not proof enough to touch the AG.
-        // Only a replica the operator took out itself, or one that holds no copy of the AG's
-        // databases (a new or blank replica), is added back. Any other may hold data of its own
-        // (taken out by hand, restored WITH RECOVERY): it is reported, and left alone.
-        var listed = (await agManager.GetReplicaStatesAsync(primaryConn, name, ct))
-            .Select(r => r.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (listed.Contains(primary))
-        {
-            var topology = BuildTopology(entity, headlessService, ns, (entity.Spec.Endpoint ?? new AgEndpointSpec()).Port, isStandard);
-            var drift = new List<string>();
-            foreach (var replica in topology.Replicas.Where(r => !listed.Contains(r.Name) && health.ReachableReplicas.Contains(r.Name)))
-            {
-                var fqdn = $"{replica.Name}.{headlessService}.{ns}.svc.cluster.local";
-                var removedByOperator = status.RemovedReplicas?.ContainsKey(replica.Name) == true;
-                List<string>? copies = removedByOperator ? [] : await LocalCopiesAsync(entity, primaryConn, saPassword, fqdn, ct);
-                if (copies is null)
-                    continue;
-                if (copies.Count > 0)
-                    drift.Add($"{replica.Name} (holds {string.Join(", ", copies)})");
-                else if (await ReaddReplicaAsync(entity, primaryConn, saPassword, replica, fqdn, ct) is { } refused)
-                    drift.Add($"{replica.Name} ({refused})");
-            }
-            await ReportMembershipDriftAsync(entity, drift, ct);
-        }
-
         var after = entity.Spec.Failover?.RemoveDisconnectedReplicaAfterMinutes ?? 30;
         var seeding = entity.Spec.ReplicaDefaults?.SeedingMode ?? "Automatic";
         if (after <= 0 || !seeding.Equals("Automatic", StringComparison.OrdinalIgnoreCase)
@@ -1555,6 +1630,7 @@ public class SqlAvailabilityGroupController(
         var dead = since.Where(kv => now - kv.Value >= TimeSpan.FromMinutes(after)).OrderBy(kv => kv.Value).Select(kv => kv.Key).FirstOrDefault();
         if (dead is null)
             return;
+        var primaryConn = await primaryConnection.GetAsync();
         var held = (await agManager.GetLogsHeldByReplicasAsync(primaryConn, ct)).Where(h => h.PercentUsed >= HeldLogRemovalPercent).ToList();
         if (held.Count == 0)
             return;
@@ -1603,7 +1679,7 @@ public class SqlAvailabilityGroupController(
         try
         {
             var agDatabases = await agManager.GetAgDatabaseNamesAsync(primaryConn, entity.Metadata.Name, ct);
-            await using var conn = await connectionFactory.CreateConnectionAsync(fqdn, SqlEndpoints.ContainerPort, saPassword, "master", ct);
+            await using var conn = await connectionFactory.OpenAsync(fqdn, SqlEndpoints.ContainerPort, saPassword, SqlProfile.Hadr, "master", ct);
             var local = await agManager.GetUserDatabaseNamesAsync(conn, ct);
             return agDatabases.Where(d => local.Contains(d, StringComparer.OrdinalIgnoreCase)).ToList();
         }
@@ -1644,7 +1720,8 @@ public class SqlAvailabilityGroupController(
     /// breakout did not relocate it (storage not approved). The AG keeps running without it
     /// its redundancy is a human's call.
     /// </summary>
-    private async Task ReportReplicasOnLostNodesAsync(SqlAvailabilityGroup entity, Services.Health.AgHealthReport health, CancellationToken ct)
+    private async Task ReportReplicasOnLostNodesAsync(SqlAvailabilityGroup entity, Services.Health.AgHealthReport health,
+        IReadOnlyList<V1Pod>? pods, CancellationToken ct)
     {
         var ns = entity.Metadata.NamespaceProperty;
         var stuck = new List<string>();
@@ -1653,7 +1730,7 @@ public class SqlAvailabilityGroupController(
             var podName = $"{entity.Metadata.Name}-{i}";
             if (health.ReachableReplicas.Contains(podName))
                 continue;
-            var pod = await kubernetesClient.GetAsync<V1Pod>(podName, ns, ct);
+            var pod = pods?.FirstOrDefault(p => p.Metadata.Name == podName) ?? await kubernetesClient.GetAsync<V1Pod>(podName, ns, ct);
             var node = pod?.Spec?.NodeName is { Length: > 0 } nodeName ? await kubernetesClient.GetAsync<V1Node>(nodeName, null, ct) : null;
             if (SqlInstanceController.StuckPod(pod, node, timeProvider.GetUtcNow().UtcDateTime) is { } why
                 && why.StartsWith(SqlInstanceController.InstanceOnLostNodeReason, StringComparison.Ordinal))
@@ -1676,7 +1753,7 @@ public class SqlAvailabilityGroupController(
         var name = entity.Metadata.Name;
         try
         {
-            await using var conn = await connectionFactory.CreateConnectionAsync(fqdn, SqlEndpoints.ContainerPort, saPassword, "master", ct);
+            await using var conn = await connectionFactory.OpenAsync(fqdn, SqlEndpoints.ContainerPort, saPassword, SqlProfile.Hadr, "master", ct);
             // Its AG metadata and database copies predate its removal: the primary no longer holds the
             // log they would need, so they are dropped and the databases are seeded again.
             await Gateway.DropLocalAvailabilityGroupAsync(entity, agManager, conn, name, replica.Name, ct);
@@ -1743,7 +1820,7 @@ public class SqlAvailabilityGroupController(
             || from.Equals(to, StringComparison.OrdinalIgnoreCase)
             || timeProvider.GetUtcNow().UtcDateTime - (last.PromotedAt ?? at) > ResurrectionWatchWindow)
             return null;
-        var key = entity.Metadata.Uid ?? $"{entity.Metadata.NamespaceProperty}/{entity.Metadata.Name}";
+        var key = MemoryKey(entity);
         return ResurrectionSettled.TryGetValue(key, out var settled) && settled == at ? null : (from, to, at, key);
     }
 
@@ -1759,36 +1836,38 @@ public class SqlAvailabilityGroupController(
     /// ends the watch, and so does RESOLVING from an instance that has been up long enough to have
     /// settled its role (demoted in place); a freshly started one is watched until its AG comes online.
     /// </summary>
-    private async Task ContainResurrectedPrimaryAsync(SqlAvailabilityGroup entity, string saPassword, CancellationToken ct)
+    /// <returns>True when it was taken offline in this pass.</returns>
+    private async Task<bool> ContainResurrectedPrimaryAsync(SqlAvailabilityGroup entity, string saPassword, CancellationToken ct)
     {
         if (WatchedResurrection(entity) is not { } watched)
-            return;
+            return false;
         var (from, to, at, key) = watched;
 
         var name = entity.Metadata.Name;
         var ns = entity.Metadata.NamespaceProperty;
-        var pod = await kubernetesClient.GetAsync<V1Pod>(from, ns, ct);
-        if (pod is not { Metadata.DeletionTimestamp: null, Status.PodIP: { Length: > 0 } podIp })
-            return;
         try
         {
+            var pod = await kubernetesClient.GetAsync<V1Pod>(from, ns, ct);
+            if (pod is not { Metadata.DeletionTimestamp: null, Status.PodIP: { Length: > 0 } podIp })
+                return false;
             await using var conn = await connectionFactory.CreateProbeConnectionAsync(podIp, SqlEndpoints.ContainerPort,
                 saPassword, "master", ct, $"{from}.{name}-headless.{ns}.svc.cluster.local");
             var role = await agManager.GetLocalReplicaRoleAsync(conn, name, ct);
             if (string.Equals(role, "PRIMARY", StringComparison.OrdinalIgnoreCase))
             {
                 await agManager.DemoteToSecondaryAsync(conn, name, ct);
-                await agPodManager.SetPodRoleLabelAsync(from, ns, name, "resolving", ct);
-                await agPodManager.SetReadabilityLabelsAsync(from, ns, readable: false, readIntentReady: false, listenerReady: "none", ct);
+                ResurrectionSettled[key] = at;
+                logger.LogWarning("AG {Ag}: resurrected previous primary {From} taken OFFLINE on its first answer", name, from);
+                await GuardedAsync(entity, "RoutingLabels", () => agPodManager.SetRoutingAsync(from, ns, name, "resolving",
+                    readable: false, readIntentReady: false, listenerReady: "none", ct), ct);
                 await eventPublisher.PublishAsync(entity, "ResurrectedPrimaryContained",
                     $"The previous primary {from} came back as PRIMARY after the failover to {to} and was taken OFFLINE " +
                     "(RESOLVING: it accepts no write and no secondary follows it); it takes the secondary role on a later pass.",
                     "Warning", ct);
-                logger.LogWarning("AG {Ag}: resurrected previous primary {From} taken OFFLINE on its first answer", name, from);
-                ResurrectionSettled[key] = at;
+                return true;
             }
-            else if (string.Equals(role, "SECONDARY", StringComparison.OrdinalIgnoreCase)
-                     || await agManager.GetInstanceUptimeAsync(conn, ct) >= ResurrectionSettleTime)
+            if (string.Equals(role, "SECONDARY", StringComparison.OrdinalIgnoreCase)
+                || await agManager.GetInstanceUptimeAsync(conn, ct) >= ResurrectionSettleTime)
                 ResurrectionSettled[key] = at;
             // Otherwise it has just started and its AG is not online yet: it may still come up as PRIMARY.
         }
@@ -1796,6 +1875,7 @@ public class SqlAvailabilityGroupController(
         {
             logger.LogDebug(ex, "AG {Ag}: previous primary {From} not answering yet", name, from);
         }
+        return false;
     }
 
     /// <summary>Runs a step that must not stop the pass: a failure is logged and said in an event,
@@ -1845,8 +1925,7 @@ public class SqlAvailabilityGroupController(
                 $"{from}.{name}-headless.{ns}.svc.cluster.local", SqlEndpoints.ContainerPort, saPassword, "master", ct);
             if (string.Equals(await agManager.GetLocalReplicaRoleAsync(conn, name, ct), "PRIMARY", StringComparison.OrdinalIgnoreCase))
                 await agManager.DemoteToSecondaryAsync(conn, name, ct);
-            await agPodManager.SetPodRoleLabelAsync(from, ns, name, "resolving", ct);
-            await agPodManager.SetReadabilityLabelsAsync(from, ns, readable: false, readIntentReady: false, listenerReady: "none", ct);
+            await agPodManager.SetRoutingAsync(from, ns, name, "resolving", readable: false, readIntentReady: false, listenerReady: "none", ct);
             await eventPublisher.PublishAsync(entity, "ResurrectedPrimaryContained",
                 $"{from} answers as PRIMARY while {to}, the primary since the failover away from {from}, does not answer: {from} was " +
                 "taken OFFLINE instead of being adopted (it accepts no write); the failover rules decide from here.", "Warning", ct);
@@ -1924,7 +2003,7 @@ public class SqlAvailabilityGroupController(
         var certName = $"{CertNamePrefix}{replica}";
         var loginName = $"{LoginPrefix}{replica}_login";
 
-        await using var blank = await connectionFactory.CreateConnectionAsync(Fqdn(replica), SqlEndpoints.ContainerPort, saPassword, "master", ct);
+        await using var blank = await connectionFactory.OpenAsync(Fqdn(replica), SqlEndpoints.ContainerPort, saPassword, SqlProfile.Hadr, "master", ct);
         if (!await agManager.MasterKeyExistsAsync(blank, ct))
             await agManager.CreateMasterKeyAsync(blank, masterKeyPassword, ct);
         if (!await agManager.CertificateExistsAsync(blank, certName, ct))
@@ -1943,7 +2022,7 @@ public class SqlAvailabilityGroupController(
             .ToList();
         foreach (var peer in peers)
         {
-            await using var peerConn = await connectionFactory.CreateConnectionAsync(Fqdn(peer), SqlEndpoints.ContainerPort, saPassword, "master", ct);
+            await using var peerConn = await connectionFactory.OpenAsync(Fqdn(peer), SqlEndpoints.ContainerPort, saPassword, SqlProfile.Hadr, "master", ct);
             if (!(await agManager.ExportHadrPublicCertificateAsync(peerConn, certName, ct)).AsSpan().SequenceEqual(certificate))
             {
                 await agManager.RemoveTrustedReplicaAsync(peerConn, loginName, certName, ct);
@@ -1989,7 +2068,7 @@ public class SqlAvailabilityGroupController(
             var fqdn = $"{replica}.{headlessService}.{ns}.svc.cluster.local";
             try
             {
-                await using var conn = await connectionFactory.CreateConnectionAsync(fqdn, 1433, saPassword, "master", ct);
+                await using var conn = await connectionFactory.OpenAsync(fqdn, SqlEndpoints.ContainerPort, saPassword, SqlProfile.Hadr, "master", ct);
 
                 // Endpoint present → crypto survived → a JOIN is enough to restore membership.
                 if (await agManager.EndpointExistsAsync(conn, endpointName, ct))
@@ -2012,121 +2091,26 @@ public class SqlAvailabilityGroupController(
         }
     }
 
-    private async Task<MemoryStatus> ApplyMemoryAlignmentOnReplicasAsync(
-        SqlAvailabilityGroup entity, MemorySpec memSpec, string saPassword,
-        IReadOnlyCollection<string>? reachableReplicas, CancellationToken ct)
+    /// <summary>The databases of the AG, from the watch when it is trustworthy: read, not changed.</summary>
+    private async Task<List<SqlAvailabilityGroupDatabase>> DatabasesOfAsync(SqlAvailabilityGroup entity, string ns, CancellationToken ct)
+        => [.. (await resourceCache.ListOrReadAsync<SqlAvailabilityGroupDatabase>(kubernetesClient, ns, ct))
+            .Where(d => d.Spec.AvailabilityGroupRef.Name == entity.Metadata.Name)];
+
+    /// <summary>The O(1) roll-up; the phase of each database is served live by the aggregated
+    /// APIService and by each SqlAvailabilityGroupDatabase.</summary>
+    private static AgDatabaseSummaryStatus SummaryOf(List<SqlAvailabilityGroupDatabase> databases)
     {
-        var name = entity.Metadata.Name;
-        var ns = entity.Metadata.NamespaceProperty;
-        var headlessService = $"{name}-headless";
-        var replicaCount = entity.Spec.Replicas.Count;
-
-        var totalMb = MemoryCalculator.ParseToMb(memSpec.Total);
-        var reserveMb = MemoryCalculator.ParseToMb(memSpec.SystemReserve);
-        // Same runtimeClassName-aware calculation as the env var — diverging values
-        // under Kata made the Aligned status oscillate.
-        var sqlMaxMb = MemoryCalculator.CalculateSqlMaxMemoryMb(memSpec, (entity.Spec.InstanceTemplate ?? new AgInstanceTemplateSpec()).RuntimeClassName);
-        var sqlMinMb = MemoryCalculator.CalculateSqlMinMemoryMb(memSpec);
-        var allAligned = true;
-        var changed = false;
-        var blocked = new List<string>();
-
-        for (var i = 0; i < replicaCount; i++)
-        {
-            var podName = $"{name}-{i}";
-            var podFqdn = $"{podName}.{headlessService}.{ns}.svc.cluster.local";
-
-            // Skip replicas the health pass could not reach — their 3s probe already
-            // failed, so a 2.6-minute full-profile connect attempt can only waste the worker.
-            if (reachableReplicas != null && !reachableReplicas.Contains(podName))
+        var summary = new AgDatabaseSummaryStatus { Total = databases.Count };
+        foreach (var database in databases)
+            switch (database.Status?.Phase)
             {
-                logger.LogDebug("Skipping memory alignment on unreachable replica {Pod}", podName);
-                allAligned = false;
-                continue;
+                case Phases.Synchronized: summary.Synchronized++; break;
+                case Phases.Synchronizing or Phases.Seeding or Phases.Adding: summary.Synchronizing++; break;
+                // "NotSynchronizing" is a real phase of SqlAvailabilityGroupDatabase but was
+                // in no bucket — a database that had stopped replicating simply vanished from the roll-up.
+                case Phases.Suspended or Phases.NotSynchronizing: summary.Suspended++; break;
+                case Phases.Failed: summary.Failed++; break;
             }
-
-            try
-            {
-                await using var conn = await connectionFactory.CreateProbeConnectionAsync(podFqdn, SqlEndpoints.ContainerPort, saPassword, "master", ct);
-                var currentConfig = await sqlServerManager.GetCurrentConfigAsync(conn, ct);
-                var currentMax = currentConfig.GetValueOrDefault("max server memory (MB)", 0);
-                var currentMin = currentConfig.GetValueOrDefault("min server memory (MB)", 0);
-
-                if (currentMax != sqlMaxMb || (sqlMinMb > 0 && currentMin != sqlMinMb))
-                {
-                    var values = new Dictionary<string, int>();
-                    if (currentMax != sqlMaxMb)
-                        values["max server memory (MB)"] = sqlMaxMb;
-                    if (sqlMinMb > 0 && currentMin != sqlMinMb)
-                        values["min server memory (MB)"] = sqlMinMb;
-                    await sqlServerManager.ApplyConfigurationAsync(conn, values, ct);
-                    changed = true;
-                    logger.LogInformation("Applied memory alignment on {Pod}: max={MaxMb} MB, min={MinMb} MB", podName, sqlMaxMb, sqlMinMb);
-                }
-            }
-            catch (ReconfigureBlockedException ex)
-            {
-                // Committing our values would commit the DBA's too.
-                blocked.Add($"{podName}: {string.Join(", ", ex.Pending)}");
-                allAligned = false;
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogWarning(ex, "Failed to apply memory alignment on replica {Pod}", podName);
-                allAligned = false;
-            }
-        }
-
-        var conditions = entity.Status!.Conditions ??= [];
-        if (blocked.Count > 0)
-        {
-            var message = $"sp_configure values armed by someone else wait for a RECONFIGURE on {string.Join("; ", blocked)}: the " +
-                          "operator commits nothing there until they are committed or reverted.";
-            ConditionOps.Set(conditions, ReconfigureGuard.Condition, "True", ReconfigureGuard.Condition, message);
-            await eventPublisher.PublishAsync(entity, ReconfigureGuard.Condition, message, "Warning", ct);
-        }
-        else if (allAligned)
-            ReconfigureGuard.Clear(conditions);
-
-        // An event when something was actually changed, not on every pass.
-        if (allAligned && changed)
-        {
-            await eventPublisher.PublishAsync(entity, "MemoryConfigured",
-                $"Memory aligned on all {replicaCount} replicas: max server memory = {sqlMaxMb} MB (pod limit: {totalMb} MB, reserve: {reserveMb} MB)", ct: ct);
-        }
-
-        return new MemoryStatus
-        {
-            PodLimitMb = totalMb,
-            SqlMaxMemoryMb = sqlMaxMb,
-            SqlMinMemoryMb = sqlMinMb,
-            SystemReserveMb = reserveMb,
-            Aligned = allAligned
-        };
-    }
-
-    private async Task<AgDatabaseSummaryStatus> BuildDatabaseSummaryAsync(string agName, string ns, CancellationToken ct)
-    {
-        var summary = new AgDatabaseSummaryStatus();
-        try
-        {
-            var sagdbs = await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, ct);
-            var matching = sagdbs.Where(s => s.Spec.AvailabilityGroupRef.Name == agName).ToList();
-
-            summary.Total = matching.Count;
-            summary.Synchronized = matching.Count(s => s.Status?.Phase == Phases.Synchronized);
-            summary.Synchronizing = matching.Count(s => s.Status?.Phase is Phases.Synchronizing or Phases.Seeding or Phases.Adding);
-            // "NotSynchronizing" is a real phase of SqlAvailabilityGroupDatabase but was
-            // in no bucket — a database that had stopped replicating simply vanished from the roll-up.
-            summary.Suspended = matching.Count(s => s.Status?.Phase is Phases.Suspended or Phases.NotSynchronizing);
-            summary.Failed = matching.Count(s => s.Status?.Phase == Phases.Failed);
-            // Per-database entries removed: the counts above are the O(1) roll-up; per-database
-            // phase is served live by the aggregated APIService and by each SqlAvailabilityGroupDatabase.
-        }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
-        {
-            logger.LogWarning(ex, "Failed to build database summary for AG {Ag}", agName);
-        }
         return summary;
     }
 
@@ -2135,28 +2119,15 @@ public class SqlAvailabilityGroupController(
     /// (approved, or its divergent copy re-seeded). Without any SqlAvailabilityGroupDatabase, it
     /// stays: a database declared later must still be asked.
     /// </summary>
-    private async Task PruneSettledDivergencesAsync(SqlAvailabilityGroup entity, string ns, CancellationToken ct)
+    private async Task PruneSettledDivergencesAsync(SqlAvailabilityGroup entity, List<SqlAvailabilityGroupDatabase> databases, CancellationToken ct)
     {
-        if (entity.Status?.OpenDivergences is not { Count: > 0 } open)
+        if (entity.Status?.OpenDivergences is not { Count: > 0 } open || databases.Count == 0)
             return;
-        try
+        foreach (var divergence in open.Where(d => databases.All(db => db.Status?.ResolvedDivergences?.Contains(d.Id) == true)).ToList())
         {
-            var databases = (await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, ct))
-                .Where(d => d.Spec.AvailabilityGroupRef.Name == entity.Metadata.Name)
-                .ToList();
-            if (databases.Count == 0)
-                return;
-            var settled = open.Where(d => databases.All(db => db.Status?.ResolvedDivergences?.Contains(d.Id) == true)).ToList();
-            foreach (var divergence in settled)
-            {
-                open.Remove(divergence);
-                await eventPublisher.PublishAsync(entity, "DivergenceSettled",
-                    $"Divergence {divergence.Id} ({divergence.From} → {divergence.To}) is settled on every database of the AG.", ct: ct);
-            }
-        }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
-        {
-            logger.LogWarning(ex, "AG {Ag}: could not check whether its divergences are settled", entity.Metadata.Name);
+            open.Remove(divergence);
+            await eventPublisher.PublishAsync(entity, "DivergenceSettled",
+                $"Divergence {divergence.Id} ({divergence.From} → {divergence.To}) is settled on every database of the AG.", ct: ct);
         }
     }
 
@@ -2168,54 +2139,21 @@ public class SqlAvailabilityGroupController(
     /// <summary>The AGs on their way to Quorum, kept at the Legacy floor until then.</summary>
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> QuorumConverging = new();
 
-    /// <summary>
-    /// An AG declared Quorum whose availability modes are not there yet gets them, one replica
-    /// at a time (Disruptive, through the gateway); it stays at the Legacy floor meanwhile.
-    /// </summary>
-    /// <summary>
-    /// The marker that arms the preStop wait of a stopping primary, in master of each
-    /// reachable replica: the seconds of <see cref="Services.Maintenance.EvictionVerdictPublisher.HandoffSeconds"/>,
-    /// or none when no failover will come. Written only when it differs; best effort, per replica.
-    /// </summary>
-    private async Task ConvergeHandoffMarkerAsync(SqlAvailabilityGroup entity, string saPassword,
-        IReadOnlyCollection<string> reachableReplicas, CancellationToken ct)
-    {
-        if (evictionVerdicts is null)
-            return;
-        var desired = evictionVerdicts.HandoffSeconds(entity)?.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        var name = entity.Metadata.Name;
-        var ns = entity.Metadata.NamespaceProperty;
-        foreach (var pod in reachableReplicas)
-        {
-            try
-            {
-                await using var conn = await connectionFactory.CreateProbeConnectionAsync(
-                    $"{pod}.{name}-headless.{ns}.svc.cluster.local", SqlEndpoints.ContainerPort, saPassword, "master", ct);
-                if (await agManager.ReadDatabasePropertyAsync(conn, "master", StatefulSetBuilder.HandoffMarker, ct) == desired)
-                    continue;
-                await agManager.WriteDatabasePropertyAsync(conn, "master", StatefulSetBuilder.HandoffMarker, desired, ct);
-                logger.LogInformation("AG {Name}: primary handoff wait on {Pod} set to {Seconds}", name, pod, desired ?? "none");
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogWarning(ex, "AG {Name}: could not set the primary handoff marker on {Pod}", name, pod);
-            }
-        }
-    }
-
     /// <summary>A synchronous secondary leaving for a node maintenance is made asynchronous
-    /// first, and synchronous again once back (see <see cref="Services.Maintenance.EvictionVerdictPublisher"/>).</summary>
-    private async Task ReconcileMaintenanceModesAsync(SqlAvailabilityGroup entity, Microsoft.Data.SqlClient.SqlConnection primaryConn,
+    /// first, and synchronous again once back (see <see cref="Services.Maintenance.EvictionVerdictPublisher"/>).
+    /// Returns the report with the replicas made asynchronous: REQUIRED_SYNC follows in this pass, the
+    /// writes would otherwise wait for the next one.</summary>
+    private async Task<Services.Health.AgHealthReport> ReconcileMaintenanceModesAsync(SqlAvailabilityGroup entity, SharedConnection primary,
         Services.Health.AgHealthReport health, CancellationToken ct)
     {
         if (evictionVerdicts is null)
-            return;
+            return health;
         var name = entity.Metadata.Name;
         try
         {
             foreach (var replica in evictionVerdicts.ToReinforce(entity, health))
             {
-                await Gateway.ReinforceAvailabilityModeAsync(entity, agManager, primaryConn, name, replica, ct);
+                await Gateway.ReinforceAvailabilityModeAsync(entity, agManager, await primary.GetAsync(), name, replica, ct);
                 await eventPublisher.PublishAsync(entity, "AvailabilityModeReinforced",
                     $"{replica} is synchronous-commit while the synchronous secondary is away for a node maintenance.", ct: ct);
             }
@@ -2223,7 +2161,7 @@ public class SqlAvailabilityGroupController(
             {
                 if (lower)
                 {
-                    await Gateway.EndReinforcementAsync(entity, agManager, primaryConn, name, replica, ct);
+                    await Gateway.EndReinforcementAsync(entity, agManager, await primary.GetAsync(), name, replica, ct);
                     await eventPublisher.PublishAsync(entity, "AvailabilityModeReinforcementEnded",
                         $"{replica} is asynchronous-commit again: the node maintenance is over.", ct: ct);
                 }
@@ -2231,7 +2169,12 @@ public class SqlAvailabilityGroupController(
             }
             foreach (var replica in evictionVerdicts.ToLower(entity, health))
             {
-                await Gateway.LowerAvailabilityModeAsync(entity, agManager, primaryConn, name, replica, ct);
+                await Gateway.LowerAvailabilityModeAsync(entity, agManager, await primary.GetAsync(), name, replica, ct);
+                health = health with
+                {
+                    ReplicaStates = [.. health.ReplicaStates.Select(r => r.Name.Equals(replica, StringComparison.OrdinalIgnoreCase)
+                        ? r with { AvailabilityMode = "ASYNCHRONOUS_COMMIT" } : r)],
+                };
                 await eventPublisher.PublishAsync(entity, "AvailabilityModeLowered",
                     $"{replica} is asynchronous-commit until it is back from the node maintenance: its stop does not hold the writes.", ct: ct);
             }
@@ -2239,7 +2182,7 @@ public class SqlAvailabilityGroupController(
             {
                 if (raise)
                 {
-                    await Gateway.RestoreAvailabilityModeAsync(entity, agManager, primaryConn, name, replica, ct);
+                    await Gateway.RestoreAvailabilityModeAsync(entity, agManager, await primary.GetAsync(), name, replica, ct);
                     await eventPublisher.PublishAsync(entity, "AvailabilityModeRestored",
                         $"{replica} is back from the node maintenance: synchronous-commit again.", ct: ct);
                 }
@@ -2250,9 +2193,14 @@ public class SqlAvailabilityGroupController(
         {
             logger.LogInformation("AG {Name}: availability mode change for a node maintenance withheld: {Reason}", name, ex.Message);
         }
+        return health;
     }
 
-    private async Task ConvergeAvailabilityModesAsync(SqlAvailabilityGroup entity, Microsoft.Data.SqlClient.SqlConnection primaryConn,
+    /// <summary>
+    /// An AG declared Quorum whose availability modes are not there yet gets them, one replica
+    /// at a time (Disruptive, through the gateway); it stays at the Legacy floor meanwhile.
+    /// </summary>
+    private async Task ConvergeAvailabilityModesAsync(SqlAvailabilityGroup entity, SharedConnection primary,
         Services.Health.AgHealthReport health, bool isStandard, CancellationToken ct)
     {
         var key = entity.Metadata.Uid ?? entity.Metadata.Name;
@@ -2280,7 +2228,7 @@ public class SqlAvailabilityGroupController(
         QuorumConverging[key] = 0;
         if (next is null)
             return; // a replica raised earlier is still synchronizing
-        await Gateway.RaiseAvailabilityModeAsync(entity, agManager, primaryConn, entity.Metadata.Name, next, ct);
+        await Gateway.RaiseAvailabilityModeAsync(entity, agManager, await primary.GetAsync(), entity.Metadata.Name, next, ct);
         await eventPublisher.PublishAsync(entity, "AvailabilityModeRaised",
             $"{next} is now a synchronous-commit replica, on the way to durability Quorum; the next one waits until it is synchronized.", ct: ct);
     }
@@ -2426,12 +2374,8 @@ public class SqlAvailabilityGroupController(
     /// approval keeps the running image; a rollout over the fleet budget waits). The AG
     /// StatefulSet is OnDelete, but the rolling-update orchestrator replaces its pods as soon as the
     /// template changes: a template change IS the start of a rollout.</summary>
-    private async Task<bool> ApplyStatefulSetAsync(V1StatefulSet sts, SqlAvailabilityGroup owner, CancellationToken ct)
+    private async Task<bool> ApplyStatefulSetAsync(V1StatefulSet sts, V1StatefulSet? existing, SqlAvailabilityGroup owner, CancellationToken ct)
     {
-        // A SqlInstance may legally carry the same name as this AG, and would then own a
-        // StatefulSet of the same name. Never write into it.
-        var existing = await kubernetesClient.GetAsync<V1StatefulSet>(sts.Metadata.Name, sts.Metadata.NamespaceProperty, ct);
-        ChildOwnershipGuard.EnsureOwnedBy(existing, owner, $"StatefulSet {sts.Metadata.NamespaceProperty}/{sts.Metadata.Name}");
         // A template change restarts the pods, which would load the wrong machine key.
         if (existing is not null && Services.Control.KeyFingerprints.BlocksRestarts(owner.Status?.Conditions))
         {
@@ -2450,8 +2394,11 @@ public class SqlAvailabilityGroupController(
         // place, then the StatefulSet recreated around its pods (volumeClaimTemplates are immutable).
         // Before, any size change failed the StatefulSet apply on every pass.
         if (existing != null && await StatefulSetRecreation.ExpandVolumeClaimsAsync(kubernetesClient, logger, existing, sts, ct))
+        {
             await StatefulSetRecreation.OrphanDeleteAsync(kubernetesClient, sts.Metadata.Name, sts.Metadata.NamespaceProperty,
                 "the storage expansion", ct);
+            await kubernetesClient.ApplyAsync(sts, ct);
+        }
         // The selector is immutable. A StatefulSet built with the former selector (version
         // and edition included) is recreated once around its pods, which it adopts — the replicas
         // keep running, no failover.
@@ -2461,6 +2408,7 @@ public class SqlAvailabilityGroupController(
                 "the selector migration", ct);
             await eventPublisher.PublishAsync(owner, "StatefulSetRecreated",
                 "The StatefulSet was recreated around its pods to carry the identity-only selector; the replicas kept running.", ct: ct);
+            await kubernetesClient.ApplyAsync(sts, ct);
         }
         // Parallel pod management is immutable too — recreated once around the pods, one
         // AG at a time: after an upgrade every AG migrates, and each is without its StatefulSet
@@ -2480,12 +2428,11 @@ public class SqlAvailabilityGroupController(
             }
             await eventPublisher.PublishAsync(owner, "StatefulSetRecreated",
                 "The StatefulSet was recreated around its pods to manage them in parallel; the replicas kept running.", ct: ct);
-            return true;
         }
-
-        // Server-side apply — no 422 loop on immutable volumeClaimTemplates, no
-        // clobbering of fields owned by other actors (webhooks, sidecar injectors).
-        await kubernetesClient.ApplyAsync(sts, ct);
+        else
+            // Server-side apply — no 422 loop on immutable volumeClaimTemplates, no
+            // clobbering of fields owned by other actors (webhooks, sidecar injectors).
+            await kubernetesClient.EnsureAppliedAsync(sts, ct);
         return true;
     }
 
@@ -2496,9 +2443,8 @@ public class SqlAvailabilityGroupController(
     /// blank PV that never joins the AG (no ADD REPLICA / JOIN is ever issued), or silently drops one
     /// — possibly the current primary, which owns the highest ordinal after a failover.
     /// </summary>
-    private async Task GuardReplicaCountAsync(SqlAvailabilityGroup entity, V1StatefulSet sts, CancellationToken ct)
+    private async Task GuardReplicaCountAsync(SqlAvailabilityGroup entity, V1StatefulSet? existing, CancellationToken ct)
     {
-        var existing = await kubernetesClient.GetAsync<V1StatefulSet>(sts.Metadata.Name, sts.Metadata.NamespaceProperty, ct);
         var provisioned = existing?.Spec?.Replicas;
         if (provisioned is null || provisioned == entity.Spec.Replicas.Count)
             return;
@@ -2517,7 +2463,7 @@ public class SqlAvailabilityGroupController(
     private async Task ApplyServiceAsync(V1Service svc, CancellationToken ct)
     {
         // SSA preserves clusterIP and third-party fields automatically.
-        await kubernetesClient.ApplyAsync(svc, ct);
+        await kubernetesClient.EnsureAppliedAsync(svc, ct);
     }
 
     private async Task<string?> ResolveSaPasswordAsync(SqlAvailabilityGroup entity, string ns, CancellationToken ct) =>
@@ -2527,54 +2473,4 @@ public class SqlAvailabilityGroupController(
     // instead of acting on a wrong value (SecretValues, like every other reader).
     private Task<string?> ResolveSecretAsync(SecretReference? secretRef, string ns, CancellationToken ct)
         => SecretValues.TryGetAsync(kubernetesClient, secretRef, ns, ct);
-
-    /// <summary>
-    /// Backs up the Service Master Key of each replica into its <c>{pod}-smk-backup</c> Secret.
-    /// in the slow pass too, not only at initialization: a key that changed since (a machine key
-    /// lost, a manual regeneration) gets a new version, next to the earlier ones. A failure is a
-    /// condition, no longer only a log line.
-    /// </summary>
-    private async Task BackupSmkForAgAsync(SqlAvailabilityGroup entity, string saPassword, string ns, IEnumerable<string> replicas,
-        string headlessService, CancellationToken ct)
-    {
-        var failed = new List<string>();
-        var smkPassword = await ResolveSmkPasswordForAgAsync(entity, ns, ct);
-        if (smkPassword == null) return;
-
-        foreach (var podName in replicas)
-        {
-            var smkSecretName = $"{podName}-smk-backup";
-            try
-            {
-                var podFqdn = $"{podName}.{headlessService}.{ns}.svc.cluster.local";
-                await using var conn = await connectionFactory.CreateConnectionAsync(podFqdn, SqlEndpoints.ContainerPort, saPassword, "master", ct);
-                var result = await SmkBackups.EnsureAsync(conn, smkSecretName, ns, entity, smkPassword, smkManager, kubernetesClient,
-                    timeProvider, logger, ct, await SmkBackups.PodMountsKeyVolumeAsync(kubernetesClient, podName, ns, ct));
-                if (result.Replaced)
-                    await eventPublisher.PublishAsync(entity, "SmkBackupStale",
-                        $"The service master key of {podName} changed after its latest backup: added version {result.Key} to secret " +
-                        $"{smkSecretName}, the earlier ones are kept.", "Warning", ct);
-            }
-            catch (ForeignChildException)
-            {
-                throw;
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogWarning(ex, "Failed to backup the SMK of {Pod} — will retry", podName);
-                failed.Add($"{podName}: {ex.Message}");
-            }
-        }
-
-        var conditions = (entity.Status ??= new SqlAvailabilityGroupStatus()).Conditions ??= [];
-        if (failed.Count > 0)
-            ConditionOps.Set(conditions, "SmkBackupSucceeded", "False", "BackupFailed",
-                $"The service master key could not be backed up on {string.Join("; ", failed)}");
-        else
-            ConditionOps.Set(conditions, "SmkBackupSucceeded", "True", "BackedUp",
-                "The service master key of each replica reached is backed up to its {pod}-smk-backup secret");
-    }
-
-    private Task<string?> ResolveSmkPasswordForAgAsync(SqlAvailabilityGroup entity, string ns, CancellationToken ct)
-        => KeyMaterialSecrets.GetOrCreateSmkBackupPasswordAsync(kubernetesClient, entity, entity.Spec.SmkBackupPasswordSecretRef, ns, logger, ct);
 }

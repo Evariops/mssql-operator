@@ -45,6 +45,11 @@ public class SqlServerFixture : IAsyncLifetime
     public Task<DotNet.Testcontainers.Containers.ExecResult> ExecAsync(IList<string> command)
         => _container.ExecAsync(command);
 
+    /// <summary>Freezes every process of the container; its sockets stay open.</summary>
+    public Task PauseAsync(CancellationToken ct) => _container.PauseAsync(ct);
+
+    public Task UnpauseAsync(CancellationToken ct) => _container.UnpauseAsync(ct);
+
     public async Task<SqlConnection> CreateConnectionAsync(string database = "master")
     {
         var builder = new SqlConnectionStringBuilder(ConnectionString)

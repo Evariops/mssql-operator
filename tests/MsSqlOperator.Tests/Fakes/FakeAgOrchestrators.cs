@@ -30,6 +30,10 @@ public sealed class FakeAgFailoverOrchestrator : FakeBase, IAgFailoverOrchestrat
     /// <summary>What the failover does to the status (a promotion records LastFailover).</summary>
     public Action<SqlAvailabilityGroup>? OnReconcile { get; set; }
 
+    public bool Reattaching { get; set; }
+
+    public bool IsReattaching(string ns, string name) => Reattaching;
+
     public Task<FailoverOutcome> ReconcileFailoverAsync(SqlAvailabilityGroup ag, string saPassword, AgHealthReport health, CancellationToken ct)
         => Reply<FailoverOutcome>([ag, saPassword, health], () =>
         {
@@ -43,8 +47,16 @@ public sealed class FakeAgRollingUpdateOrchestrator : FakeBase, IAgRollingUpdate
 {
     public RollingUpdateOutcome Outcome { get; set; } = RollingUpdateOutcome.Idle;
 
-    public Task<RollingUpdateOutcome> ReconcileAsync(SqlAvailabilityGroup ag, AgHealthReport health, string saPassword, CancellationToken ct)
-        => Reply([ag, health, saPassword], () => Outcome, ct);
+    /// <summary>What the rollout does to the status (a failover it asks for).</summary>
+    public Action<SqlAvailabilityGroup>? OnReconcile { get; set; }
+
+    public Task<RollingUpdateOutcome> ReconcileAsync(SqlAvailabilityGroup ag, AgHealthReport health, string saPassword, CancellationToken ct,
+        k8s.Models.V1StatefulSet? statefulSet = null, IReadOnlyList<k8s.Models.V1Pod>? pods = null)
+        => Reply([ag, health, saPassword, statefulSet, pods], () =>
+        {
+            OnReconcile?.Invoke(ag);
+            return Outcome;
+        }, ct);
 }
 
 /// <summary>Hand-written fake for <see cref="MsSqlOperator.Services.Kubernetes.IVolumeAutoGrower"/>.</summary>
@@ -54,7 +66,11 @@ public sealed class FakeVolumeAutoGrower : FakeBase, MsSqlOperator.Services.Kube
     public string? Blocked { get; set; }
 
     public Task<string?> ReconcileAsync(SqlAvailabilityGroup ag, IEnumerable<string> replicas, string saPassword, CancellationToken ct)
-        => Reply([ag, replicas, saPassword], () => Blocked, ct);
+        => ReconcileAsync(ag, replicas, saPassword, true, null, ct);
+
+    public Task<string?> ReconcileAsync(SqlAvailabilityGroup ag, IEnumerable<string> replicas, string saPassword, bool alignWithPeers,
+        IReadOnlyDictionary<string, List<FileVolumeInfo>>? usage, CancellationToken ct)
+        => Reply([ag, replicas, saPassword, alignWithPeers, usage], () => Blocked, ct);
 
     /// <summary>Replicas whose backup volume was asked to grow.</summary>
     public readonly List<string> BackupGrowthCalls = [];

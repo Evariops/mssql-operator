@@ -105,17 +105,18 @@ public class FakesTests
     // ── Round trips ─────────────────────────────────────────────
 
     [Theory]
-    [InlineData(SqlProfile.Default, 1)] // the open
-    [InlineData(SqlProfile.Probe, 2)] // and its SELECT 1
-    [InlineData(SqlProfile.Ddl, 2)] // or its session settings
-    public async Task Connection_CostsWhatTheRealFactorySends(SqlProfile profile, int roundTrips)
+    [InlineData(SqlProfile.Default)]
+    [InlineData(SqlProfile.Probe)]
+    [InlineData(SqlProfile.Ddl)]
+    public async Task Connection_CostsWhatTheRealFactorySends(SqlProfile profile)
     {
         ISqlConnectionFactory factory = new FakeSqlConnectionFactory();
 
         await factory.OpenAsync("ag-0", 1433, "pw", profile);
 
         var fake = (FakeSqlConnectionFactory)factory;
-        Assert.Equal(roundTrips, fake.Journal.RoundTrips);
+        // The open, then one batch: the session settings and the check that the server answers.
+        Assert.Equal(2, fake.Journal.RoundTrips);
         var call = Assert.Single(fake.Calls);
         Assert.Equal((profile, nameof(FakesTests)), (call.Profile, call.Caller));
     }

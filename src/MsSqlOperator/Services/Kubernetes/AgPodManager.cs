@@ -24,15 +24,29 @@ public interface IAgPodManager
         bool? readOnlyTarget = null);
 
     /// <summary>
-    /// Role, sync and read-routing labels of a replica in one go: one GET and at most one
-    /// patch per replica and pass, instead of three of each.
+    /// Role, sync and read-routing labels of a replica in one go: at most one patch per replica and
+    /// pass, instead of three. <paramref name="pod"/>, as just listed, is what they are compared with;
+    /// the pod is read when it is not given.
     /// </summary>
     async Task SetReplicaLabelsAsync(string podName, string ns, string agName, string role, string syncState, bool failoverReady,
-        bool readable, bool readIntentReady, string listenerReady, CancellationToken ct = default, bool? readOnlyTarget = null)
+        bool readable, bool readIntentReady, string listenerReady, CancellationToken ct = default, bool? readOnlyTarget = null, V1Pod? pod = null)
     {
         await SetPodRoleLabelAsync(podName, ns, agName, role, ct);
         await SetPodSyncLabelsAsync(podName, ns, syncState, failoverReady, ct);
         await SetReadabilityLabelsAsync(podName, ns, readable, readIntentReady, listenerReady, ct, readOnlyTarget);
+    }
+
+    /// <summary>
+    /// The labels the services and the listener select on, written in one patch and without reading the
+    /// pod first: for a failover, where the writer label moves while the writes are paused. The
+    /// read-write listener needs both <c>ag-role</c> and <c>listener-ready</c>: set one after the other,
+    /// it had no endpoint in between. A pod that does not exist is skipped.
+    /// </summary>
+    async Task SetRoutingAsync(string podName, string ns, string agName, string role, bool readable, bool readIntentReady,
+        string listenerReady, CancellationToken ct = default)
+    {
+        await SetPodRoleLabelAsync(podName, ns, agName, role, ct);
+        await SetReadabilityLabelsAsync(podName, ns, readable, readIntentReady, listenerReady, ct);
     }
 
     // Fencing lives in IReplicaFencer. The former FenceByDeletePodAsync here
@@ -56,9 +70,9 @@ public class AgPodManager(
     /// <summary>Labels are applied with a no-op comparison + merge patch limited to
     /// metadata.labels — no GET+PUT full replace, no 409s against the kubelet on the path
     /// that drives the R/W listener.</summary>
-    private async Task ApplyLabelsAsync(string podName, string ns, Dictionary<string, string> desired, CancellationToken ct)
+    private async Task ApplyLabelsAsync(string podName, string ns, Dictionary<string, string> desired, CancellationToken ct, V1Pod? pod = null)
     {
-        var pod = await kubernetesClient.GetAsync<V1Pod>(podName, ns, ct);
+        pod ??= await kubernetesClient.GetAsync<V1Pod>(podName, ns, ct);
         if (pod == null) return;
 
         var current = pod.Metadata.Labels ?? new Dictionary<string, string>();
@@ -95,12 +109,33 @@ public class AgPodManager(
             [ReadOnlyTargetLabel] = readOnlyTarget ?? readIntentReady ? "true" : "false",
         }, ct);
 
+    public async Task SetRoutingAsync(string podName, string ns, string agName, string role, bool readable, bool readIntentReady,
+        string listenerReady, CancellationToken ct = default)
+    {
+        try
+        {
+            await kubernetesClient.PatchPodLabelsAsync(podName, ns, new Dictionary<string, string>
+            {
+                ["mssql-operator.evariops.com/ag-role"] = role,
+                ["mssql-operator.evariops.com/ag"] = agName,
+                ["mssql-operator.evariops.com/readable"] = readable ? "true" : "false",
+                ["mssql-operator.evariops.com/read-intent-ready"] = readIntentReady ? "true" : "false",
+                ["mssql-operator.evariops.com/listener-ready"] = listenerReady,
+                [ReadOnlyTargetLabel] = readIntentReady ? "true" : "false",
+            }, ct);
+        }
+        catch (k8s.Autorest.HttpOperationException ex) when (ex.Response.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            logger.LogDebug("Pod {Pod} does not exist: no routing label to set", podName);
+        }
+    }
+
     /// <summary>The read-only listener selects the pods carrying it: read-intent-ready
     /// secondaries, or the primary when none is and the listener falls back to it.</summary>
     public const string ReadOnlyTargetLabel = "mssql-operator.evariops.com/read-only-target";
 
     public Task SetReplicaLabelsAsync(string podName, string ns, string agName, string role, string syncState, bool failoverReady,
-        bool readable, bool readIntentReady, string listenerReady, CancellationToken ct = default, bool? readOnlyTarget = null)
+        bool readable, bool readIntentReady, string listenerReady, CancellationToken ct = default, bool? readOnlyTarget = null, V1Pod? pod = null)
         => ApplyLabelsAsync(podName, ns, new Dictionary<string, string>
         {
             [ReadOnlyTargetLabel] = readOnlyTarget ?? readIntentReady ? "true" : "false",
@@ -111,7 +146,7 @@ public class AgPodManager(
             ["mssql-operator.evariops.com/readable"] = readable ? "true" : "false",
             ["mssql-operator.evariops.com/read-intent-ready"] = readIntentReady ? "true" : "false",
             ["mssql-operator.evariops.com/listener-ready"] = listenerReady,
-        }, ct);
+        }, ct, pod);
 
     public async Task<bool> IsPodReadyAsync(string podName, string ns, CancellationToken ct = default)
     {
