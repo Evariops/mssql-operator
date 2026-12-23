@@ -100,7 +100,7 @@ public class ObservabilityTests
             {"metadata":{"name":"ag","managedFields":[{"time":"2026-10-28T08:00:00Z"},{"time":"2026-10-28T08:00:20Z"}]}}
             """).RootElement;
         var watcher = new ResourceWatcher("SqlAvailabilityGroup", NullLogger.Instance,
-            _ => Task.FromResult("""{"items":[],"metadata":{"resourceVersion":"1"}}"""),
+            _ => Task.FromResult(ResourceList.Parse("""{"items":[],"metadata":{"resourceVersion":"1"}}""")),
             (_, _, onEvent, _) =>
             {
                 onEvent("MODIFIED", element);
@@ -156,7 +156,7 @@ public class ResourceGoneTests
         var reconcile = typeof(EntityRuntime<SqlAvailabilityGroup>)
             .GetMethod("ReconcileKey", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
 
-        Assert.True(await (Task<bool>)reconcile.Invoke(runtime, ["prod/orders", CancellationToken.None])!);
+        Assert.True(await (Task<bool>)reconcile.Invoke(runtime, ["prod/orders", false, CancellationToken.None])!);
 
         Assert.Equal([("SqlAvailabilityGroup", "prod", "orders")], gone.Forgotten);
         Assert.Empty(plans.Get(key));

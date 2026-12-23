@@ -63,6 +63,9 @@ public static class OperatorServiceCollectionExtensions
         // runtimes (started by ReconcilerHostedService), routing child events back to parents.
         services.AddSingleton<OwnedResourceWatcher>();
 
+        // What those watches hold, for the services and controllers that would ask the API server again.
+        services.AddSingleton<IResourceCache, ResourceCache>();
+
         services.AddHostedService<ReconcilerHostedService>();
         return services;
     }

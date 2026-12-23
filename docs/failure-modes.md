@@ -295,7 +295,7 @@ No other component promotes a replica, so nothing fails over while the operator 
 
 ### Repeated operator restarts
 
-Each restart elects a new leader that re-reads the whole state, and no action is taken from cached data. Five deletions of the leader, 20 seconds apart, under load, caused no failover and no failed write.
+Each restart elects a new leader that re-reads the whole state, and its first pass on each resource starts from the API server. Five deletions of the leader, 20 seconds apart, under load, caused no failover and no failed write.
 
 ### Operator cut off from the API server
 

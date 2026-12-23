@@ -1,4 +1,5 @@
 using MsSqlOperator.Entities.Common;
+using MsSqlOperator.Operator.Abstractions;
 
 namespace MsSqlOperator.Entities.V1Alpha1;
 
@@ -9,7 +10,7 @@ namespace MsSqlOperator.Entities.V1Alpha1;
 /// served live by the aggregated APIService (<c>tdedatabasestates</c>); rotation/backup occurrences are
 /// Events; counts are metrics; backup evidence is the immutable Secret/S3 objects themselves.
 /// </summary>
-public class SqlTdeCertificateStatus
+public class SqlTdeCertificateStatus : IHasConditions
 {
     public string Phase { get; set; } = Phases.Pending;
     public long ObservedGeneration { get; set; }

@@ -1,8 +1,9 @@
 using MsSqlOperator.Entities.Common;
+using MsSqlOperator.Operator.Abstractions;
 
 namespace MsSqlOperator.Entities.V1Alpha1;
 
-public class SqlAvailabilityGroupStatus
+public class SqlAvailabilityGroupStatus : IHasConditions
 {
     public string Phase { get; set; } = Phases.Pending;
     public long ObservedGeneration { get; set; }

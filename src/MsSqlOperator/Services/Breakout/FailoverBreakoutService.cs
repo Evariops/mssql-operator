@@ -172,15 +172,9 @@ public class FailoverBreakoutService(
     /// <summary>The watch of the SQL pods of one selector, feeding the tracker.</summary>
     private Task WatchPods(string selector, CancellationToken ct)
     {
-        var raw = rawClient!;
         var kind = $"Pod ({selector})";
-        var watcher = new MsSqlOperator.Operator.Runtime.ResourceWatcher(kind, logger,
-            c => MsSqlOperator.Operator.Runtime.ListPager.CollectAsync(async (next, t) => await raw.CoreV1.ListPodForAllNamespacesAsync(
-                labelSelector: selector, continueParameter: next, limit: MsSqlOperator.Operator.Runtime.ListPager.PageSize, cancellationToken: t)
-                .ConfigureAwait(false), c),
-            (rv, onAct, emit, c) => MsSqlOperator.Operator.Runtime.K8sWatchSession.RunAsync(
-                raw.CoreV1.WatchListPodForAllNamespacesAsync(labelSelector: selector, allowWatchBookmarks: true, timeoutSeconds: 300,
-                    resourceVersion: rv, cancellationToken: c), kind, logger, onAct, emit, c),
+        var pods = new MsSqlOperator.Operator.Runtime.ResourceStream(rawClient!, kind, "api/v1/pods", logger, labelSelector: selector);
+        var watcher = new MsSqlOperator.Operator.Runtime.ResourceWatcher(kind, logger, pods.ListAsync, pods.WatchAsync,
             items => _tracker!.Relist(selector, items),
             (type, obj) => _tracker!.Update(selector, type, obj),
             timeProvider);

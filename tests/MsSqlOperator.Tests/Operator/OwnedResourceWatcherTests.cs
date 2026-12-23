@@ -148,6 +148,51 @@ public class OwnedResourceWatcherTests
         Assert.Equal(["prod/sql1"], runtime.EnqueueCalls);
     }
 
+    private static JsonElement Service(string resourceVersion)
+        => Json("{\"metadata\":{\"name\":\"sql1\",\"namespace\":\"prod\",\"uid\":\"u1\",\"resourceVersion\":\"" + resourceVersion +
+                "\",\"ownerReferences\":[{\"kind\":\"SqlInstance\",\"name\":\"sql1\",\"controller\":true}]}}");
+
+    [Fact]
+    public void Route_AServiceChangedByHand_ReconcilesItsOwner()
+    {
+        // No generation: its signature used to depend on its UID alone, and a selector changed by hand
+        // waited for the next periodic pass.
+        var (watcher, runtime) = Build();
+        watcher.Seed("Service", [Service("10")]);
+
+        watcher.Route("Service", "MODIFIED", Service("10")); // replayed: nothing new
+        Assert.Empty(runtime.EnqueueCalls);
+        watcher.Route("Service", "MODIFIED", Service("11"));
+
+        Assert.Equal(["prod/sql1"], runtime.EnqueueCalls);
+    }
+
+    [Fact]
+    public void Seed_AServiceChangedWhileTheWatchWasDown_ReconcilesItsOwner()
+    {
+        var (watcher, runtime) = Build();
+        watcher.Seed("Service", [Service("10")]);
+
+        watcher.Seed("Service", [Service("10")]);
+        Assert.Empty(runtime.EnqueueCalls);
+        watcher.Seed("Service", [Service("11")]);
+
+        Assert.Equal(["prod/sql1"], runtime.EnqueueCalls);
+    }
+
+    [Fact]
+    public void Seed_AChildThatDisappearedWhileTheWatchWasDown_ReconcilesItsOwner()
+    {
+        var (watcher, runtime) = Build();
+        watcher.Seed("Service", []);
+        watcher.Seed("Service", [Service("10")]); // discovered by a later relist
+        runtime.EnqueueCalls.Clear();
+
+        watcher.Seed("Service", []);
+
+        Assert.Equal(["prod/sql1"], runtime.EnqueueCalls);
+    }
+
     [Fact]
     public void Route_DoesNotEnqueue_WhenParentKindNotManaged()
     {
@@ -215,11 +260,11 @@ public class SqlPodRoutingTests
     public void Signature_MovesWithReadinessAndDeletion_NotWithAnythingElse()
     {
         const string label = "mssql-operator.evariops.com/ag";
-        var ready = MsSqlOperator.Operator.Runtime.OwnedResourceWatcher.SignatureOf(Pod(label, "sales", "True"));
+        var ready = MsSqlOperator.Operator.Runtime.OwnedResourceWatcher.SignatureOf(Pod(label, "sales", "True"), pod: true);
 
-        Assert.Equal(ready, MsSqlOperator.Operator.Runtime.OwnedResourceWatcher.SignatureOf(Pod(label, "sales", "True")));
-        Assert.NotEqual(ready, MsSqlOperator.Operator.Runtime.OwnedResourceWatcher.SignatureOf(Pod(label, "sales", "False")));
-        Assert.NotEqual(ready, MsSqlOperator.Operator.Runtime.OwnedResourceWatcher.SignatureOf(Pod(label, "sales", "True", "2026-10-28T08:00:00Z")));
+        Assert.Equal(ready, MsSqlOperator.Operator.Runtime.OwnedResourceWatcher.SignatureOf(Pod(label, "sales", "True"), pod: true));
+        Assert.NotEqual(ready, MsSqlOperator.Operator.Runtime.OwnedResourceWatcher.SignatureOf(Pod(label, "sales", "False"), pod: true));
+        Assert.NotEqual(ready, MsSqlOperator.Operator.Runtime.OwnedResourceWatcher.SignatureOf(Pod(label, "sales", "True", "2026-10-28T08:00:00Z"), pod: true));
     }
 
     [Fact]

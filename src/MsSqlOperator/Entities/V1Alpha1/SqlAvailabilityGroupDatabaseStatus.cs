@@ -1,8 +1,9 @@
 using MsSqlOperator.Entities.Common;
+using MsSqlOperator.Operator.Abstractions;
 
 namespace MsSqlOperator.Entities.V1Alpha1;
 
-public class SqlAvailabilityGroupDatabaseStatus
+public class SqlAvailabilityGroupDatabaseStatus : IHasConditions
 {
     /// <summary>Pending | WaitingForAg | Adding | Seeding | Synchronized | Synchronizing
     /// | Suspended | NotSynchronizing | Removing | Failed.</summary>

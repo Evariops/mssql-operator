@@ -18,13 +18,10 @@ public sealed class FrontProxyConfigWatcher(IKubernetes client, FrontProxyAuthen
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var watcher = new ResourceWatcher("ConfigMap (front-proxy)", logger,
-            async ct => KubernetesJson.Serialize(await client.CoreV1.ListNamespacedConfigMapAsync(Namespace,
-                fieldSelector: $"metadata.name={Name}", cancellationToken: ct).ConfigureAwait(false)),
-            (rv, onActivity, onEvent, ct) => K8sWatchSession.RunAsync(
-                client.CoreV1.WatchListNamespacedConfigMapAsync(Namespace, fieldSelector: $"metadata.name={Name}",
-                    allowWatchBookmarks: true, timeoutSeconds: 300, resourceVersion: rv, cancellationToken: ct),
-                "ConfigMap (front-proxy)", logger, onActivity, onEvent, ct),
+        // Its change is all that matters here: the authenticator reads the content.
+        var configMap = new ResourceStream(client, "ConfigMap (front-proxy)", $"api/v1/namespaces/{Namespace}/configmaps", logger,
+            fieldSelector: $"metadata.name={Name}", metadataOnly: true);
+        var watcher = new ResourceWatcher("ConfigMap (front-proxy)", logger, configMap.ListAsync, configMap.WatchAsync,
             _ => authenticator.Invalidate(),
             (_, _) =>
             {

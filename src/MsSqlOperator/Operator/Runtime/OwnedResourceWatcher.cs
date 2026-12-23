@@ -17,10 +17,11 @@ namespace MsSqlOperator.Operator.Runtime;
 /// re-enqueues the owning CR for reconciliation — so drift (e.g. <c>kubectl delete statefulset</c>)
 /// is repaired in seconds instead of waiting for the periodic resync. One watch per child type
 /// (not per parent runtime) avoids duplicate watches on types owned by both SqlInstance and
-/// SqlAvailabilityGroup. Secrets are watched only when labelled with their owner, and only
-/// their metadata is kept — decision 2 kept them out so that no Secret data sits in the cache.
+/// SqlAvailabilityGroup. Of every child but the pods only the metadata is asked for and kept:
+/// nothing else is read, and no Secret data reaches this process. That metadata is also the cache of
+/// the children (<see cref="IResourceCache.TryGetChild"/>).
 /// </summary>
-public sealed class OwnedResourceWatcher(
+public sealed partial class OwnedResourceWatcher(
     IEnumerable<IEntityRuntime> runtimes,
     IKubernetes raw,
     OperatorMetrics metrics,
@@ -32,10 +33,30 @@ public sealed class OwnedResourceWatcher(
         runtimes.ToDictionary(r => r.EntityKind, StringComparer.Ordinal);
     private readonly TimeProvider _time = time ?? TimeProvider.System;
 
-    // Last-seen metadata.generation per child key, to ignore status-only churn (decision 3): a
-    // status update (e.g. StatefulSet.status.readyReplicas) never bumps generation, so it is not
-    // re-enqueued; a missing generation (e.g. ConfigMap has none) treats every change as real.
-    private readonly ConcurrentDictionary<string, long?> _lastGeneration = new();
+    private readonly record struct ChildKey(string? Namespace, string Name);
+
+    /// <summary>What is kept of a child.</summary>
+    /// <param name="Signature">What a change must move to count, see <see cref="SignatureOf"/>: a status
+    /// update (e.g. StatefulSet.status.readyReplicas) is not re-enqueued (decision 3). Null: every change
+    /// is real.</param>
+    /// <param name="Metadata">For <see cref="TryGetChild"/>; null for a pod.</param>
+    /// <param name="Parent">A DELETE observed only as an absence from a relist carries no ownerReference
+    /// anymore, so the mapping has to be remembered — and dropped once the child is gone, or it grows with
+    /// every child ever deleted.</param>
+    private sealed record Child(long? Signature, ChildMetadata? Metadata, (string ParentKind, string ParentKey)? Parent);
+
+    /// <summary>The children of one kind. Written by the watcher of the kind, read by the passes.</summary>
+    private sealed class ChildSet
+    {
+        public readonly ConcurrentDictionary<ChildKey, Child> Items = new();
+
+        /// <summary>The first relist has been consumed.</summary>
+        public bool Seeded;
+    }
+
+    private readonly ConcurrentDictionary<string, ChildSet> _children = new(StringComparer.Ordinal);
+
+    private ChildSet ChildrenOf(string childKind) => _children.GetOrAdd(childKind, _ => new ChildSet());
 
     private static readonly GroupVersionKind CiliumGvk = GroupVersionKind.Of<GenericCiliumNetworkPolicy>();
 
@@ -51,25 +72,22 @@ public sealed class OwnedResourceWatcher(
         var watchers = BuildChildKinds()
             .Select(c => (c.Kind, Watcher: new ResourceWatcher(
                 $"{c.Kind} (owned)", logger,
-                c.ListJson,
-                c.WatchSession,
+                c.Stream.ListAsync,
+                c.Stream.WatchAsync,
                 items => Seed(c.Kind, items),
                 (type, obj) => Route(c.Kind, type, obj),
-                _time,
+                _time, WatchTimeoutSeconds,
                 stopIfResourceAbsent: true)))
             .ToList();
         // The nodes, for the signals of a coming stop (cordon, disruption taints, shutdown).
         // Only the facts that can announce a stop are kept, and a node change reconciles the owners of
         // the SQL pods it runs — nothing else.
         if (signals is not null)
+        {
+            var nodes = new ResourceStream(raw, NodeKind, "api/v1/nodes", logger, watchTimeoutSeconds: WatchTimeoutSeconds);
             watchers.Add((NodeKind, new ResourceWatcher($"{NodeKind} (maintenance)", logger,
-                c => ListPager.CollectAsync(async (next, t) => await raw.CoreV1.ListNodeAsync(
-                    continueParameter: next, limit: ListPager.PageSize, cancellationToken: t).ConfigureAwait(false), c),
-                (rv, onAct, emit, c) => K8sWatchSession.RunAsync(
-                    raw.CoreV1.WatchListNodeAsync(allowWatchBookmarks: true, timeoutSeconds: 300,
-                        resourceVersion: rv, onError: WatchError(NodeKind), cancellationToken: c),
-                    NodeKind, logger, onAct, emit, c),
-                SeedNodes, RouteNode, _time, stopIfForbidden: true)));
+                nodes.ListAsync, nodes.WatchAsync, SeedNodes, RouteNode, _time, WatchTimeoutSeconds, stopIfForbidden: true)));
+        }
         _watchers = watchers;
 
         // Feed the zombie gauge: seconds since each child watch last saw activity.
@@ -115,83 +133,49 @@ public sealed class OwnedResourceWatcher(
             || (now - w.Watcher.LastActivity).TotalSeconds <= 2.0 * w.Watcher.WatchTimeoutSeconds);
     }
 
-    private List<ChildKind> BuildChildKinds()
+    /// <summary>See <see cref="IResourceCache.TryGetChild"/>.</summary>
+    public bool TryGetChild(string kind, string @namespace, string name, out ChildMetadata? child)
     {
-        const string selector = OperatorLabels.ManagedBySelector;
-        const int timeout = 300;
+        child = null;
+        var watched = kind switch
+        {
+            "Secret" => LabelledSecret,
+            "PersistentVolumeClaim" => LabelledPvc,
+            _ => kind,
+        };
+        if (_watchers?.FirstOrDefault(w => w.Kind == watched).Watcher is not { IsCurrent: true })
+            return false;
+        if (ChildrenOf(watched).Items.TryGetValue(new ChildKey(@namespace, name), out var found))
+            child = found.Metadata;
+        return true;
+    }
+
+    private const int WatchTimeoutSeconds = 300;
+
+    private IReadOnlyList<(string Kind, ResourceStream Stream)> BuildChildKinds()
+    {
+        (string, ResourceStream) Child(string kind, string path, string labelSelector, bool metadataOnly = true)
+            => (kind, new ResourceStream(raw, kind, path, logger, labelSelector,
+                metadataOnly: metadataOnly, watchTimeoutSeconds: WatchTimeoutSeconds));
 
         return
         [
-            new("StatefulSet",
-                c => ListPager.CollectAsync(async (next, t) => await raw.AppsV1.ListStatefulSetForAllNamespacesAsync(
-                    labelSelector: selector, continueParameter: next, limit: ListPager.PageSize, cancellationToken: t).ConfigureAwait(false), c),
-                (rv, onAct, emit, c) => K8sWatchSession.RunAsync(
-                    raw.AppsV1.WatchListStatefulSetForAllNamespacesAsync(
-                        labelSelector: selector, allowWatchBookmarks: true, timeoutSeconds: timeout,
-                        resourceVersion: rv, onError: WatchError("StatefulSet"), cancellationToken: c),
-                    "StatefulSet", logger, onAct, emit, c)),
-            new("Service",
-                c => ListPager.CollectAsync(async (next, t) => await raw.CoreV1.ListServiceForAllNamespacesAsync(
-                    labelSelector: selector, continueParameter: next, limit: ListPager.PageSize, cancellationToken: t).ConfigureAwait(false), c),
-                (rv, onAct, emit, c) => K8sWatchSession.RunAsync(
-                    raw.CoreV1.WatchListServiceForAllNamespacesAsync(
-                        labelSelector: selector, allowWatchBookmarks: true, timeoutSeconds: timeout,
-                        resourceVersion: rv, onError: WatchError("Service"), cancellationToken: c),
-                    "Service", logger, onAct, emit, c)),
-            new("ConfigMap",
-                c => ListPager.CollectAsync(async (next, t) => await raw.CoreV1.ListConfigMapForAllNamespacesAsync(
-                    labelSelector: selector, continueParameter: next, limit: ListPager.PageSize, cancellationToken: t).ConfigureAwait(false), c),
-                (rv, onAct, emit, c) => K8sWatchSession.RunAsync(
-                    raw.CoreV1.WatchListConfigMapForAllNamespacesAsync(
-                        labelSelector: selector, allowWatchBookmarks: true, timeoutSeconds: timeout,
-                        resourceVersion: rv, onError: WatchError("ConfigMap"), cancellationToken: c),
-                    "ConfigMap", logger, onAct, emit, c)),
-            new("PodDisruptionBudget",
-                c => ListPager.CollectAsync(async (next, t) => await raw.PolicyV1.ListPodDisruptionBudgetForAllNamespacesAsync(
-                    labelSelector: selector, continueParameter: next, limit: ListPager.PageSize, cancellationToken: t).ConfigureAwait(false), c),
-                (rv, onAct, emit, c) => K8sWatchSession.RunAsync(
-                    raw.PolicyV1.WatchListPodDisruptionBudgetForAllNamespacesAsync(
-                        labelSelector: selector, allowWatchBookmarks: true, timeoutSeconds: timeout,
-                        resourceVersion: rv, onError: WatchError("PodDisruptionBudget"), cancellationToken: c),
-                    "PodDisruptionBudget", logger, onAct, emit, c)),
-            // CiliumNetworkPolicy is a CRD: watched through the dynamic CustomObjects endpoint. It is
-            // optional — if Cilium is not installed the 404 disables just this watcher (stopIfResourceAbsent).
-            new("CiliumNetworkPolicy",
-                c => ListPager.CollectAsync((next, t) => raw.CustomObjects.ListClusterCustomObjectAsync(
-                    CiliumGvk.Group, CiliumGvk.Version, CiliumGvk.PluralName,
-                    labelSelector: selector, continueParameter: next, limit: ListPager.PageSize, cancellationToken: t), c),
-                (rv, onAct, emit, c) => K8sWatchSession.RunAsync(
-                    raw.CustomObjects.WatchListClusterCustomObjectAsync(
-                        CiliumGvk.Group, CiliumGvk.Version, CiliumGvk.PluralName,
-                        labelSelector: selector, allowWatchBookmarks: true, timeoutSeconds: timeout,
-                        resourceVersion: rv, onError: WatchError("CiliumNetworkPolicy"), cancellationToken: c),
-                    "CiliumNetworkPolicy", logger, onAct, emit, c)),
+            Child("StatefulSet", "apis/apps/v1/statefulsets", OperatorLabels.ManagedBySelector),
+            Child("Service", "api/v1/services", OperatorLabels.ManagedBySelector),
+            Child("ConfigMap", "api/v1/configmaps", OperatorLabels.ManagedBySelector),
+            Child("PodDisruptionBudget", "apis/policy/v1/poddisruptionbudgets", OperatorLabels.ManagedBySelector),
+            // Optional — if Cilium is not installed the 404 disables just this watcher (stopIfResourceAbsent).
+            Child("CiliumNetworkPolicy", $"apis/{CiliumGvk.Group}/{CiliumGvk.Version}/{CiliumGvk.PluralName}", OperatorLabels.ManagedBySelector),
             // The SQL pods — a recreation, a deletion, a change of readiness reconciles the
-            // owner at once instead of at its next periodic pass.
-            PodKind(PodOfInstance, OperatorLabels.Instance),
-            PodKind(PodOfAg, OperatorLabels.Ag),
+            // owner at once instead of at its next periodic pass. Selected by their identity label, not by
+            // managed-by: a pod whose template predates that label must not go unwatched.
+            Child(PodOfInstance, "api/v1/pods", OperatorLabels.Instance, metadataOnly: false),
+            Child(PodOfAg, "api/v1/pods", OperatorLabels.Ag, metadataOnly: false),
             // The children that carry no ownerReference by design — key-material Secrets
             // (they outlive their CR) and the PVCs of the StatefulSet controller — named by their
-            // owner-kind/owner-uid labels. The deletion of a key Secret is seen at once. Secrets are
-            // reduced to their metadata before anything else sees them: no Secret data is kept.
-            new(LabelledSecret,
-                c => ListPager.CollectAsync(async (next, t) => MetadataOnly(await raw.CoreV1.ListSecretForAllNamespacesAsync(
-                    labelSelector: OperatorLabels.OwnerKind, continueParameter: next, limit: ListPager.PageSize, cancellationToken: t)
-                    .ConfigureAwait(false)), c),
-                (rv, onAct, emit, c) => K8sWatchSession.RunAsync(
-                    MetadataOnly(raw.CoreV1.WatchListSecretForAllNamespacesAsync(
-                        labelSelector: OperatorLabels.OwnerKind, allowWatchBookmarks: true, timeoutSeconds: timeout,
-                        resourceVersion: rv, onError: WatchError(LabelledSecret), cancellationToken: c), c),
-                    LabelledSecret, logger, onAct, emit, c)),
-            new(LabelledPvc,
-                c => ListPager.CollectAsync(async (next, t) => await raw.CoreV1.ListPersistentVolumeClaimForAllNamespacesAsync(
-                    labelSelector: OperatorLabels.OwnerKind, continueParameter: next, limit: ListPager.PageSize, cancellationToken: t)
-                    .ConfigureAwait(false), c),
-                (rv, onAct, emit, c) => K8sWatchSession.RunAsync(
-                    raw.CoreV1.WatchListPersistentVolumeClaimForAllNamespacesAsync(
-                        labelSelector: OperatorLabels.OwnerKind, allowWatchBookmarks: true, timeoutSeconds: timeout,
-                        resourceVersion: rv, onError: WatchError(LabelledPvc), cancellationToken: c),
-                    LabelledPvc, logger, onAct, emit, c)),
+            // owner-kind/owner-uid labels. The deletion of a key Secret is seen at once.
+            Child(LabelledSecret, "api/v1/secrets", OperatorLabels.OwnerKind),
+            Child(LabelledPvc, "api/v1/persistentvolumeclaims", OperatorLabels.OwnerKind),
         ];
     }
 
@@ -233,52 +217,11 @@ public sealed class OwnedResourceWatcher(
     internal const string LabelledSecret = "Secret (labelled)";
     internal const string LabelledPvc = "PersistentVolumeClaim (labelled)";
 
-    /// <summary>The metadata of a Secret list, without data — nor the last-applied annotation, which
-    /// can hold it.</summary>
-    private static SecretMetadataList MetadataOnly(V1SecretList list)
-        => new(list.Metadata, list.Items.Select(s => MetadataOf(s.Metadata)).ToList());
-
-    private static async IAsyncEnumerable<(WatchEventType Type, SecretMetadata Item)> MetadataOnly(
-        IAsyncEnumerable<(WatchEventType Type, V1Secret Item)> events,
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
-    {
-        await foreach (var (type, secret) in events.WithCancellation(ct).ConfigureAwait(false))
-            yield return (type, MetadataOf(secret.Metadata));
-    }
-
-    private static SecretMetadata MetadataOf(V1ObjectMeta? metadata) => new(new V1ObjectMeta
-    {
-        Name = metadata?.Name,
-        NamespaceProperty = metadata?.NamespaceProperty,
-        Uid = metadata?.Uid,
-        ResourceVersion = metadata?.ResourceVersion,
-        Labels = metadata?.Labels,
-        DeletionTimestamp = metadata?.DeletionTimestamp,
-    });
-
-    /// <summary>A Secret as the watcher sees it: its metadata only.</summary>
-    private sealed record SecretMetadata(V1ObjectMeta Metadata);
-
-    private sealed record SecretMetadataList(V1ListMeta Metadata, List<SecretMetadata> Items);
-
     private const string PodOfInstance = "Pod (instance)";
     private const string PodOfAg = "Pod (ag)";
 
-    private ChildKind PodKind(string kind, string label)
-        => new(kind,
-            c => ListPager.CollectAsync(async (next, t) => await raw.CoreV1.ListPodForAllNamespacesAsync(
-                labelSelector: label, continueParameter: next, limit: ListPager.PageSize, cancellationToken: t).ConfigureAwait(false), c),
-            (rv, onAct, emit, c) => K8sWatchSession.RunAsync(
-                raw.CoreV1.WatchListPodForAllNamespacesAsync(
-                    labelSelector: label, allowWatchBookmarks: true, timeoutSeconds: 300,
-                    resourceVersion: rv, onError: WatchError(kind), cancellationToken: c),
-                kind, logger, onAct, emit, c));
-
-    private Action<Exception> WatchError(string childKind)
-        => e => logger.LogDebug(e, "{ChildKind} (owned) watch stream error", childKind);
-
     /// <summary>
-    /// Seeds the generation map from a relist.
+    /// Seeds the known children from a relist.
     ///
     /// The first relist (startup) only seeds: the parent runtimes reconcile every CR on their own
     /// startup relist anyway, so enqueuing here would just cause a storm.
@@ -291,32 +234,28 @@ public sealed class OwnedResourceWatcher(
     /// </summary>
     internal void Seed(string childKind, IReadOnlyList<JsonElement> items)
     {
-        var seen = new HashSet<string>();
-        var firstSeed = _seeded.TryAdd(childKind, 0);
+        var children = ChildrenOf(childKind);
+        var firstSeed = !children.Seeded;
+        children.Seeded = true;
+        var seen = new HashSet<ChildKey>();
 
         foreach (var item in items)
         {
-            if (!TryChildKey(childKind, item, out var key))
+            if (!TryChildKey(item, out var key))
                 continue;
 
             seen.Add(key);
-            var generation = SignatureOf(item, IsPod(childKind));
-
+            children.Items.TryGetValue(key, out var previous);
             // Remember the parent of EVERY child seen in EVERY relist, not just the
             // first one. A child discovered on a later relist (created while the watch was down) used
             // to take the Enqueue branch only — nothing wrote its mapping — so if it then disappeared
             // during a SUBSEQUENT outage, the deletion had no parent to route to and the drift went
             // unrepaired, which is precisely the hole this watch set out to close.
-            if (ParentOf(childKind, item) is { } mapping)
-                _parentOf[key] = mapping;
+            var child = children.Items[key] = Read(childKind, item, previous);
 
-            if (!firstSeed && (!_lastGeneration.TryGetValue(key, out var previous) || previous != generation))
-            {
-                // Created or modified while we were not watching.
+            // Created or modified while we were not watching.
+            if (!firstSeed && (previous is null || previous.Signature != child.Signature))
                 Enqueue(childKind, item);
-            }
-
-            _lastGeneration[key] = generation;
         }
 
         if (signals is not null && childKind is PodOfInstance or PodOfAg)
@@ -333,29 +272,46 @@ public sealed class OwnedResourceWatcher(
             return;
 
         // Children that disappeared while the watch was down: the parent must repair the drift.
-        foreach (var key in _lastGeneration.Keys
-                     .Where(k => k.StartsWith(childKind + "/", StringComparison.Ordinal) && !seen.Contains(k))
-                     .ToList())
+        foreach (var key in children.Items.Keys.Where(k => !seen.Contains(k)).ToList())
         {
-            _lastGeneration.TryRemove(key, out _);
-            if (_parentOf.TryRemove(key, out var parent))
+            if (children.Items.TryRemove(key, out var gone) && gone.Parent is { } parent)
             {
                 EnqueueParent(parent.ParentKind, parent.ParentKey, childKind);
                 logger.LogWarning(
-                    "Owned {ChildKind} {Key} disappeared while the watch was down; reconciling its parent {ParentKind} {ParentKey}",
-                    childKind, key, parent.ParentKind, parent.ParentKey);
+                    "Owned {ChildKind} {Namespace}/{Name} disappeared while the watch was down; reconciling its parent {ParentKind} {ParentKey}",
+                    childKind, key.Namespace, key.Name, parent.ParentKind, parent.ParentKey);
             }
         }
     }
 
-    /// <summary>Child kinds whose first relist has already been consumed. Concurrent:
-    /// the five child watchers seed it from their own tasks at startup.</summary>
-    private readonly ConcurrentDictionary<string, byte> _seeded = new();
+    private Child Read(string childKind, JsonElement item, Child? previous)
+        => new(SignatureOf(item, IsPod(childKind)), IsPod(childKind) ? null : MetadataOf(item), ParentOf(childKind, item) ?? previous?.Parent);
 
-    /// <summary>Parent of each known child: a DELETE observed only as an absence from a
-    /// relist carries no ownerReference anymore, so the mapping has to be remembered — and dropped
-    /// once the child is gone, or it grows with every child ever deleted.</summary>
-    private readonly ConcurrentDictionary<string, (string ParentKind, string ParentKey)> _parentOf = new();
+    /// <summary>The annotation kubectl keeps the whole applied object in, data of a Secret included.</summary>
+    private const string LastApplied = "kubectl.kubernetes.io/last-applied-configuration";
+
+    private static ChildMetadata MetadataOf(JsonElement item)
+    {
+        var meta = item.GetProperty("metadata");
+        return new ChildMetadata(
+            Text(meta, "uid"),
+            Text(meta, "resourceVersion"),
+            GenerationOf(meta),
+            Map(meta, "labels"),
+            Map(meta, "annotations"),
+            Deleting: Text(meta, "deletionTimestamp") is not null);
+
+        static IReadOnlyDictionary<string, string> Map(JsonElement meta, string name)
+            => meta.TryGetProperty(name, out var map) && map.ValueKind == JsonValueKind.Object
+                ? map.EnumerateObject().Where(p => p.Name != LastApplied).ToDictionary(p => p.Name, p => p.Value.GetString() ?? "")
+                : System.Collections.ObjectModel.ReadOnlyDictionary<string, string>.Empty;
+    }
+
+    private static string? Text(JsonElement obj, string name)
+        => obj.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static long? GenerationOf(JsonElement meta)
+        => meta.TryGetProperty("generation", out var g) && g.ValueKind == JsonValueKind.Number ? g.GetInt64() : null;
 
     private void EnqueueParent(string parentKind, string parentKey, string childKind)
     {
@@ -367,8 +323,9 @@ public sealed class OwnedResourceWatcher(
 
     internal void Route(string childKind, string eventType, JsonElement obj)
     {
-        if (!TryChildKey(childKind, obj, out var childKey))
+        if (!TryChildKey(obj, out var childKey))
             return;
+        var children = ChildrenOf(childKind).Items;
 
         if (signals is not null && childKind is PodOfInstance or PodOfAg)
         {
@@ -385,31 +342,29 @@ public sealed class OwnedResourceWatcher(
                 && deletedMeta.TryGetProperty("labels", out var deletedLabels)
                 && deletedLabels.TryGetProperty(OperatorLabels.OwnerUid, out var ownerUid) && ownerUid.GetString() is { Length: > 0 } uid)
                 InfrastructureDue.Mark(uid);
-            _lastGeneration.TryRemove(childKey, out _);
-            Enqueue(childKind, obj, rememberParent: false);
-            _parentOf.TryRemove(childKey, out _);
+            children.TryRemove(childKey, out _);
+            Enqueue(childKind, obj);
             return;
         }
 
         // ADDED/MODIFIED: enqueue only on a real spec/metadata change (decision 3). A child created
         // after the seed (key unknown) enqueues once; an unchanged generation is status-only churn.
-        var generation = SignatureOf(obj, IsPod(childKind));
-        var known = _lastGeneration.TryGetValue(childKey, out var previous);
-        _lastGeneration[childKey] = generation;
-        if (known && generation is not null && previous == generation)
+        children.TryGetValue(childKey, out var previous);
+        var child = children[childKey] = Read(childKind, obj, previous);
+        if (child.Signature is not null && previous?.Signature == child.Signature)
             return;
 
         Enqueue(childKind, obj);
     }
 
-    private void Enqueue(string childKind, JsonElement obj, bool rememberParent = true)
+    private void Enqueue(string childKind, JsonElement obj)
     {
         var mapping = ParentOf(childKind, obj);
         if (mapping is null && childKind is LabelledSecret or LabelledPvc)
         {
             // The owner is gone, or not yet seen by its runtime (a key Secret outlives its CR by
             // design): nothing to reconcile.
-            logger.LogDebug("{ChildKind} change with no known owner; ignored", childKind);
+            LogNoOwner(childKind);
             return;
         }
         if (mapping is null)
@@ -422,18 +377,19 @@ public sealed class OwnedResourceWatcher(
 
         var (parentKind, parentKey) = mapping.Value;
 
-        // Remember the mapping: once the child is gone, its ownerReference is gone with it, and a
-        // deletion noticed only through a relist diff would have nothing left to route.
-        if (rememberParent && TryChildKey(childKind, obj, out var childKey))
-            _parentOf[childKey] = (parentKind, parentKey);
-
         if (!_runtimesByKind.TryGetValue(parentKind, out var runtime))
             return; // owned by a kind this operator does not run; ignore
 
         runtime.Enqueue(parentKey);
         metrics.RecordOwnedWatchEnqueue(childKind, parentKind);
-        logger.LogDebug("Owned {ChildKind} change → reconcile {ParentKind} {ParentKey}", childKind, parentKind, parentKey);
+        LogChange(childKind, parentKind, parentKey);
     }
+
+    [LoggerMessage(LogLevel.Debug, "Owned {ChildKind} change → reconcile {ParentKind} {ParentKey}")]
+    private partial void LogChange(string childKind, string parentKind, string parentKey);
+
+    [LoggerMessage(LogLevel.Debug, "{ChildKind} change with no known owner; ignored")]
+    private partial void LogNoOwner(string childKind);
 
     /// <summary>The parent of a child labelled with its owner's kind and UID (key Secrets,
     /// PVCs) is the resource of that UID the owner kind's runtime knows; the others are mapped from
@@ -492,60 +448,65 @@ public sealed class OwnedResourceWatcher(
         return null;
     }
 
-    private static bool TryChildKey(string childKind, JsonElement obj, out string key)
+    private static bool TryChildKey(JsonElement obj, out ChildKey key)
     {
-        key = string.Empty;
-        if (!obj.TryGetProperty("metadata", out var meta))
+        key = default;
+        if (!obj.TryGetProperty("metadata", out var meta) || Text(meta, "name") is not { Length: > 0 } name)
             return false;
-        var name = meta.TryGetProperty("name", out var n) ? n.GetString() : null;
-        if (string.IsNullOrEmpty(name))
-            return false;
-        var ns = meta.TryGetProperty("namespace", out var nsEl) ? nsEl.GetString() : null;
-        key = $"{childKind}/{ns}/{name}";
+        key = new ChildKey(Text(meta, "namespace"), name);
         return true;
     }
 
     private static bool IsPod(string childKind) => childKind is PodOfInstance or PodOfAg;
 
-    /// <summary>What a change must move to count: the generation of an object that has one; for a pod,
-    /// a stable hash of its uid, generation, phase, readiness, deletion and node — and, of
+    /// <summary>What a change must move to count: the generation of an object that has one, else the
+    /// resourceVersion; for a pod, a hash of its uid, generation, phase, readiness, deletion and node — and, of
     /// what announces its stop: the DisruptionTarget condition and the disruption-requested-at
     /// annotation. A pod has a generation too since Kubernetes 1.33 (pod generation, 1 for a pod whose
     /// spec never changed): reading it alone hid every readiness change, deletion and signal of a SQL
-    /// pod from its owner until the next periodic pass (found on a test cluster, Kubernetes 1.37).</summary>
+    /// pod from its owner until the next periodic pass (found on a test cluster, Kubernetes 1.37).
+    /// <para>The hashes are only compared within this process: they need not be stable, nor resist
+    /// anyone.</para></summary>
     internal static long? SignatureOf(JsonElement obj, bool pod = false)
     {
         if (!obj.TryGetProperty("metadata", out var m))
             return null;
-        var generation = m.TryGetProperty("generation", out var g) && g.ValueKind == JsonValueKind.Number ? g.GetInt64() : (long?)null;
-        if (!pod && generation is not null)
-            return generation;
-        if (!obj.TryGetProperty("status", out var status))
-            return null;
-        var uid = m.TryGetProperty("uid", out var u) ? u.GetString() : null;
-        var deleting = m.TryGetProperty("deletionTimestamp", out var d) ? d.GetString() : null;
-        var phase = status.TryGetProperty("phase", out var ph) ? ph.GetString() : null;
-        var node = obj.TryGetProperty("spec", out var spec) && spec.TryGetProperty("nodeName", out var nn) ? nn.GetString() : null;
-        var ready = status.TryGetProperty("conditions", out var conditions) && conditions.ValueKind == JsonValueKind.Array
-            ? conditions.EnumerateArray().Where(c => c.TryGetProperty("type", out var t) && t.GetString() == "Ready")
-                .Select(c => c.TryGetProperty("status", out var st) ? st.GetString() : null).FirstOrDefault()
-            : null;
-        var disruption = status.TryGetProperty("conditions", out var conds) && conds.ValueKind == JsonValueKind.Array
-            ? conds.EnumerateArray().Where(c => c.TryGetProperty("type", out var t) && t.GetString() == "DisruptionTarget")
-                .Select(c => $"{(c.TryGetProperty("status", out var st) ? st.GetString() : null)}:{(c.TryGetProperty("reason", out var r) ? r.GetString() : null)}")
-                .FirstOrDefault()
-            : null;
+        if (!pod)
+            return GenerationOf(m) ?? (Text(m, "resourceVersion") is { } version ? Hash64(version) : null);
+
+        string? phase = null, ready = null, disruption = null, disruptionReason = null;
+        if (obj.TryGetProperty("status", out var status))
+        {
+            phase = Text(status, "phase");
+            if (status.TryGetProperty("conditions", out var conditions) && conditions.ValueKind == JsonValueKind.Array)
+                foreach (var condition in conditions.EnumerateArray())
+                {
+                    if (!condition.TryGetProperty("type", out var type))
+                        continue;
+                    if (type.ValueEquals("Ready"u8))
+                        ready = Text(condition, "status");
+                    else if (type.ValueEquals("DisruptionTarget"u8))
+                        (disruption, disruptionReason) = (Text(condition, "status"), Text(condition, "reason"));
+                }
+        }
+        var node = obj.TryGetProperty("spec", out var spec) ? Text(spec, "nodeName") : null;
         var requested = m.TryGetProperty("annotations", out var a) && a.ValueKind == JsonValueKind.Object
-                        && a.TryGetProperty(MsSqlOperator.Services.Maintenance.MaintenanceSignals.RequestedAtAnnotation, out var at)
-            ? at.GetString()
+            ? Text(a, MsSqlOperator.Services.Maintenance.MaintenanceSignals.RequestedAtAnnotation)
             : null;
-        var signature = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-            $"{uid}|{generation}|{phase}|{ready}|{deleting}|{node}|{disruption}|{requested}"));
-        return BitConverter.ToInt64(signature, 0);
+        return Hash64(Text(m, "uid"), GenerationOf(m)?.ToString(System.Globalization.CultureInfo.InvariantCulture), phase, ready,
+            Text(m, "deletionTimestamp"), node, disruption, disruptionReason, requested);
     }
 
-    private sealed record ChildKind(
-        string Kind,
-        Func<CancellationToken, Task<string>> ListJson,
-        Func<string?, Action, Action<string, JsonElement>, CancellationToken, Task<string?>> WatchSession);
+    /// <summary>FNV-1a: 64 bits, unlike <see cref="HashCode"/>, so that no change goes unseen.</summary>
+    private static long Hash64(params ReadOnlySpan<string?> values)
+    {
+        var hash = 14695981039346656037UL;
+        foreach (var value in values)
+        {
+            foreach (var c in value ?? "")
+                hash = unchecked((hash ^ c) * 1099511628211UL);
+            hash = unchecked((hash ^ '|') * 1099511628211UL);
+        }
+        return unchecked((long)hash);
+    }
 }

@@ -42,9 +42,17 @@ public abstract class CustomKubernetesEntity<TSpec> : CustomKubernetesEntity, IS
     public TSpec Spec { get; set; } = new();
 }
 
-public abstract class CustomKubernetesEntity<TSpec, TStatus> : CustomKubernetesEntity<TSpec>, IStatus<TStatus>
+public abstract class CustomKubernetesEntity<TSpec, TStatus> : CustomKubernetesEntity<TSpec>, IStatus<TStatus>, IConditionedEntity
     where TSpec : new()
-    where TStatus : new()
+    where TStatus : IHasConditions, new()
 {
     public TStatus Status { get; set; } = new();
+
+    // Explicit, so that it is neither serialized nor part of the CRD.
+    List<Entities.Common.ConditionStatus>? IConditionedEntity.GetConditions(bool create)
+    {
+        if (!create)
+            return Status?.Conditions;
+        return (Status ??= new TStatus()).Conditions ??= [];
+    }
 }
