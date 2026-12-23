@@ -50,16 +50,15 @@ public sealed class KeyFingerprints(ControlRegistry registry, Operator.Registrat
         if (!Enabled(owner))
             return;
         const string check = "machine-key-recorded";
-        var subject = $"{owner.Metadata.NamespaceProperty}/{record}";
-        var state = $"{owner.Metadata.Uid}|{sha256}";
-        if (settled?.IsSettled(check, subject, state, CheckValidity) == true)
+        var subject = owner.Metadata.Uid ?? $"{owner.Metadata.NamespaceProperty}/{record}";
+        if (settled?.IsSettled(check, subject, sha256, CheckValidity) == true)
             return;
         try
         {
             var existing = await registry.EnsureAsync(owner, record, null, ct);
             if (existing.Spec.Keys?.MachineKeySha256 is null)
                 await registry.UpdateAsync(existing, spec => spec.Keys = new ControlKeys { MachineKeySha256 = sha256, RecordedAt = now }, ct);
-            settled?.Settle(check, subject, state);
+            settled?.Settle(check, subject, sha256);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {

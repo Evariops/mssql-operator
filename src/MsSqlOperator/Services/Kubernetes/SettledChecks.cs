@@ -22,7 +22,7 @@ public sealed class SettledChecks(TimeProvider? clock = null)
     public void Settle(string check, string subject, string state = "")
         => _settled[(check, subject)] = (state, _clock.GetUtcNow());
 
-    /// <summary>Forgets a resource that is gone.</summary>
+    /// <summary>Forgets a resource that is gone: its UID is the subject of all its checks.</summary>
     public void Forget(string subject)
     {
         foreach (var key in _settled.Keys.Where(k => k.Subject == subject))
