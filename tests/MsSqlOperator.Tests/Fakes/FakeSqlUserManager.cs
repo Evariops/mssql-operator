@@ -32,14 +32,31 @@ public sealed class FakeSqlUserManager : FakeBase, ISqlUserManager
     public Func<string, string, bool> DatabaseUserExists { get; set; } = (_, _) => false;
     public Func<string, string, List<string>> DatabaseRoleMemberships { get; set; } = (_, _) => [];
     public Func<string, List<string>> ServerRoleMemberships { get; set; } = _ => [];
+    public Func<string, List<string>> ServerPermissions { get; set; } = _ => [];
+    /// <summary>Schema permissions of a database user, <c>schema|PERMISSION</c>.</summary>
+    public Func<string, string, List<string>> SchemaPermissions { get; set; } = (_, _) => [];
+    /// <summary>The databases that cannot be read, with why.</summary>
+    public Dictionary<string, string> UnreadableDatabases { get; } = [];
     public byte[]? LoginSid { get; set; }
     /// <summary>PWDCOMPARE result: by default the stored password always matches (no ALTER).</summary>
     public Func<string, string, bool> PasswordMatches { get; set; } = (_, _) => true;
+    /// <summary>Null: enabled wherever the login exists.</summary>
     public bool? LoginEnabled { get; set; }
+    /// <summary>The login on one server (host, login), for the tests whose servers differ; the answers above by default.</summary>
+    public Func<string, string, LoginState?>? LoginOn { get; set; }
     public int KillSessionsResult { get; set; }
 
     public Task<bool> LoginExistsAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
-        => Reply([connection, loginName], () => LoginExists(loginName), ct);
+        => Reply([connection, loginName], () => Login(connection, loginName) is not null, ct);
+
+    private LoginState? Login(SqlConnection connection, string loginName, string? password = null)
+        => LoginOn is not null ? LoginOn(connection.DataSource, loginName)
+            : LoginExists(loginName) ? new LoginState(LoginSid, LoginEnabled ?? true, password is null || PasswordMatches(loginName, password),
+                ServerRoleMemberships(loginName), ServerPermissions(loginName))
+            : null;
+
+    public Task<LoginState?> ReadLoginStateAsync(SqlConnection connection, string loginName, string password, CancellationToken ct = default)
+        => Reply([connection, loginName, password], () => Login(connection, loginName, password), ct);
 
     public Task CreateLoginAsync(SqlConnection connection, string loginName, string password, string? defaultDatabase = null,
         bool checkPolicy = true, bool checkExpiration = false, byte[]? sid = null, CancellationToken ct = default)
@@ -50,7 +67,7 @@ public sealed class FakeSqlUserManager : FakeBase, ISqlUserManager
         => Reply([connection, loginName, password], () => AlterLoginPasswordCalls.Add((loginName, password)), ct);
 
     public Task<byte[]?> GetLoginSidAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
-        => Reply([connection, loginName], () => LoginSid, ct);
+        => Reply([connection, loginName], () => LoginOn is null ? LoginSid : Login(connection, loginName)?.Sid, ct);
 
     public Task DisableLoginAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
         => Reply([connection, loginName], () => DisableLoginCalls.Add(loginName), ct);
@@ -66,7 +83,7 @@ public sealed class FakeSqlUserManager : FakeBase, ISqlUserManager
         }, ct);
 
     public Task<bool?> IsLoginEnabledAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
-        => Reply([connection, loginName], () => LoginEnabled, ct);
+        => Reply([connection, loginName], () => LoginOn is null ? LoginEnabled ?? (LoginExists(loginName) ? true : null) : Login(connection, loginName)?.Enabled, ct);
 
     public Task<List<string>> GetServerRoleMembershipsAsync(SqlConnection connection, string loginName, CancellationToken ct = default)
         => Reply([connection, loginName], () => ServerRoleMemberships(loginName), ct);
@@ -83,9 +100,15 @@ public sealed class FakeSqlUserManager : FakeBase, ISqlUserManager
     /// <summary>The records on the database users, by (database, user).</summary>
     public readonly Dictionary<(string Db, string User), (string OwnerUid, string Grants)> UserGrants = [];
 
-    public Task<(string? OwnerUid, string? Grants)> ReadUserGrantsAsync(SqlConnection connection, string database, string userName, CancellationToken ct = default)
-        => Reply([connection, database, userName],
-            () => UserGrants.TryGetValue((database, userName), out var r) ? ((string?)r.OwnerUid, (string?)r.Grants) : (null, null), ct);
+    public Task<DatabaseUserStates> ReadDatabaseUserStatesAsync(SqlConnection connection, IReadOnlyCollection<string> databases,
+        string userName, CancellationToken ct = default)
+        // The real one reads about fifty databases per request.
+        => Reply([connection, databases, userName], () => new DatabaseUserStates(
+            databases.Where(db => !UnreadableDatabases.ContainsKey(db) && DatabaseUserExists(db, userName))
+                .ToDictionary(db => db, db => new DatabaseUserState(DatabaseRoleMemberships(db, userName), SchemaPermissions(db, userName),
+                    UserGrants.TryGetValue((db, userName), out var r) ? r.OwnerUid : null, r.Grants)),
+            databases.Where(UnreadableDatabases.ContainsKey).ToDictionary(db => db, db => UnreadableDatabases[db])), ct,
+            roundTrips: ((databases?.Count ?? 0) + 49) / 50);
 
     public Task WriteUserGrantsAsync(SqlConnection connection, string database, string userName, string ownerUid, string? grants, CancellationToken ct = default)
         => Reply([connection, database, userName, ownerUid, grants], () =>

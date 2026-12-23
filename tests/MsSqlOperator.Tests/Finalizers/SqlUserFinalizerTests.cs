@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
 using MsSqlOperator.Finalizers;
+using MsSqlOperator.Services.ConnectionFactory;
 using MsSqlOperator.Tests.Fakes;
 
 namespace MsSqlOperator.Tests.Finalizers;
@@ -142,11 +143,55 @@ public class SqlUserFinalizerTests
         var entity = OnAgWithAStoppedReplica();
         await _finalizer.FinalizeAsync(entity, CancellationToken.None);
         _connFactory.ConnectionForHost = h => new Microsoft.Data.SqlClient.SqlConnection($"Server={h}");
+        _connFactory.Calls.Clear();
 
         var result = await _finalizer.FinalizeAsync(entity, CancellationToken.None);
 
         Assert.True(result.IsSuccess);
         Assert.Equal(3, entity.Status!.RevokedServers!.Count);
+        // The servers already handled are not connected to again.
+        Assert.StartsWith("my-ag-2.", Assert.Single(_connFactory.Calls).Host, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FinalizeAsync_AfterAnExpiry_TheServersWhereItKilledSessionsAreStillCleaned()
+    {
+        // The same list says where an expiry killed the sessions of a login that it only disabled.
+        var entity = OnAgWithAStoppedReplica();
+        _connFactory.ConnectionForHost = h => new Microsoft.Data.SqlClient.SqlConnection($"Server={h}");
+        entity.Status!.RevokedServers = ["SqlAvailabilityGroup/my-ag/my-ag-0", "SqlAvailabilityGroup/my-ag/my-ag-1"];
+
+        var result = await _finalizer.FinalizeAsync(entity, CancellationToken.None);
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal(3, _userManager.DropLoginCalls.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // giving up a cleanup is for a server that does not answer, not for a busy one
+    public async Task FinalizeAsync_BusyTarget_Waits_WithoutCountingAnAttempt(bool forceFinalize)
+    {
+        var entity = OnAgWithAStoppedReplica();
+        _connFactory.ConnectionForHost = h => new Microsoft.Data.SqlClient.SqlConnection($"Server={h}");
+        if (forceFinalize)
+            entity.Metadata.Annotations = new Dictionary<string, string> { ["mssql-operator.evariops.com/force-finalize"] = "true" };
+        var limiter = new TargetLimiter();
+        var finalizer = new SqlUserFinalizer(NullLogger<SqlUserFinalizer>.Instance, _k8sClient, _connFactory, _userManager, _serverManager,
+            _targetResolver, _eventPublisher, targetLimiter: limiter);
+        var one = await limiter.ForTargetAsync(TargetKinds.AvailabilityGroup, "default", "my-ag", CancellationToken.None);
+        await using var two = await limiter.ForTargetAsync(TargetKinds.AvailabilityGroup, "default", "my-ag", CancellationToken.None);
+
+        var waiting = await finalizer.FinalizeAsync(entity, CancellationToken.None);
+
+        Assert.False(waiting.IsSuccess);
+        Assert.Empty(_connFactory.Calls);
+        Assert.Empty(entity.Status!.FinalizeAttempts!);
+        Assert.Empty(_eventPublisher.Calls);
+
+        await one.DisposeAsync();
+        Assert.True((await finalizer.FinalizeAsync(entity, CancellationToken.None)).IsSuccess);
+        Assert.Equal(3, _userManager.DropLoginCalls.Count);
     }
 
     [Fact]

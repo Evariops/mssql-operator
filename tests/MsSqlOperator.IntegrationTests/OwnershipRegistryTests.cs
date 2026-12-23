@@ -86,10 +86,12 @@ public class OwnershipRegistryTests(SqlServerFixture fixture)
             connection.ChangeDatabase("master");
 
             await users.WriteUserGrantsAsync(connection, db, user, "uid-1", grants);
-            Assert.Equal(("uid-1", grants), await users.ReadUserGrantsAsync(connection, db, user));
+            var recorded = (await users.ReadDatabaseUserStatesAsync(connection, [db], user)).In(db)!;
+            Assert.Equal(("uid-1", grants), (recorded.OwnerUid, recorded.Grants));
 
             await users.WriteUserGrantsAsync(connection, db, user, "uid-1", null);
-            Assert.Equal((null, null), await users.ReadUserGrantsAsync(connection, db, user));
+            var cleared = (await users.ReadDatabaseUserStatesAsync(connection, [db], user)).In(db)!;
+            Assert.Equal((null, null), (cleared.OwnerUid, cleared.Grants));
         }
         finally
         {

@@ -245,7 +245,7 @@ spec:
                 format: int32
                 type: integer
               appliedGrants:
-                description: 'Grants this resource made, per target ({kind}/{target}|{grant}|{value}): the ones the spec no longer asks for are revoked. A grant made outside the operator is never listed, so it is never revoked.'
+                description: 'Grants this resource made, per target ({kind}/{target}|{grant}|{value}): the ones the spec no longer asks for are revoked. The databases that received the same grants share one dgrants entry. A grant made outside the operator is never listed, so it is never revoked.'
                 items:
                   type: string
                 type: array

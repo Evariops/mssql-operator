@@ -19,7 +19,8 @@ public class SqlUserFinalizer(
     ITargetResolver targetResolver,
     IEventPublisher eventPublisher,
     MsSqlOperator.Services.Actuation.ActuationGateway? gateway = null,
-    ISqlOwnershipRegistry? ownership = null) : IEntityFinalizer<SqlUser>
+    ISqlOwnershipRegistry? ownership = null,
+    TargetLimiter? targetLimiter = null) : IEntityFinalizer<SqlUser>
 {
     /// <summary>The way to a disruptive or destructive action.</summary>
     private MsSqlOperator.Services.Actuation.ActuationGateway Gateway => gateway ?? MsSqlOperator.Services.Actuation.ActuationGateway.Default;
@@ -48,8 +49,11 @@ public class SqlUserFinalizer(
         // a CR that never converged (bad secretRef) and was deleted to be re-created.
         // The ownership recorded in SQL counts too — a status lost or a CR recreated no longer
         // leaves the login of this resource behind.
-        if (!string.Equals(entity.Status?.AppliedLoginName, login.Name, StringComparison.OrdinalIgnoreCase)
-            && !await OwnedInSqlAsync(entity, login.Name, ct))
+        // Once the cleanup has begun this is settled: the records it released would answer no.
+        var begun = entity.Status?.FinalizeAttempts is not null;
+        var resolvedTargets = await targetResolver.ResolveAsync(entity.Spec.Target, entity.Metadata.NamespaceProperty, ct);
+        if (!begun && !string.Equals(entity.Status?.AppliedLoginName, login.Name, StringComparison.OrdinalIgnoreCase)
+            && !await OwnedInSqlAsync(entity, resolvedTargets, login.Name, ct))
         {
             logger.LogWarning(
                 "SqlUser {Name}: login '{Login}' was never provisioned by this resource (status.appliedLoginName is not set); " +
@@ -60,29 +64,44 @@ public class SqlUserFinalizer(
             return ReconciliationResult<SqlUser>.Success(entity);
         }
 
-        var ns = entity.Metadata.NamespaceProperty;
-        var resolvedTargets = await targetResolver.ResolveAsync(entity.Spec.Target, ns, ct);
         entity.Status ??= new SqlUserStatus();
+        // The list also names the servers where an expiry killed the sessions of the login, which is
+        // still there: it tells where the login was dropped only once the cleanup has begun.
+        if (!begun)
+            entity.Status.RevokedServers = null;
+        var done = entity.Status.RevokedServers ??= [];
         var pending = new List<(ResolvedTarget Target, List<(string Server, string Error)> Servers)>();
+        var busy = new List<string>();
 
         foreach (var target in resolvedTargets)
         {
+            await using var slot = await targetLimiter.TryForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+            if (slot is null)
+            {
+                busy.Add($"{target.Kind}/{target.Name}");
+                continue;
+            }
             // Each server on its own, the login disabled first. A server handled on an earlier
             // pass is not visited again; the finalizer completes once every server is handled.
             var outcome = await LoginRevocation.RevokeAsync(target, login.Name, drop: true, terminateSessions: true,
                 connectionFactory, kubernetesClient, sqlUserManager, sqlServerManager, logger, ct, Gateway, entity,
                 MsSqlOperator.Services.Actuation.ActuationIntent.ResourceDeletion,
-                ownership: ownership, ownerUid: entity.Metadata.Uid);
-            var done = entity.Status.RevokedServers ??= [];
+                ownership: ownership, ownerUid: entity.Metadata.Uid, skip: done.ToList());
             done.AddRange(outcome.Done.Except(done));
-            var stillPending = outcome.Pending.Where(p => !done.Contains(p.Server)).ToList();
-            if (stillPending.Count > 0)
-                pending.Add((target, stillPending));
+            if (outcome.Pending.Count > 0)
+                pending.Add((target, outcome.Pending));
             else
                 foreach (var server in outcome.Done)
                     logger.LogInformation("Login {Login} dropped on {Server}", login.Name, server);
         }
 
+        if (busy.Count > 0 && (pending.Count == 0 || forceFinalize))
+        {
+            // Other resources hold the target: it is only a matter of time, not an attempt that failed.
+            entity.Status.FinalizeAttempts ??= [];
+            await PersistProgressAsync(entity, ct);
+            return ReconciliationResult<SqlUser>.Failure(entity, $"Finalization waits for {string.Join(", ", busy)}, busy with other resources");
+        }
         if (pending.Count == 0)
             return ReconciliationResult<SqlUser>.Success(entity);
         if (forceFinalize)
@@ -111,6 +130,12 @@ public class SqlUserFinalizer(
             await eventPublisher.PublishAsync(entity, "RevocationIncomplete", message, "Warning", ct);
             NeedsAttention.Require(entity.Status.Conditions ??= [], "RevocationIncomplete", message);
         }
+        await PersistProgressAsync(entity, ct);
+        return ReconciliationResult<SqlUser>.Failure(entity, $"Finalization pending on {servers}, attempt {maxAttempts}");
+    }
+
+    private async Task PersistProgressAsync(SqlUser entity, CancellationToken ct)
+    {
         try
         {
             var updated = await kubernetesClient.UpdateStatusAsync(entity, ct);
@@ -120,7 +145,6 @@ public class SqlUserFinalizer(
         {
             logger.LogWarning(persistEx, "Could not persist the finalization progress of {Name}", entity.Metadata.Name);
         }
-        return ReconciliationResult<SqlUser>.Failure(entity, $"Finalization pending on {servers}, attempt {maxAttempts}");
     }
 
     private static int PreviousAttempts(SqlUser entity, string target)
@@ -133,18 +157,17 @@ public class SqlUserFinalizer(
             : 0;
     }
 
-
     /// <summary>Whether a server of a target records this resource as the owner of the login.</summary>
-    private async Task<bool> OwnedInSqlAsync(SqlUser entity, string login, CancellationToken ct)
+    private async Task<bool> OwnedInSqlAsync(SqlUser entity, List<ResolvedTarget> targets, string login, CancellationToken ct)
     {
         if (ownership is null || entity.Metadata.Uid is not { Length: > 0 } uid)
             return false;
-        foreach (var target in await targetResolver.ResolveAsync(entity.Spec.Target, entity.Metadata.NamespaceProperty, ct))
+        foreach (var target in targets)
         {
             var owned = false;
             await TargetConnections.ForEveryServerAsync(target, connectionFactory, kubernetesClient, async (connection, _) =>
             {
-                if (await ownership.GetPrincipalAsync(connection, login, ct) is { } record && record.Owner.Uid == uid)
+                if (!owned && await ownership.GetPrincipalAsync(connection, login, ct) is { } record && record.Owner.Uid == uid)
                     owned = true;
             }, ct);
             if (owned)

@@ -31,8 +31,9 @@ public class SqlUserStatus : IHasConditions
     public int FailedTargets { get; set; }
 
     /// <summary>Grants this resource made, per target (<c>{kind}/{target}|{grant}|{value}</c>): the
-    /// ones the spec no longer asks for are revoked. A grant made outside the operator is never listed,
-    /// so it is never revoked.</summary>
+    /// ones the spec no longer asks for are revoked. The databases that received the same grants share
+    /// one <c>dgrants</c> entry. A grant made outside the operator is never listed, so it is never
+    /// revoked.</summary>
     public List<string>? AppliedGrants { get; set; }
 
     /// <summary>Failed cleanup attempts per target while the resource is being deleted (kept
