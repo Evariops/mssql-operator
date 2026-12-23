@@ -47,7 +47,13 @@ public sealed class ElectionShell(ISqlConnectionFactory connectionFactory, ISqlA
     public async Task<Dictionary<string, WatchdogState?>> RunAsync(SqlAvailabilityGroup ag, Health.AgHealthReport health, string saPassword,
         string headlessService, string currentOutcome, DateTimeOffset now, CancellationToken ct)
     {
-        var states = new Dictionary<string, WatchdogState?>();
+        // The engine may answer a replica name in another case than the pod's.
+        var states = new Dictionary<string, WatchdogState?>(StringComparer.OrdinalIgnoreCase);
+        void Record(string replica, WatchdogState? state)
+        {
+            lock (states)
+                states[replica] = state;
+        }
         var mode = Mode(ag);
         if (mode is null)
         {
@@ -61,7 +67,8 @@ public sealed class ElectionShell(ISqlConnectionFactory connectionFactory, ISqlA
         var name = ag.Metadata.Name;
         var ns = ag.Metadata.NamespaceProperty;
         var marker = QuorumWatchdog.Marker(Budget, mode == SafetyMode.Enforce);
-        foreach (var replica in health.ReachableReplicas)
+        // All together: the pass waits for the slowest replica, not for their sum.
+        await Task.WhenAll(health.ReachableReplicas.Select(async replica =>
         {
             try
             {
@@ -76,7 +83,7 @@ public sealed class ElectionShell(ISqlConnectionFactory connectionFactory, ISqlA
                     logger.LogInformation("AG {Ag}: quorum watchdog provisioned on {Replica} ({Marker})", name, replica, marker);
                 }
                 var state = await QuorumWatchdog.ReadAsync(conn, name, ct);
-                states[replica] = state;
+                Record(replica, state);
                 if (state?.AgeSeconds is { } age)
                     metrics?.WatchdogRan(ns, name, replica, now.AddSeconds(-age));
                 if (state is { Role: "PRIMARY", SyncedSecondaries: { } synced })
@@ -85,9 +92,9 @@ public sealed class ElectionShell(ISqlConnectionFactory connectionFactory, ISqlA
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 logger.LogWarning(ex, "AG {Ag}: could not provision or read the watchdog of {Replica}", name, replica);
-                states[replica] = null;
+                Record(replica, null);
             }
-        }
+        }));
 
         foreach (var (replica, state) in states)
             _aliveAtLastRead[$"{ag.Metadata.Uid}/{replica}"] = QuorumWatchdog.Alive(state, Budget);
@@ -138,6 +145,17 @@ public sealed class ElectionShell(ISqlConnectionFactory connectionFactory, ISqlA
         }
     }
 
+    /// <summary>Drops what is remembered of a deleted AG.</summary>
+    public void Forget(SqlAvailabilityGroup ag)
+    {
+        for (var i = 0; i < ag.Spec.Replicas.Count; i++)
+        {
+            var key = $"{ag.Metadata.Uid}/{ag.Metadata.Name}-{i}";
+            _provisioned.TryRemove(key, out _);
+            _aliveAtLastRead.TryRemove(key, out _);
+        }
+    }
+
     /// <summary>A replica whose watchdog does not run makes T_vote prove nothing.</summary>
     private void ReportHeartbeats(SqlAvailabilityGroup ag, Dictionary<string, WatchdogState?> states)
     {
@@ -159,11 +177,11 @@ public sealed class ElectionShell(ISqlConnectionFactory connectionFactory, ISqlA
     {
         var replicas = Enumerable.Range(0, ag.Spec.Replicas.Count).Select(i => $"{ag.Metadata.Name}-{i}").Select(name =>
         {
-            var reachable = health.ReachableReplicas.Contains(name);
-            var info = health.ReplicaStates.FirstOrDefault(r => r.Name == name);
+            var reachable = health.ReachableReplicas.Contains(name, StringComparer.OrdinalIgnoreCase);
+            var info = health.ReplicaStates.FirstOrDefault(r => r.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
             states.TryGetValue(name, out var watchdog);
             var role = reachable ? info?.Role ?? watchdog?.Role : null;
-            var databases = health.DatabaseStates.Where(d => d.ReplicaName == name).ToList();
+            var databases = health.DatabaseStates.Where(d => d.ReplicaName.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
             var lsn = databases.Where(d => d.LastHardenedLsn is not null)
                 .GroupBy(d => d.DatabaseName, StringComparer.Ordinal)
                 .ToDictionary(g => g.Key, g => g.Max(d => d.LastHardenedLsn!.Value), StringComparer.Ordinal);

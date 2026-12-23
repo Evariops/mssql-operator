@@ -23,11 +23,11 @@ public partial class SqlAgManager
 
         {ReplicaStatesQuery}
             AND (@role = 'PRIMARY' OR ars.is_local = 1)
-        ORDER BY ar.replica_server_name;
+        {ReplicaStatesOrder};
 
         {DatabaseStatesQuery}
             AND (@role = 'PRIMARY' OR drs.is_local = 1)
-        ORDER BY d.name, ar.replica_server_name;
+        {DatabaseStatesOrder};
 
         -- The directory of each volume under /var/opt/mssql, asked of a few of its files: every file of a
         -- volume reports the totals of that volume, and there can be a thousand of them.

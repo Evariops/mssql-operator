@@ -374,8 +374,9 @@ public sealed class FakeSqlAgManager : FakeBase, ISqlAgManager
     public Exception? BackupLogException { get; set; }
     public LogUsageInfo? LogUsageAfterBackup { get; set; }
 
-    public Task<string> BackupLogAsync(SqlConnection c, string database, string folder, DateTime utcNow, CancellationToken ct = default)
-        => Reply<string>([c, database, folder, utcNow], () =>
+    public Task<string> BackupLogAsync(SqlConnection c, string database, string folder, DateTime utcNow, CancellationToken ct = default,
+        TimeSpan? timeout = null)
+        => Reply<string>([c, database, folder, utcNow, timeout], () =>
         {
             if (BackupLogFails)
                 throw BackupLogException ?? new InvalidOperationException("fake: the backup volume is full");

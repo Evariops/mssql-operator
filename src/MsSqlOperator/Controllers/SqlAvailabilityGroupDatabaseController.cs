@@ -2,6 +2,7 @@ using MsSqlOperator.Services.Actuation;
 using k8s.Models;
 using MsSqlOperator.Operator.Abstractions;
 using MsSqlOperator.Operator.Client;
+using MsSqlOperator.Operator.Runtime;
 using Microsoft.Extensions.Logging;
 using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
@@ -24,7 +25,8 @@ public class SqlAvailabilityGroupDatabaseController(
     MsSqlOperator.Services.Actuation.ActuationGateway? gateway = null,
     Services.Health.IAgStateStore? stateStore = null,
     Services.ConnectionFactory.TargetLimiter? targetLimiter = null,
-    LongOperations? longOperations = null) : IEntityController<SqlAvailabilityGroupDatabase>
+    LongOperations? longOperations = null,
+    Operator.Runtime.IResourceCache? resourceCache = null) : IEntityController<SqlAvailabilityGroupDatabase>
 {
     /// <summary>The way to a disruptive or destructive action.</summary>
     private MsSqlOperator.Services.Actuation.ActuationGateway Gateway => gateway ?? MsSqlOperator.Services.Actuation.ActuationGateway.Default;
@@ -70,12 +72,17 @@ public class SqlAvailabilityGroupDatabaseController(
         // the AG without a synchronized secondary for that long after every failover.
         if (entity.Status?.Conditions?.FirstOrDefault(c => c.Type == AgTopology.Condition) is { Status: "True" } && requeue > TopologyWatchInterval)
             requeue = TopologyWatchInterval;
+        // The return of a primary wakes the databases of its AG: this is only in case that was missed.
+        if (_noPrimary && requeue > NoPrimaryInterval)
+            requeue = NoPrimaryInterval;
         return ReconciliationResult<SqlAvailabilityGroupDatabase>.Success(entity, requeue);
     }
 
     public Task<ReconciliationResult<SqlAvailabilityGroupDatabase>> DeletedAsync(SqlAvailabilityGroupDatabase entity, CancellationToken ct)
     {
         logger.LogInformation("SqlAvailabilityGroupDatabase {Name} deleted", entity.Metadata.Name);
+        if (LogBackupKey(entity) is var key && longOperations?.StateOf(key) is { Running: false })
+            longOperations.Forget(key);
         return Task.FromResult(ReconciliationResult<SqlAvailabilityGroupDatabase>.Success(entity));
     }
 
@@ -170,7 +177,7 @@ public class SqlAvailabilityGroupDatabaseController(
         // Re-validate uniqueness at the reconcile (source of authority). Two SAGDB
         // CRs created concurrently both pass the webhook TOCTOU window; here the loser — the
         // one with the later creation timestamp — goes Failed with an explicit condition.
-        var siblings = await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, ct);
+        var siblings = await resourceCache.ListOrReadAsync<SqlAvailabilityGroupDatabase>(kubernetesClient, ns, ct);
         var conflict = siblings.FirstOrDefault(s =>
             s.Metadata.Uid != entity.Metadata.Uid
             && s.Spec.AvailabilityGroupRef.Name == agName
@@ -182,7 +189,7 @@ public class SqlAvailabilityGroupDatabaseController(
 
         // 2. Connect to primary and validate the database
         var primaryReplica = ag.Status.PrimaryReplica;
-        if (primaryReplica == null)
+        if (primaryReplica == null || stateStore?.HasNoPrimary(ns, agName) == true)
             return await UpdatePhase(entity, Phases.WaitingForAg, "NoPrimary", "AG has no primary replica", ct);
 
         var saPassword = await ResolveSaPasswordFromAgAsync(ag, ns, ct);
@@ -390,9 +397,27 @@ public class SqlAvailabilityGroupDatabaseController(
         var agName = entity.Spec.AvailabilityGroupRef.Name;
         var dbName = entity.Spec.DatabaseName;
 
+        // Nearly every pass finds a database where nothing has to be done, and the health check of the AG,
+        // seconds ago, says so. The AG as the watch knows it is enough to see that; whatever is done below
+        // is decided on fresh reads.
+        if (stateStore?.FreshReport(ns, agName) is { } report && resourceCache is not null
+            && resourceCache.TryGet<SqlAvailabilityGroup>(ns, agName, out var watched) && watched is not null
+            && SettledStates(entity, watched, report) is { } seen)
+            return await ReportSettledAsync(entity, seen, ct);
+
         var ag = await kubernetesClient.GetAsync<SqlAvailabilityGroup>(agName, ns, ct);
         if (ag?.Status?.PrimaryReplica == null)
             return await UpdatePhase(entity, Phases.WaitingForAg, "NoPrimary", "AG primary not available", ct);
+        if (stateStore?.FreshReport(ns, agName) is { } lastReport && SettledStates(entity, ag, lastReport) is { } settled)
+            return await ReportSettledAsync(entity, settled, ct);
+        // The status keeps the last known primary on purpose; connecting to it would hold this worker for
+        // its timeouts, for each database of the AG in turn, until a failover ends.
+        if (stateStore?.HasNoPrimary(ns, agName) == true)
+        {
+            _noPrimary = true;
+            return await MarkSyncStateUnreadableAsync(entity, dbName,
+                new InvalidOperationException($"the last health check of '{agName}' found no primary"), ct);
+        }
         // The primary of the last state read, when fresh, over the status.
         if (stateStore?.FreshPrimary(ns, agName) is { } observed && observed != ag.Status.PrimaryReplica)
             ag.Status.PrimaryReplica = observed;
@@ -424,15 +449,9 @@ public class SqlAvailabilityGroupDatabaseController(
             entity.Status ??= new SqlAvailabilityGroupDatabaseStatus();
             entity.Status.AvailabilityGroupName = agName;
             entity.Status.DatabaseName = dbName;
-            entity.Status.ReplicaStates = thisDbStates.Select(d => new AgDatabaseReplicaState
-            {
-                Replica = d.ReplicaName,
-                Role = d.Role,
-                SynchronizationState = d.SynchronizationState,
-                IsFailoverReady = d.IsFailoverReady
-            }).ToList();
+            entity.Status.ReplicaStates = StatesOf(thisDbStates);
 
-            await ReportLogSpaceAsync(entity, ag, conn, dbName, thisDbStates, ct);
+            await ReportLogSpaceAsync(entity, ag, saPassword, conn, dbName, thisDbStates, ct);
 
             // No RESUME and no re-seed while the topology changes — they would act on a
             // primary about to stop being one. The phase stays as it was: this is a pause.
@@ -454,8 +473,7 @@ public class SqlAvailabilityGroupDatabaseController(
 
             // Determine phase from sync states. Suspension is not a synchronization_state_desc value
             // (a suspended database reports NOT SYNCHRONIZING): it is read from is_suspended.
-            var allSynchronized = thisDbStates.All(d =>
-                d.SynchronizationState.Equals("SYNCHRONIZED", StringComparison.OrdinalIgnoreCase));
+            var allSynchronized = thisDbStates.All(IsSynchronized);
             var anySuspended = thisDbStates.Any(IsSuspended);
             var anyNotSynchronizing = thisDbStates.Any(IsNotSynchronizing);
 
@@ -799,18 +817,8 @@ public class SqlAvailabilityGroupDatabaseController(
                 reason = "NotSynchronizing";
                 message = $"Database '{dbName}' is not synchronizing on one or more replicas";
             }
-            else if (allSynchronized)
-            {
-                newPhase = Phases.Synchronized;
-                reason = "DatabaseSynchronized";
-                message = $"Database '{dbName}' synchronized across all replicas";
-            }
             else
-            {
-                newPhase = Phases.Synchronizing;
-                reason = "SynchronizationInProgress";
-                message = $"Database '{dbName}' synchronization in progress";
-            }
+                (newPhase, reason, message) = MovingPhase(dbName, allSynchronized);
 
             // No per-pass timestamp in the status. A "last observed at" rewritten on every pass
             // changed the status hash each time, so every pass wrote the status, the MODIFIED event
@@ -829,6 +837,77 @@ public class SqlAvailabilityGroupDatabaseController(
             return await MarkSyncStateUnreadableAsync(entity, dbName, ex, ct);
         }
     }
+
+    private static List<AgDatabaseReplicaState> StatesOf(IEnumerable<AgDatabaseStateInfo> states)
+        => states.Select(d => new AgDatabaseReplicaState
+        {
+            Replica = d.ReplicaName,
+            Role = d.Role,
+            SynchronizationState = d.SynchronizationState,
+            IsFailoverReady = d.IsFailoverReady
+        }).ToList();
+
+    /// <summary>The phase of a database whose data moves to every replica.</summary>
+    private static (string Phase, string Reason, string Message) MovingPhase(string dbName, bool allSynchronized)
+        => allSynchronized
+            ? (Phases.Synchronized, "DatabaseSynchronized", $"Database '{dbName}' synchronized across all replicas")
+            : (Phases.Synchronizing, "SynchronizationInProgress", $"Database '{dbName}' synchronization in progress");
+
+    /// <summary>
+    /// The states of the database in the last health check, when they and this resource show that a pass
+    /// has nothing to do: data moves to every replica, no request nor approval waits, no episode (RESUME,
+    /// re-seed, divergence, log under pressure) is open. Null otherwise: the pass then reads the primary
+    /// itself, and the markers of the database before any RESUME.
+    /// </summary>
+    private List<AgDatabaseStateInfo>? SettledStates(SqlAvailabilityGroupDatabase entity, SqlAvailabilityGroup ag, Services.Health.AgHealthReport report)
+    {
+        if (entity.Status is not { Phase: Phases.Synchronized or Phases.Synchronizing } status
+            || status.ObservedGeneration != (entity.Metadata.Generation ?? 0)
+            || report.PrimaryReplica is null || ag.Metadata.DeletionTimestamp is not null || AgTopology.ChangeInProgress(ag) is not null)
+            return null;
+
+        var dbName = entity.Spec.DatabaseName;
+        var states = report.DatabaseStates.Where(d => d.DatabaseName.Equals(dbName, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (states.Count == 0 || !states.All(d => (IsSynchronized(d) || IsSynchronizing(d)) && !IsSuspended(d)))
+            return null;
+
+        if (entity.Spec.DataMovement?.Suspended == true || WasSuspendedBySpec(status)
+            || entity.Metadata.Annotations?.Keys.Any(k => k is ApproveDataLossResumeAnnotation or ReseedReplicaAnnotation) == true
+            || status is not { ConsecutiveResumeAttempts: 0, FruitlessResumeRounds: 0, ReseedAttempts: null or { Count: 0 } }
+            || status.ResolvedDivergences is { Count: > 0 } || AgDivergences.Open(ag).Count > 0
+            || status.ReseededAt?.Values.Any(at => _clock.GetUtcNow().UtcDateTime - at <= ReseedCooldown) == true)
+            return null;
+
+        // Conditions a full pass still has to raise, or to clear.
+        var conditions = status.Conditions ?? [];
+        if (conditions.FirstOrDefault(c => c.Type == "SyncStateUnknown") is not { Status: "False" }
+            || conditions.Any(c => c.Status == "True"
+                && c.Type is AgTopology.Condition or "ManualRejoinRequired" or "SeedingFailed" or ReseedBlockedCondition or TransactionLogFullCondition or ResumeIneffectiveCondition))
+            return null;
+
+        var policy = entity.Spec.LogBackup ?? new AgDatabaseLogBackupSpec();
+        return report.LogUsage?.GetValueOrDefault(dbName) is { } usage && usage.PercentToFull < LogFullWarningPercent
+               && !IsNearItsBackup(policy, usage) && longOperations?.StateOf(LogBackupKey(entity)) is null
+            ? states
+            : null;
+    }
+
+    /// <summary>The end of a pass that had nothing to do, from what the health check read.</summary>
+    private async Task<SqlAvailabilityGroupDatabase> ReportSettledAsync(SqlAvailabilityGroupDatabase entity, List<AgDatabaseStateInfo> states,
+        CancellationToken ct)
+    {
+        entity.Status!.ReplicaStates = StatesOf(states);
+        var conditions = entity.Status.Conditions ??= [];
+        await ReportLogBackupModeAsync(entity, conditions, ct);
+        ReportLogChainHolder(entity, entity.Spec.DatabaseName, entity.Spec.LogBackup ?? new AgDatabaseLogBackupSpec(), conditions);
+        var (phase, reason, message) = MovingPhase(entity.Spec.DatabaseName, states.All(IsSynchronized));
+        return await UpdatePhase(entity, phase, reason, message, ct);
+    }
+
+    /// <summary>The AG has no primary to read: nothing was tried.</summary>
+    private bool _noPrimary;
+
+    private static readonly TimeSpan NoPrimaryInterval = TimeSpan.FromSeconds(5);
 
     /// <summary>Grace period before a blind operator says so in the status.</summary>
     private static readonly TimeSpan SyncStateUnknownGrace = TimeSpan.FromMinutes(5);
@@ -871,6 +950,10 @@ public class SqlAvailabilityGroupDatabaseController(
         return entity; // Will be requeued
     }
 
+    private static bool IsSynchronized(AgDatabaseStateInfo d) => d.SynchronizationState.Equals("SYNCHRONIZED", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsSynchronizing(AgDatabaseStateInfo d) => d.SynchronizationState.Equals("SYNCHRONIZING", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsSuspended(AgDatabaseStateInfo d) =>
         d.IsSuspended || d.SynchronizationState.Equals("SUSPENDED", StringComparison.OrdinalIgnoreCase);
 
@@ -897,10 +980,10 @@ public class SqlAvailabilityGroupDatabaseController(
     /// The approval annotation stayed after use — the next data-loss failover would have
     /// rolled back its divergent replicas' commits without anyone being asked. It is consumed into
     /// the status, bound to the failover it approves; a later data-loss failover asks again.
-    /// </summary>
     /// The approval names the divergences it settles (ids from the AG's openDivergences,
     /// comma-separated); "true" settles the most recent one only. Returns the ids settled now; the
     /// settled ids still open on the AG are kept in status.resolvedDivergences.
+    /// </summary>
     private async Task<List<string>> ConsumeDataLossApprovalAsync(SqlAvailabilityGroupDatabase entity,
         IReadOnlyList<AgDivergenceStatus> divergences, CancellationToken ct)
     {
@@ -938,8 +1021,6 @@ public class SqlAvailabilityGroupDatabaseController(
         return approvedNow;
     }
 
-    /// <summary>A divergent copy that was re-seeded holds the discarded commits no more: the
-    /// divergences it came from are settled for this database.</summary>
     /// <summary>
     /// The open divergences of the AG for this database — the status's and the markers the
     /// database carries on its primary, which survive a recreated CR. A status divergence the
@@ -995,6 +1076,8 @@ public class SqlAvailabilityGroupDatabaseController(
         }
     }
 
+    /// <summary>A divergent copy that was re-seeded holds the discarded commits no more: the
+    /// divergences it came from are settled for this database.</summary>
     private static void SettleDivergencesOf(SqlAvailabilityGroupDatabase entity, SqlAvailabilityGroup? ag, string replica)
     {
         var settled = AgDivergences.Open(ag).Where(d => replica.Equals(d.From, StringComparison.OrdinalIgnoreCase)).Select(d => d.Id).ToList();
@@ -1314,22 +1397,48 @@ public class SqlAvailabilityGroupDatabaseController(
     /// filled and every write failed with 9002. By default it now backs the log up when it
     /// is half full and nothing else truncated it (log_reuse_wait LOG_BACKUP): another tool that backs
     /// it up often enough keeps it from ever acting. Its files are kept for retentionHours, and only
-    /// its own folder is ever cleaned. True when a backup was taken.
+    /// its own folder is ever cleaned.
     /// </summary>
-    private async Task<bool> BackUpLogUnderPressureAsync(SqlAvailabilityGroupDatabase entity, SqlAvailabilityGroup ag,
+    private async Task<LogBackup> BackUpLogUnderPressureAsync(SqlAvailabilityGroupDatabase entity, SqlAvailabilityGroup ag, string saPassword,
         Microsoft.Data.SqlClient.SqlConnection primaryConn, string dbName, LogUsageInfo usage, CancellationToken ct)
     {
         var policy = entity.Spec.LogBackup ?? new AgDatabaseLogBackupSpec();
-        if (!BacksUpLocally(policy) || usage.PercentUsed < policy.ThresholdPercent
-            || !string.Equals(usage.ReuseWait, "LOG_BACKUP", StringComparison.OrdinalIgnoreCase))
-            return false;
         var retention = RetentionOf(policy);
+        var key = LogBackupKey(entity);
+        var state = longOperations?.StateOf(key);
+        if (state is null && (!BacksUpLocally(policy) || usage.PercentUsed < policy.ThresholdPercent
+                              || !string.Equals(usage.ReuseWait, "LOG_BACKUP", StringComparison.OrdinalIgnoreCase)))
+            return LogBackup.None;
 
-        var now = _clock.GetUtcNow().UtcDateTime;
-        string file;
+        LogBackupDone done;
         try
         {
-            file = await agManager.BackupLogAsync(primaryConn, dbName, OperatorLogBackupFolder, now, ct);
+            if (longOperations is null)
+                // No background pool (tests, older wiring): the backup runs inside the pass.
+                done = await BackUpLogAsync(primaryConn, dbName, retention, null, ct);
+            else
+            {
+                // In the background, followed by the next passes: two large logs backed up inside their
+                // passes held both workers, and no database of the fleet was resumed meanwhile.
+                if (state is null)
+                {
+                    var primaryFqdn = $"{ag.Status!.PrimaryReplica}.{entity.Spec.AvailabilityGroupRef.Name}-headless.{entity.Metadata.NamespaceProperty}.svc.cluster.local";
+                    longOperations.TryStart(key, async token =>
+                    {
+                        await using var backupConn = await connectionFactory.OpenAsync(primaryFqdn, SqlEndpoints.ContainerPort, saPassword,
+                            SqlProfile.LongRunning, "master", token);
+                        return await BackUpLogAsync(backupConn, dbName, retention, LogBackupTimeout, token);
+                    }, urgent: true);
+                    // Most take less than a second or two: followed up here.
+                    state = await longOperations.WaitAsync(key, ct);
+                }
+                if (state is not { Running: false })
+                    return LogBackup.Running;
+                longOperations.Forget(key);
+                if (state.Error is { } error)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
+                done = (LogBackupDone)state.Result!;
+            }
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -1342,32 +1451,55 @@ public class SqlAvailabilityGroupDatabaseController(
             await eventPublisher.PublishAsync(entity, "LogBackupFailed",
                 $"The log of '{dbName}' is {usage.PercentUsed}% full and nothing else truncates it, but the operator's log backup into " +
                 $"{OperatorLogBackupFolder} failed: {ex.Message}.{volume} Once the log is full, every write fails with error 9002.", "Warning", ct);
-            return false;
+            return LogBackup.None;
         }
 
         // The operator now holds part of the log chain — said in an event, a condition and a metric.
-        entity.Status!.OperatorLogBackupAt = now;
+        entity.Status!.OperatorLogBackupAt = done.At;
         metrics?.OperatorLogBackup(entity.Metadata.NamespaceProperty, dbName);
         await eventPublisher.PublishAsync(entity, "LogBackedUp",
-            $"The log of '{dbName}' was {usage.PercentUsed}% full and nothing else truncated it: backed up to {file} on " +
-            $"{primaryConn.DataSource}. Restores need these files; " +
+            $"The log of '{dbName}' was more than {policy.ThresholdPercent}% full and nothing else truncated it: backed up to {done.File} on " +
+            $"{done.Server}. Restores need these files; " +
             (retention is { } hours
-                ? $"the operator deletes them after {hours} h (from {now.AddHours(hours):O} for this one). "
+                ? $"the operator deletes them after {hours} h (from {done.At.AddHours(hours):O} for this one). "
                 : "the operator never deletes them (logBackup.retentionHours is not set). ") +
             "Set logBackup.mode to Disabled when your own tooling backs up the log.", ct: ct);
-        // The files are part of the log chain — deleted only within a retention.
-        if (retention is not { } kept)
-            return true;
+        return LogBackup.Taken;
+    }
+
+    private enum LogBackup { None, Running, Taken }
+
+    private sealed record LogBackupDone(string File, string Server, DateTime At);
+
+    /// <summary>The longest a log backup may run in the background.</summary>
+    private static readonly TimeSpan LogBackupTimeout = TimeSpan.FromMinutes(30);
+
+    private static string LogBackupKey(SqlAvailabilityGroupDatabase entity)
+        => $"agd-log-backup/{entity.Metadata.NamespaceProperty}/{entity.Spec.AvailabilityGroupRef.Name}/{entity.Spec.DatabaseName}";
+
+    /// <summary>Backs up the log, then deletes the files past the retention, if there is one: they are part
+    /// of the log chain.</summary>
+    private async Task<LogBackupDone> BackUpLogAsync(Microsoft.Data.SqlClient.SqlConnection conn, string dbName, int? retentionHours,
+        TimeSpan? timeout, CancellationToken ct)
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var done = new LogBackupDone(await agManager.BackupLogAsync(conn, dbName, OperatorLogBackupFolder, now, ct, timeout), conn.DataSource, now);
+        if (retentionHours is not { } kept)
+            return done;
         try
         {
-            await agManager.DeleteOldBackupsAsync(primaryConn, OperatorLogBackupFolder, "trn", now.AddHours(-kept), ct);
+            await agManager.DeleteOldBackupsAsync(conn, OperatorLogBackupFolder, "trn", now.AddHours(-kept), ct);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             logger.LogWarning(ex, "Could not delete the operator's log backups older than {Hours} h", kept);
         }
-        return true;
+        return done;
     }
+
+    /// <summary>A quarter of the way to the backup threshold and beyond, the log is watched closely.</summary>
+    private static bool IsNearItsBackup(AgDatabaseLogBackupSpec policy, LogUsageInfo usage)
+        => BacksUpLocally(policy) && usage.PercentUsed >= policy.ThresholdPercent / 2;
 
     private const string LogChainHeldByOperatorCondition = "LogChainHeldByOperator";
 
@@ -1439,22 +1571,25 @@ public class SqlAvailabilityGroupDatabaseController(
 
     private const string TransactionLogFullCondition = "TransactionLogFull";
 
+    /// <summary>How long a running log backup holds back the report of a full log.</summary>
+    private static readonly TimeSpan LogBackupGrace = TimeSpan.FromSeconds(100);
+
     /// <summary>
     /// The transaction log of the primary filled up (9002) and every write failed for
     /// minutes while the AG said Running and this resource Synchronized — and earlier, a secondary on
     /// blank volumes held the whole log back (AVAILABILITY_REPLICA) with nothing said either. The
     /// usage and what prevents the truncation are reported, with what to do about it.
     /// </summary>
-    private async Task ReportLogSpaceAsync(SqlAvailabilityGroupDatabase entity, SqlAvailabilityGroup ag, Microsoft.Data.SqlClient.SqlConnection primaryConn,
-        string dbName, List<AgDatabaseStateInfo> states, CancellationToken ct)
+    private async Task ReportLogSpaceAsync(SqlAvailabilityGroupDatabase entity, SqlAvailabilityGroup ag, string saPassword,
+        Microsoft.Data.SqlClient.SqlConnection primaryConn, string dbName, List<AgDatabaseStateInfo> states, CancellationToken ct)
     {
         var usage = await ReadLogUsageAsync(primaryConn, dbName, ct);
         if (usage is null)
             return;
         var policy = entity.Spec.LogBackup ?? new AgDatabaseLogBackupSpec();
-        _watchLog = BacksUpLocally(policy) && usage.PercentUsed >= policy.ThresholdPercent / 2;
-        var backedUp = await BackUpLogUnderPressureAsync(entity, ag, primaryConn, dbName, usage, ct);
-        if (backedUp)
+        var backup = await BackUpLogUnderPressureAsync(entity, ag, saPassword, primaryConn, dbName, usage, ct);
+        _watchLog = IsNearItsBackup(policy, usage) || backup == LogBackup.Running;
+        if (backup == LogBackup.Taken)
             usage = await ReadLogUsageAsync(primaryConn, dbName, ct) ?? usage;
 
         var conditions = entity.Status!.Conditions ??= [];
@@ -1470,8 +1605,11 @@ public class SqlAvailabilityGroupDatabaseController(
         }
         // Right after its own backup the log is not released yet: the secondaries still have to
         // harden what the burst wrote (AVAILABILITY_REPLICA). A test run raised TransactionLogFull, and
-        // so NeedsAttention, for the 30 s it took. The next pass, a few seconds later, tells.
-        if (backedUp)
+        // so NeedsAttention, for the 30 s it took. The next pass, a few seconds later, tells. The same
+        // while the backup runs, unless it lasts.
+        if (backup == LogBackup.Taken
+            || (backup == LogBackup.Running && longOperations?.StateOf(LogBackupKey(entity)) is { } running
+                && DateTimeOffset.UtcNow - running.StartedAt < LogBackupGrace))
             return;
 
         var lagging = states

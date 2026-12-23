@@ -19,6 +19,9 @@ public sealed class FakeResourceCache : IResourceCache
     public void Set<T>(params T[] resources) where T : class, IKubernetesObject<V1ObjectMeta>
         => _resources[typeof(T)] = [.. resources];
 
+    /// <summary>Nothing is known any more.</summary>
+    public void Clear() => _resources.Clear();
+
     /// <summary>A watched child carrying the stamp of its owner.</summary>
     public void SetStamped(string kind, string ns, string name, IKubernetesObject<V1ObjectMeta> owner)
         => _children[(kind, ns, name)] = new ChildMetadata($"uid-{name}", "1", null, new Dictionary<string, string>

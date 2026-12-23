@@ -133,9 +133,8 @@ public record AgDatabaseStateInfo(
     long LogSendQueueSize,
     long RedoQueueSize,
     // Suspension is not a synchronization_state_desc value (a suspended database reports
-    // NOT SYNCHRONIZING there): it comes from drs.is_suspended / suspend_reason_desc.
+    // NOT SYNCHRONIZING there): it comes from drs.is_suspended.
     bool IsSuspended = false,
-    string? SuspendReason = null,
     // drs.last_hardened_lsn, as seen by the replica that answered.
     decimal? LastHardenedLsn = null,
     // drs.redo_rate, KB/s of log redone on this replica (0 when idle).
@@ -370,7 +369,8 @@ public interface ISqlAgManager
 
     /// <summary>BACKUP LOG of a database into a new file of <paramref name="folder"/> (created when
     /// missing); returns the file.</summary>
-    Task<string> BackupLogAsync(Microsoft.Data.SqlClient.SqlConnection connection, string database, string folder, DateTime utcNow, CancellationToken ct = default);
+    Task<string> BackupLogAsync(Microsoft.Data.SqlClient.SqlConnection connection, string database, string folder, DateTime utcNow, CancellationToken ct = default,
+        TimeSpan? timeout = null);
 
     /// <summary>Deletes the SQL Server backup files of <paramref name="folder"/> with this extension that
     /// are older than <paramref name="cutoff"/> (xp_delete_file: only valid backup files, only that

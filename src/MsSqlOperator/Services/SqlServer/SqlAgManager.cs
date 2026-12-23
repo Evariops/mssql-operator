@@ -695,10 +695,16 @@ public partial class SqlAgManager : ISqlAgManager
         WHERE ag.name = @name
         """;
 
+    /// <summary>The same order on every read: two reads compare row by row, and a status built from
+    /// them does not change because the engine returned its rows in another order.</summary>
+    private const string ReplicaStatesOrder = " ORDER BY ar.replica_server_name";
+
+    private const string DatabaseStatesOrder = " ORDER BY d.name, ar.replica_server_name";
+
     public async Task<List<AgReplicaStateInfo>> GetReplicaStatesAsync(SqlConnection connection, string agName, CancellationToken ct = default)
     {
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = ReplicaStatesQuery;
+        cmd.CommandText = ReplicaStatesQuery + ReplicaStatesOrder;
         cmd.Parameters.AddWithValue("@name", agName);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         return await ReadReplicaStatesAsync(reader, ct);
@@ -865,7 +871,8 @@ public partial class SqlAgManager : ISqlAgManager
         return files;
     }
 
-    public async Task<string> BackupLogAsync(SqlConnection connection, string database, string folder, DateTime utcNow, CancellationToken ct = default)
+    public async Task<string> BackupLogAsync(SqlConnection connection, string database, string folder, DateTime utcNow, CancellationToken ct = default,
+        TimeSpan? timeout = null)
     {
         var file = $"{folder.TrimEnd('/')}/{database}_{utcNow:yyyyMMdd'T'HHmmssfff}Z.trn";
         await using var cmd = connection.CreateCommand();
@@ -873,8 +880,8 @@ public partial class SqlAgManager : ISqlAgManager
         cmd.CommandText = $"EXEC master.dbo.xp_create_subdir @folder; BACKUP LOG {SqlQuoting.QuoteIdentifier(database)} TO DISK = @file WITH COMPRESSION;";
         cmd.Parameters.AddWithValue("@folder", folder);
         cmd.Parameters.AddWithValue("@file", file);
-        // Within the reconcile budget: a log too large to back up in time is reported, not hung on.
-        cmd.CommandTimeout = 100;
+        // By default within the reconcile budget: a log too large to back up in time is reported, not hung on.
+        cmd.CommandTimeout = (int)(timeout ?? TimeSpan.FromSeconds(100)).TotalSeconds;
         try
         {
             await cmd.ExecuteNonQueryAsync(ct);
@@ -972,7 +979,6 @@ public partial class SqlAgManager : ISqlAgManager
             ISNULL(drs.log_send_queue_size, 0),
             ISNULL(drs.redo_queue_size, 0),
             ISNULL(drs.is_suspended, 0),
-            drs.suspend_reason_desc,
             drs.last_hardened_lsn,
             ISNULL(drs.redo_rate, 0)
         FROM sys.dm_hadr_database_replica_states drs
@@ -990,7 +996,7 @@ public partial class SqlAgManager : ISqlAgManager
         CancellationToken ct)
     {
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = DatabaseStatesQuery + " AND (@db IS NULL OR d.name = @db)";
+        cmd.CommandText = DatabaseStatesQuery + " AND (@db IS NULL OR d.name = @db)" + DatabaseStatesOrder;
         cmd.Parameters.AddWithValue("@name", agName);
         cmd.Parameters.Add("@db", System.Data.SqlDbType.NVarChar, 128).Value = (object?)database ?? DBNull.Value;
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -1011,9 +1017,8 @@ public partial class SqlAgManager : ISqlAgManager
                 LogSendQueueSize: reader.GetInt64(5),
                 RedoQueueSize: reader.GetInt64(6),
                 IsSuspended: reader.GetBoolean(7),
-                SuspendReason: reader.IsDBNull(8) ? null : reader.GetString(8),
-                LastHardenedLsn: reader.IsDBNull(9) ? null : reader.GetDecimal(9),
-                RedoRate: reader.GetInt64(10)
+                LastHardenedLsn: reader.IsDBNull(8) ? null : reader.GetDecimal(8),
+                RedoRate: reader.GetInt64(9)
             ));
         }
         return databases;

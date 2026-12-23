@@ -17,6 +17,49 @@ public class AgTransitionsTests
     public void NothingChanged_NoTransition() => Assert.Empty(AgTransitions.Diff(Snapshot("sales-0"), Snapshot("sales-0")));
 
     [Fact]
+    public void TheOrderOfTheRows_IsNoChange()
+    {
+        var before = Snapshot("sales-0");
+        before = before with { Databases = [.. before.Databases, new DatabaseState("Billing", "sales-1", "SYNCHRONIZED", false)] };
+        var after = before with { Replicas = [.. before.Replicas.Reverse()], Databases = [.. before.Databases.Reverse()] };
+
+        Assert.Empty(AgTransitions.Diff(before, after));
+    }
+
+    [Fact]
+    public void TheDatabasesThatChanged_ComeInOrder()
+    {
+        var before = Snapshot("sales-0") with
+        {
+            Databases = [.. new[] { "C", "A", "B" }.Select(d => new DatabaseState(d, "sales-1", "SYNCHRONIZED", false))],
+        };
+        var after = before with { Databases = [.. before.Databases.Select(d => d.Database == "B" ? d : d with { SynchronizationState = "SYNCHRONIZING" })] };
+
+        Assert.Equal(["A@sales-1", "C@sales-1"], AgTransitions.Diff(before, after).Select(t => t.Subject));
+    }
+
+    [Fact]
+    public void Store_AReportIsServedWithTheReadItComesFrom_WhileFresh()
+    {
+        var clock = new FakeTimeProvider();
+        clock.SetUtcNow(DateTimeOffset.UnixEpoch);
+        var store = new AgStateStore(clock);
+        var report = new AgHealthReport(true, "sales-0", [], [], [], ["sales-0"], []);
+        store.Update("db", "sales", Snapshot("sales-0"), report);
+        Assert.Same(report, store.FreshReport("db", "sales"));
+        Assert.False(store.HasNoPrimary("db", "sales"));
+        Assert.False(store.HasNoPrimary("db", "unknown"));
+
+        // A later read of another kind: the report is no longer the last word.
+        store.Update("db", "sales", Snapshot(null));
+        Assert.Null(store.FreshReport("db", "sales"));
+        Assert.True(store.HasNoPrimary("db", "sales"));
+
+        clock.Advance(TimeSpan.FromSeconds(31));
+        Assert.False(store.HasNoPrimary("db", "sales"));
+    }
+
+    [Fact]
     public void EveryChange_IsATransition()
     {
         var transitions = AgTransitions.Diff(Snapshot("sales-0"), Snapshot("sales-1", r1Connected: false, dbSuspended: true, role1: "PRIMARY"));

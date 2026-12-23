@@ -193,16 +193,16 @@ public static class ElectionCore
     public static string? MostAdvanced(AgObservation obs, IReadOnlyCollection<string> candidates)
     {
         var replicas = obs.Replicas.Where(r => candidates.Contains(r.Name)).ToList();
-        if (replicas.Count == 0)
-            return null;
+        // The highest LSN any candidate has of each database: a database no candidate has holds nobody back.
+        var highest = new Dictionary<string, decimal>(StringComparer.Ordinal);
         foreach (var r in replicas)
-        {
-            var best = obs.Databases.All(db => replicas.All(o => Lsn(r, db) >= Lsn(o, db)));
-            if (best)
-                return r.Name;
-        }
-        return null;
+            foreach (var (db, lsn) in r.HardenedLsn ?? EmptyLsn)
+                if (lsn > highest.GetValueOrDefault(db))
+                    highest[db] = lsn;
+        return replicas.FirstOrDefault(r => highest.All(h => Lsn(r, h.Key) >= h.Value))?.Name;
     }
+
+    private static readonly IReadOnlyDictionary<string, decimal> EmptyLsn = new Dictionary<string, decimal>();
 
     private static decimal Lsn(ReplicaObservation r, string db) => r.HardenedLsn?.GetValueOrDefault(db) ?? 0m;
 

@@ -820,7 +820,7 @@ public partial class SqlAvailabilityGroupController(
         // The freshness of the health check, and the operations in progress, as metrics.
         metrics.AgHealthChecked(ns, name, entity.Spec.Replicas.Count);
         // The read goes to the state store.
-        var transitions = stateStore?.Update(ns, name, Services.Health.AgStateStore.FromHealth(name, health, timeProvider.GetUtcNow())) ?? [];
+        var transitions = stateStore?.Update(ns, name, Services.Health.AgStateStore.FromHealth(name, health, timeProvider.GetUtcNow()), health) ?? [];
         // Every reconcile (a CR change, a pod event routed here) signals the AG's actor.
         supervisor?.Signal(entity, "reconcile");
         // The endpoints this read reached, and those it could not.
@@ -1120,7 +1120,7 @@ public partial class SqlAvailabilityGroupController(
         logger.LogDebug("AG {Ag} transitions: {Transitions}", entity.Metadata.Name,
             string.Join("; ", transitions.Select(t => $"{t.Kind} {t.Subject} {t.From}→{t.To}")));
         await Services.Health.AgdWakeup.WakeAsync(kubernetesClient, runtimes, entity.Metadata.NamespaceProperty, entity.Metadata.Name,
-            transitions, ct);
+            transitions, ct, resourceCache);
     }
 
     /// <summary>The operations in progress on the AG, with when they started.</summary>
@@ -1325,6 +1325,7 @@ public partial class SqlAvailabilityGroupController(
         ResurrectionSettled.TryRemove(MemoryKey(entity), out _);
         HandoffMarked.TryRemove(MemoryKey(entity), out _);
         settledChecks?.Forget(MemoryKey(entity));
+        electionShell?.Forget(entity);
         agHealthChecker.Forget(entity.Metadata.NamespaceProperty, entity.Metadata.Name);
         failoverOrchestrator.Forget(entity.Metadata.NamespaceProperty, entity.Metadata.Name);
         QuorumConverging.TryRemove(entity.Metadata.Uid ?? entity.Metadata.Name, out _);
