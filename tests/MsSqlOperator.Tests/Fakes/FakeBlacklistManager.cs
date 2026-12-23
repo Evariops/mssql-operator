@@ -11,7 +11,6 @@ public sealed class FakeBlacklistManager : FakeBase, IBlacklistManager
     public int GetBlacklistedNodesCallCount { get; private set; }
 
     public Dictionary<string, DateTime> BlacklistedNodes { get; set; } = [];
-    public Func<string, bool> IsBlacklisted { get; set; } = _ => false;
 
     public Task<IReadOnlyDictionary<string, DateTime>> GetBlacklistedNodesAsync(CancellationToken ct)
         => Reply<IReadOnlyDictionary<string, DateTime>>([], () =>
@@ -25,7 +24,4 @@ public sealed class FakeBlacklistManager : FakeBase, IBlacklistManager
 
     public Task RemoveNodeAsync(string nodeName, CancellationToken ct)
         => Reply([nodeName], () => RemoveNodeCalls.Add(nodeName), ct);
-
-    public Task<bool> IsBlacklistedAsync(string nodeName, CancellationToken ct)
-        => Reply([nodeName], () => IsBlacklisted(nodeName), ct);
 }

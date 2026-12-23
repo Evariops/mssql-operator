@@ -123,21 +123,4 @@ public class BlacklistManagerTests
 
         Assert.Empty(_k8sClient.Updated<V1ConfigMap>());
     }
-
-    [Fact]
-    public async Task IsBlacklisted_NodeInList_ReturnsTrue()
-    {
-        _k8sClient.SetGet("mssql-failover-blacklist", "default",
-            ConfigMap("node-1: \"2026-05-10T14:30:00.0000000Z\""));
-
-        Assert.True(await _manager.IsBlacklistedAsync("node-1", CancellationToken.None));
-    }
-
-    [Fact]
-    public async Task IsBlacklisted_NodeNotInList_ReturnsFalse()
-    {
-        _k8sClient.SetGet("mssql-failover-blacklist", "default", ConfigMap(""));
-
-        Assert.False(await _manager.IsBlacklistedAsync("node-1", CancellationToken.None));
-    }
 }

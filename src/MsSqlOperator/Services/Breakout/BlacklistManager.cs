@@ -10,7 +10,6 @@ public interface IBlacklistManager
     Task<IReadOnlyDictionary<string, DateTime>> GetBlacklistedNodesAsync(CancellationToken ct);
     Task AddNodeAsync(string nodeName, CancellationToken ct);
     Task RemoveNodeAsync(string nodeName, CancellationToken ct);
-    Task<bool> IsBlacklistedAsync(string nodeName, CancellationToken ct);
 }
 
 public class BlacklistManager(
@@ -78,12 +77,6 @@ public class BlacklistManager(
                 logger.LogDebug("Blacklist ConfigMap conflict (attempt {Attempt}); re-reading", attempt + 1);
             }
         }
-    }
-
-    public async Task<bool> IsBlacklistedAsync(string nodeName, CancellationToken ct)
-    {
-        var nodes = await GetBlacklistedNodesAsync(ct);
-        return nodes.ContainsKey(nodeName);
     }
 
     private Task<V1ConfigMap?> ReadConfigMapAsync(CancellationToken ct)
