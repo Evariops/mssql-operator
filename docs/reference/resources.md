@@ -376,7 +376,7 @@ spec:
 | `target` | required | `instances`, `availabilityGroups` and/or `matchLabels`, in the same namespace. |
 | `databases` / `databaseFilter` | | Database names, or a `pattern` with `exclude`. |
 | `inline[]` | | `name`, `schema` (`dbo`), `definition`. |
-| `github` | | `repository` (`owner/repo`), `ref.tag` or `ref.sha`, `paths[]`, `include` / `exclude` globs, `authSecretRef`. |
+| `github` | | `repository` (`owner/repo`), `ref.tag` or `ref.sha`, `paths[]` (files), `include` / `exclude` globs on the `.sql` files, `authSecretRef`. At most 32 MB of scripts. |
 | `sync.intervalMinutes` | `30` | Check interval for GitHub sources. |
 | `sync.followLatestRelease` / `releaseFilter` | `false` | Deploys the latest matching release. |
 | `deploymentOptions.transactional` | `true` | Each procedure is always applied in its own transaction. With `true`, `strategy: DropAndCreate` is ignored: a procedure is never dropped first. |

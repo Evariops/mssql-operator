@@ -80,6 +80,16 @@ public class S3ClientTests
     }
 
     [Fact]
+    public async Task ObjectLargerThanTheClientAccepts_FailsInsteadOfFillingTheMemory()
+    {
+        using var client = new HttpClient(new CapturingHandler { Body = new string('x', S3Client.MaxResponseBytes + 1) })
+        {
+            MaxResponseContentBufferSize = S3Client.MaxResponseBytes,
+        };
+        await Assert.ThrowsAsync<HttpRequestException>(() => new S3Client(client).GetObjectAsync(Conn, "k"));
+    }
+
+    [Fact]
     public async Task PathTraversalKey_Rejected()
     {
         //

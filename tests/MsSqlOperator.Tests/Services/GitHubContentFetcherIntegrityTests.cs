@@ -35,8 +35,12 @@ public class GitHubContentFetcherIntegrityTests
             $$"""{"path": "{{b.path}}", "type": "blob", "sha": "{{b.sha}}"}"""))}}]}
         """;
 
-    private static string BlobJson(byte[] content) =>
-        $$"""{"content": "{{Convert.ToBase64String(content)}}", "encoding": "base64"}""";
+    /// <summary>A blob asked for raw: its bytes, not JSON.</summary>
+    private static HttpResponseMessage Raw(HttpRequestMessage request, byte[] content)
+    {
+        Assert.Equal("application/vnd.github.raw+json", request.Headers.Accept.ToString());
+        return new(HttpStatusCode.OK) { Content = new ByteArrayContent(content) };
+    }
 
     private static string TagRefJson(string type, string sha) =>
         $$"""{"object": {"type": "{{type}}", "sha": "{{sha}}"} }""";
@@ -57,7 +61,7 @@ public class GitHubContentFetcherIntegrityTests
         var blobSha = GitBlobSha(content);
         var fetcher = Fetcher(req => req.RequestUri!.AbsolutePath.Contains("/git/trees/")
             ? Json(TreeJson(("procs/p.sql", blobSha)))
-            : Json(BlobJson(content)));
+            : Raw(req, content));
 
         var files = await fetcher.FetchFilesAsync(
             new GitHubSourceSpec { Repository = "o/r", Include = ["procs/**"] }, CommitSha, null);
@@ -72,7 +76,7 @@ public class GitHubContentFetcherIntegrityTests
         var tampered = Encoding.UTF8.GetBytes("EXEC xp_cmdshell 'evil'");
         var fetcher = Fetcher(req => req.RequestUri!.AbsolutePath.Contains("/git/trees/")
             ? Json(TreeJson(("p.sql", GitBlobSha(announced))))
-            : Json(BlobJson(tampered)));
+            : Raw(req, tampered));
 
         var act = () => fetcher.FetchFilesAsync(
             new GitHubSourceSpec { Repository = "o/r", Include = ["**"] }, CommitSha, null);
@@ -102,7 +106,7 @@ public class GitHubContentFetcherIntegrityTests
             ? Json("""{"message": "Not Found"}""", HttpStatusCode.NotFound)
             : req.RequestUri!.AbsolutePath.Contains("/git/trees/")
                 ? Json(TreeJson(("p.sql", GitBlobSha(content))))
-                : Json(BlobJson(content));
+                : Raw(req, content);
 
         var authorized = new GitHubContentFetcher(new HttpClient(new StubHandler(Private)), cache);
         Assert.Single(await authorized.FetchFilesAsync(source, CommitSha, "tenant-a-token"));
@@ -124,7 +128,7 @@ public class GitHubContentFetcherIntegrityTests
             requests++;
             return req.RequestUri!.AbsolutePath.Contains("/git/trees/")
                 ? Json(TreeJson(("p.sql", GitBlobSha(content))))
-                : Json(BlobJson(content));
+                : Raw(req, content);
         }
 
         await new GitHubContentFetcher(new HttpClient(new StubHandler(Counting)), cache).FetchFilesAsync(source, CommitSha, "t");
@@ -144,12 +148,14 @@ public class GitHubContentFetcherIntegrityTests
         Assert.Equal(HttpStatusCode.NotFound, ex.StatusCode);
     }
 
-    [Fact]
-    public async Task RateLimited403_ThrowsTypedException()
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public async Task RateLimited_ThrowsTypedException(HttpStatusCode status)
     {
         var fetcher = Fetcher(_ =>
         {
-            var resp = new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("{}") };
+            var resp = new HttpResponseMessage(status) { Content = new StringContent("{}") };
             resp.Headers.Add("X-RateLimit-Remaining", "0");
             resp.Headers.Add("X-RateLimit-Reset", "4102444800");
             return resp;
