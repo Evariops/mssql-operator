@@ -135,6 +135,10 @@ public class ProcDeployerLoginManagerTests
         Assert.Empty(_users.CreateDatabaseUserCalls);
     }
 
+    /// <summary>A session as the real factory opens it: its data source is "host,port".</summary>
+    private static Microsoft.Data.SqlClient.SqlConnection PrimaryOf(string ag, int ordinal)
+        => new($"Server={SqlQuoting.BuildAgPodFqdn(ag, ordinal, "default")},1433");
+
     [Fact]
     public async Task AcquireAsync_CreatesLoginOnEveryReplica_WithConsistentSid_ForAvailabilityGroup()
     {
@@ -143,11 +147,14 @@ public class ProcDeployerLoginManagerTests
         _k8s.SetGet("ag", "default", new SqlAvailabilityGroup { Metadata = new V1ObjectMeta { Name = "ag", Uid = "uid-ag" } });
 
         var ag = new ResolvedTarget("SqlAvailabilityGroup", "ag", "default", "ag.default.svc.cluster.local", 1433, "saPwd!", 3);
-        await using var lease = await _manager.AcquireAsync(ag, new Microsoft.Data.SqlClient.SqlConnection(), ["AppDb"], CancellationToken.None);
+        await using var lease = await _manager.AcquireAsync(ag, PrimaryOf("ag", 1), ["AppDb"], CancellationToken.None);
 
-        // Each of the 3 replicas re-creates the login with the primary's SID so the database-user
+        // The primary gives the SID; the two others re-create the login with it so the database-user
         // mapping survives a failover.
-        Assert.Equal(3, _users.CreateLoginCalls.Count(c => c.Login == LoginName && c.Sid is not null && c.Sid.SequenceEqual(sid)));
+        Assert.Null(_users.CreateLoginCalls[0].Sid);
+        Assert.Equal(2, _users.CreateLoginCalls.Count(c => c.Login == LoginName && c.Sid is not null && c.Sid.SequenceEqual(sid)));
+        Assert.Equal([SqlQuoting.BuildAgPodFqdn("ag", 0, "default"), SqlQuoting.BuildAgPodFqdn("ag", 2, "default")],
+            _connFactory.ProfileCalls.Select(c => c.Host).Order());
     }
 
     [Fact]
@@ -160,8 +167,22 @@ public class ProcDeployerLoginManagerTests
         _k8s.SetGet("ag2", "default", new SqlAvailabilityGroup { Metadata = new V1ObjectMeta { Name = "ag2", Uid = "uid-ag2" } });
 
         var ag = new ResolvedTarget("SqlAvailabilityGroup", "ag2", "default", "ag2.default.svc.cluster.local", 1433, "saPwd!", 3);
-        await using var lease = await _manager.AcquireAsync(ag, new Microsoft.Data.SqlClient.SqlConnection(), ["AppDb"], CancellationToken.None);
+        await using var lease = await _manager.AcquireAsync(ag, PrimaryOf("ag2", 0), ["AppDb"], CancellationToken.None);
 
-        Assert.Equal(4, _users.AlterLoginPasswordCalls.Count); // primary + 3 replicas
+        Assert.Equal(3, _users.AlterLoginPasswordCalls.Count); // the primary once, and the 2 others
+    }
+
+    [Fact]
+    public async Task AcquireAsync_PrimaryNotAmongTheReplicas_EveryReplicaIsHandled()
+    {
+        // Reached under another name: none is skipped, at the cost of reading the primary twice.
+        _users.LoginExists = _ => true;
+        _users.PasswordMatches = (_, _) => false;
+        _k8s.SetGet("ag3", "default", new SqlAvailabilityGroup { Metadata = new V1ObjectMeta { Name = "ag3", Uid = "uid-ag3" } });
+
+        var ag = new ResolvedTarget("SqlAvailabilityGroup", "ag3", "default", "ag3-listener", 1433, "saPwd!", 3);
+        await using var lease = await _manager.AcquireAsync(ag, new Microsoft.Data.SqlClient.SqlConnection("Server=ag3-listener,1433"), ["AppDb"], CancellationToken.None);
+
+        Assert.Equal(4, _users.AlterLoginPasswordCalls.Count);
     }
 }

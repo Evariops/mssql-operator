@@ -52,14 +52,15 @@ public static class TargetConnections
     /// One connection per server, opened in parallel with <see cref="SqlProfile.DdlFanout"/>
     /// (3 s, no retry, DDL commands and session settings) — a dead replica costs seconds, not the
     /// retries of the regular profile, and does not stop the others: it is returned in <c>Failed</c>.
-    /// The caller disposes the open ones.
+    /// The caller disposes the open ones. <paramref name="exceptHost"/> is left out: the caller
+    /// already works on it.
     /// </summary>
     public static async Task<(List<(SqlConnection Connection, string? ReplicaName)> Open, List<(string Server, string Error)> Failed)>
         OpenEveryServerPartialAsync(ResolvedTarget target, ISqlConnectionFactory connectionFactory, IKubernetesClient kubernetesClient,
-            CancellationToken ct)
+            CancellationToken ct, string? exceptHost = null)
     {
         var servers = await EveryServerAsync(target, kubernetesClient, ct);
-        var attempts = await Task.WhenAll(servers.Select(async server =>
+        var attempts = await Task.WhenAll(servers.Where(s => !s.Host.Equals(exceptHost, StringComparison.OrdinalIgnoreCase)).Select(async server =>
         {
             SqlConnection? conn = null;
             try
@@ -88,9 +89,9 @@ public static class TargetConnections
     /// </summary>
     public static async Task<List<(string Server, string Error)>> ForEveryServerAsync(ResolvedTarget target,
         ISqlConnectionFactory connectionFactory, IKubernetesClient kubernetesClient,
-        Func<SqlConnection, string?, Task> action, CancellationToken ct)
+        Func<SqlConnection, string?, Task> action, CancellationToken ct, string? exceptHost = null)
     {
-        var (open, failed) = await OpenEveryServerPartialAsync(target, connectionFactory, kubernetesClient, ct);
+        var (open, failed) = await OpenEveryServerPartialAsync(target, connectionFactory, kubernetesClient, ct, exceptHost);
         try
         {
             foreach (var (connection, replicaName) in open)
