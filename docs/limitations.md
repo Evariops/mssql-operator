@@ -18,7 +18,7 @@ After a failover, redundancy can take longer to come back than writes. The old p
 
 The topology of an AG is fixed at creation: `spec.replicas.count` and the endpoint port are immutable, and changing the number of replicas requires a new AG. An AG also lives in a single Kubernetes cluster; distributed availability groups and replicas in other clusters are not supported, so there is no disaster recovery site beyond backups.
 
-Safety level 2 is not safe to enforce. Its correctness relies on a timing inequality between the quorum watchdog and the election delay, and the SQL Agent behaviour measured during a partition breaks it by about one second ([Safety mechanisms](architecture/safety.md#level-2-protocol-experimental)). Safety level 3 has not been through a chaos campaign. The recommended ceiling is 1.
+Safety level 2 is not safe to enforce. Its correctness relies on a timing inequality between the quorum watchdog and the election delay, and the SQL Agent behaviour measured during a partition breaks it by about one second ([Safety mechanisms](architecture/safety.md#level-2-protocol-experimental)). The simulation of the protocol also found four sequences of faults, most of them with a frozen primary, that break its invariants ([Decision core and simulation](architecture/safety.md#decision-core-and-simulation)). Safety level 3 has not been through a chaos campaign. The recommended ceiling is 1.
 
 Finally, the chaos campaigns had blind spots. The three replicas shared one node and used local storage, so a node failure was always a total outage rather than a failover, and fencing by VolumeAttachment removal is covered by unit tests but was not exercised on real hardware.
 
