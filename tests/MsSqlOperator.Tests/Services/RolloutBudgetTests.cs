@@ -63,6 +63,7 @@ public class RolloutBudgetTests
     [Fact]
     public async Task ReservationThatCannotBeWritten_TheRolloutWaits()
     {
+        _clock.SkipDelays = true; // between two attempts
         _k8s.StoreWrites = false;
         _k8s.SetGet("mssql-operator-rollout-slots", "op", new V1Lease { Metadata = new V1ObjectMeta { Name = "mssql-operator-rollout-slots" } });
         _k8s.PatchMetadataFailure = new k8s.Autorest.HttpOperationException("409 resourceVersion test failed");
