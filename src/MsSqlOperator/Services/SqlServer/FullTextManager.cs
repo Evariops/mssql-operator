@@ -40,62 +40,30 @@ public class FullTextManager(ILogger<FullTextManager> logger) : IFullTextManager
     {
         try
         {
-            await using var installedCmd = connection.CreateCommand();
-            installedCmd.CommandText = "SELECT CAST(ISNULL(FULLTEXTSERVICEPROPERTY('IsFullTextInstalled'), 0) AS INT)";
-            var installed = Convert.ToInt32(await installedCmd.ExecuteScalarAsync(ct)) == 1;
-            if (!installed)
-                return FullTextStatusInfo.NotInstalled;
-
-            // 'UpgradeOption' is NOT a FULLTEXTSERVICEPROPERTY
-            // property (valid ones: ConnectTimeout, DataTimeout, IsFulltextInstalled,
-            // LoadOSResources, ResourceUsage, VerifySignature) — the previous call always returned
-            // NULL and the whole detection was inert. The documented getter is sp_fulltext_service
-            // with a NULL @value. And on SQL Server 2022+ (major 16) the option itself is removed
-            // (the Import value no longer exists), so there is nothing to read or to recommend.
-            var upgradeOption = "Unknown";
-            try
-            {
-                await using var versionCmd = connection.CreateCommand();
-                versionCmd.CommandText = "SELECT CONVERT(INT, SERVERPROPERTY('ProductMajorVersion'))";
-                var major = Convert.ToInt32(await versionCmd.ExecuteScalarAsync(ct));
-
-                if (major >= 16)
-                {
-                    upgradeOption = "NotApplicable";
-                }
-                else
-                {
-                    await using var upgradeCmd = connection.CreateCommand();
-                    upgradeCmd.CommandText = "EXEC sp_fulltext_service @action = N'upgrade_option'";
-                    upgradeOption = Convert.ToInt32(await upgradeCmd.ExecuteScalarAsync(ct)) switch
-                    {
-                        0 => "Rebuild",
-                        1 => "Reset",
-                        2 => "Import",
-                        _ => "Unknown",
-                    };
-                }
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogDebug(ex, "Could not read the full-text upgrade_option; reporting Unknown");
-            }
-
+            int major;
             var populations = new List<FullTextPopulationInfo>();
-            await using (var popCmd = connection.CreateCommand())
+            await using (var cmd = connection.CreateCommand())
             {
                 // sys.dm_fts_index_population only holds rows for crawls that are queued or running,
                 // so any row here is an in-flight population — the exact thing a pod restart or a
                 // rolling update must not interrupt.
-                popCmd.CommandText = """
-                    SELECT
-                        DB_NAME(p.database_id),
-                        ISNULL(p.population_type_description, 'UNKNOWN'),
-                        ISNULL(p.status_description, 'UNKNOWN'),
-                        p.start_time
-                    FROM sys.dm_fts_index_population p
+                cmd.CommandText = """
+                    DECLARE @installed int = ISNULL(CAST(FULLTEXTSERVICEPROPERTY('IsFullTextInstalled') AS int), 0);
+                    SELECT @installed, CONVERT(int, SERVERPROPERTY('ProductMajorVersion'));
+                    IF @installed = 1
+                        SELECT
+                            DB_NAME(p.database_id),
+                            ISNULL(p.population_type_description, 'UNKNOWN'),
+                            ISNULL(p.status_description, 'UNKNOWN'),
+                            p.start_time
+                        FROM sys.dm_fts_index_population p;
                     """;
-                await using var reader = await popCmd.ExecuteReaderAsync(ct);
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                await reader.ReadAsync(ct);
+                if (reader.GetInt32(0) != 1)
+                    return FullTextStatusInfo.NotInstalled;
+                major = reader.GetInt32(1);
+                await reader.NextResultAsync(ct);
                 while (await reader.ReadAsync(ct))
                 {
                     populations.Add(new FullTextPopulationInfo(
@@ -106,7 +74,7 @@ public class FullTextManager(ILogger<FullTextManager> logger) : IFullTextManager
                 }
             }
 
-            return new FullTextStatusInfo(true, upgradeOption, populations);
+            return new FullTextStatusInfo(true, await UpgradeOptionAsync(connection, major, ct), populations);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -117,4 +85,32 @@ public class FullTextManager(ILogger<FullTextManager> logger) : IFullTextManager
         }
     }
 
+    /// <summary>
+    /// 'UpgradeOption' is not a FULLTEXTSERVICEPROPERTY property (the valid ones: ConnectTimeout,
+    /// DataTimeout, IsFulltextInstalled, LoadOSResources, ResourceUsage, VerifySignature): asked there, it
+    /// is always NULL. The documented getter is sp_fulltext_service without a value. SQL Server 2022
+    /// (major 16) removed the option, so there is nothing to read or to recommend.
+    /// </summary>
+    private async Task<string> UpgradeOptionAsync(SqlConnection connection, int major, CancellationToken ct)
+    {
+        if (major >= 16)
+            return "NotApplicable";
+        try
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = "EXEC sp_fulltext_service @action = N'upgrade_option'";
+            return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) switch
+            {
+                0 => "Rebuild",
+                1 => "Reset",
+                2 => "Import",
+                _ => "Unknown",
+            };
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogDebug(ex, "Could not read the full-text upgrade_option; reporting Unknown");
+            return "Unknown";
+        }
+    }
 }
