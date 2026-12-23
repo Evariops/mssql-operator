@@ -45,12 +45,6 @@ public sealed class ReconcilerHostedService(
 
         var ns = options.ResolveNamespace();
         var leaseLock = new LeaseLock(client, ns, options.LeaseName, options.Identity);
-        var config = new LeaderElectionConfig(leaseLock)
-        {
-            LeaseDuration = options.LeaseDuration,
-            RenewDeadline = options.RenewDeadline,
-            RetryPeriod = options.RetryPeriod,
-        };
 
         // A process that loses the Lease never re-elects in-process. Another replica
         // may already be reconciling; the only safe state for this process is gone. Kubernetes
@@ -58,8 +52,18 @@ public sealed class ReconcilerHostedService(
         // semantics). The residual window between the lease actually expiring on the API
         // server and OnStoppedLeading firing here cannot be closed without storage fencing —
         // other safeguards reduce the blast radius of that window.
-        using var leaderScope = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        using var elector = new LeaderElector(config);
+        //
+        // The term ends with the renewals (ElectionLock) or with the process. The elector runs under it too:
+        // it leaves its last renewal running when it gives up, which could take back a Lease just released.
+        using var term = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        using var leaderScope = CancellationTokenSource.CreateLinkedTokenSource(term.Token);
+        var electionLock = new ElectionLock(leaseLock, options.RenewDeadline, options.RetryPeriod, term, logger);
+        using var elector = new LeaderElector(new LeaderElectionConfig(electionLock)
+        {
+            LeaseDuration = options.LeaseDuration,
+            RenewDeadline = options.RenewDeadline,
+            RetryPeriod = options.RetryPeriod,
+        });
 
         // Completed exactly once from the elector callback thread; replaces the racy
         // local-variable handoff (written in OnStartedLeading, read in finally).
@@ -67,6 +71,7 @@ public sealed class ReconcilerHostedService(
 
         elector.OnStartedLeading += () =>
         {
+            electionLock.Lead();
             logger.LogInformation("Acquired leadership ({Identity}); starting reconcilers", options.Identity);
             reconcileMetrics?.SetLeader(true);
             // A new epoch, above every one seen, before anything is reconciled.
@@ -77,7 +82,7 @@ public sealed class ReconcilerHostedService(
         elector.OnStoppedLeading += () =>
         {
             reconcileMetrics?.SetLeader(false);
-            leaderScope.Cancel();
+            term.Cancel();
             longOperations?.Stop();
             if (stoppingToken.IsCancellationRequested)
                 return; // normal shutdown, not a leadership loss
@@ -97,22 +102,22 @@ public sealed class ReconcilerHostedService(
 
         try
         {
-            await elector.RunUntilLeadershipLostAsync(stoppingToken).ConfigureAwait(false);
+            await elector.RunUntilLeadershipLostAsync(term.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (term.IsCancellationRequested)
         {
-            // shutting down
+            // shutting down, or the end of the term, which OnStoppedLeading answered
         }
         catch (Exception e)
         {
-            // Election machinery failed (e.g. API server unreachable before any acquisition):
-            // same answer — stop the process, let Kubernetes restart it.
+            // Not an unreachable API server, which a standby waits out and a leader until its renew
+            // deadline: the election machinery itself. Stop the process, let Kubernetes restart it.
             logger.LogCritical(e, "Leader election failed; terminating the process");
             lifetime.StopApplication();
         }
         finally
         {
-            leaderScope.Cancel();
+            term.Cancel();
             if (runnersStarted.Task is { IsCompletedSuccessfully: true } started)
             {
                 try { await (await started.ConfigureAwait(false)).ConfigureAwait(false); }

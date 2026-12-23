@@ -2,8 +2,8 @@ namespace MsSqlOperator.Operator.Registration;
 
 /// <summary>
 /// A leader that loses its Lease must have stopped acting before anyone else can take it.
-/// It notices the loss at the latest <c>renewDeadline + retryPeriod</c> after its last renewal, then
-/// needs <c>exitDelay</c> to stop; another candidate can acquire <c>leaseDuration</c> after that
+/// Its term ends at the latest <c>renewDeadline + retryPeriod</c> after its last renewal
+/// (<see cref="ElectionLock"/>), then it needs <c>exitDelay</c> to stop; another candidate can acquire <c>leaseDuration</c> after that
 /// renewal. With the former defaults (15 s / 10 s / 2 s, 5 s to exit) the margin was negative: two
 /// writers could overlap by 2 s.
 /// </summary>
