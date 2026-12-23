@@ -443,6 +443,13 @@ public sealed class KubernetesClientAdapter(IKubernetes client, IResourceCache? 
     public async Task DeleteAsync<T>(T entity, CancellationToken ct = default)
         where T : class, IKubernetesObject<V1ObjectMeta>
     {
+        // This pod, not the one its StatefulSet may have put in its place meanwhile.
+        if (entity is V1Pod { Metadata.Uid: { Length: > 0 } uid })
+        {
+            await DeletePodCoreAsync(entity.Metadata.Name, entity.Metadata.NamespaceProperty, null, uid, ct);
+            return;
+        }
+
         var gc = Generic<T>();
         var ns = entity.Metadata.NamespaceProperty;
         var name = entity.Metadata.Name;
@@ -564,7 +571,7 @@ public sealed class KubernetesClientAdapter(IKubernetes client, IResourceCache? 
     public Task ForceDeletePodAsync(string name, string @namespace, CancellationToken ct = default, string? uid = null)
         => DeletePodCoreAsync(name, @namespace, 0, uid, ct);
 
-    private async Task DeletePodCoreAsync(string name, string @namespace, int gracePeriodSeconds, string? uid, CancellationToken ct)
+    private async Task DeletePodCoreAsync(string name, string @namespace, int? gracePeriodSeconds, string? uid, CancellationToken ct)
     {
         // Every option goes in the body: with a body, the API server ignores the query parameters.
         var options = new V1DeleteOptions

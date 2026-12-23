@@ -69,6 +69,19 @@ public class PodDeletionPreconditionTests
     }
 
     [Fact]
+    public async Task OrdinaryDeletion_SendsTheUid_AndLeavesTheGracePeriodToThePod()
+    {
+        // The rolling update deletes this way.
+        var api = new Api(HttpStatusCode.Conflict);
+
+        await Client(api).DeleteAsync(Pod("uid-1"), CancellationToken.None);
+
+        var body = Assert.Single(api.Deletes).Body;
+        Assert.Equal("uid-1", body.GetProperty("preconditions").GetProperty("uid").GetString());
+        Assert.False(body.TryGetProperty("gracePeriodSeconds", out _));
+    }
+
+    [Fact]
     public async Task ARefusedPrecondition_MeansThePodIsAlreadyGone()
     {
         await Client(new Api(HttpStatusCode.Conflict)).ForceDeletePodAsync("mssql-0", "db", CancellationToken.None, "uid-1");
