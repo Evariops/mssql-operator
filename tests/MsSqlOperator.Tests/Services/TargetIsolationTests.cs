@@ -127,4 +127,58 @@ public class TargetIsolationTests
     }
 
     private sealed class SqlTimeoutStub() : TimeoutException("connect timeout");
+
+    [Fact]
+    public async Task Limiter_BusyTarget_AnswersNoAfterItsPatience_AndGivesTheSlotOnceFree()
+    {
+        var limiter = new TargetLimiter();
+        await using var one = await limiter.ForTargetAsync(TargetKinds.Instance, "db", "sql", CancellationToken.None);
+        await using var two = await limiter.TryForTargetAsync(TargetKinds.Instance, "db", "sql", CancellationToken.None);
+        Assert.NotNull(two);
+
+        Assert.Null(await limiter.TryForTargetAsync(TargetKinds.Instance, "db", "sql", CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+
+        await one.DisposeAsync();
+        await using var three = await limiter.TryForTargetAsync(TargetKinds.Instance, "db", "sql", CancellationToken.None);
+        Assert.NotNull(three);
+    }
+
+    [Fact]
+    public async Task Limiter_ForgottenTarget_DoesNotBreakThePassThatHoldsASlot()
+    {
+        var limiter = new TargetLimiter();
+        var held = await limiter.ForTargetAsync(TargetKinds.Instance, "db", "sql", CancellationToken.None);
+        limiter.ForgetTarget(TargetKinds.Instance, "db", "sql");
+        await held.DisposeAsync();
+    }
+
+    [Fact]
+    public void Progress_LeavesATargetAlone_OnlyAfterAnIncompletePass_ForTheSameWork_AndNotForLong()
+    {
+        var clock = new FakeTimeProvider();
+        var progress = new TargetProgress(clock);
+        progress.Converged("uid", "a", "spec-1");
+        Assert.False(progress.IsDone("uid", "a", "spec-1")); // the pass is not over
+
+        progress.EndPass("uid", complete: false);
+        Assert.True(progress.IsDone("uid", "a", "spec-1"));
+        Assert.False(progress.IsDone("uid", "a", "spec-2"));
+        Assert.False(progress.IsDone("uid", "b", "spec-1"));
+        Assert.False(progress.IsDone("other", "a", "spec-1"));
+
+        clock.Advance(TargetProgress.Fresh);
+        Assert.False(progress.IsDone("uid", "a", "spec-1"));
+
+        progress.Converged("uid", "a", "spec-1");
+        progress.EndPass("uid", complete: true);
+        Assert.False(progress.IsDone("uid", "a", "spec-1"));
+    }
+
+    [Fact]
+    public void Progress_Fingerprint_TellsTheParts()
+    {
+        Assert.NotEqual(TargetProgress.Fingerprint("ab", "c"), TargetProgress.Fingerprint("a", "bc"));
+        Assert.NotEqual(TargetProgress.Fingerprint("a", null), TargetProgress.Fingerprint("a", ""));
+    }
 }

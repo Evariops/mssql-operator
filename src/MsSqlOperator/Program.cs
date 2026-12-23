@@ -119,6 +119,7 @@ builder.Services.AddSingleton(new EndpointHealth(
     Enum.TryParse<MsSqlOperator.Core.Safety.SwitchMode>(builder.Configuration["Operator:TargetCircuitBreakers"], out var breakers)
         ? breakers : MsSqlOperator.Core.Safety.SwitchMode.Shadow));
 builder.Services.AddSingleton<TargetLimiter>();
+builder.Services.AddSingleton<TargetProgress>();
 builder.Services.AddSingleton<ISqlConnectionFactory, SqlConnectionFactory>();
 builder.Services.AddSingleton<ISqlServerManager, SqlServerManager>();
 builder.Services.AddSingleton<ISqlUserManager, SqlUserManager>();

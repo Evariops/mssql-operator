@@ -74,6 +74,12 @@ A change on one of these objects queues its owner, found through the controller 
 
 The same metadata avoids useless writes. A child whose desired state is the one last applied, and whose `resourceVersion` is still the one that apply returned, is not applied again. A change by anyone, metadata included, or a deletion moves that version, and the next reconcile repairs it. Every child is applied in full every 10 to 15 minutes anyway.
 
+### Shared targets
+
+Many resources can target the same server. At most two of them work on it at the same time ([`TargetLimiter`](../../src/MsSqlOperator/Services/ConnectionFactory/EndpointHealth.cs)). A `SqlUser`, a `SqlConfiguration` or a `SqlDatabase` that finds a target busy for one second leaves it for a reconcile a few seconds later, because waiting would hold a worker that other targets need. This is counted by `mssqloperator_targets_deferred_total` and is not a failure.
+
+When a target fails, the resource is retried after 30 seconds. That reconcile works on the failed target only: the ones that converged less than five minutes ago, for the same spec, are not visited again ([`TargetProgress`](../../src/MsSqlOperator/Services/Kubernetes/TargetProgress.cs)). This is kept in memory, so a new leader starts by visiting every target.
+
 ### Finalizers
 
 Resources that own objects in SQL Server (logins, jobs, procedures, a database, an AG membership) carry a finalizer, so that these objects are cleaned up before the resource disappears. The runtime adds and removes only its own finalizer entry, with a JSON patch guarded by the object's `resourceVersion`, and retries on conflict, so the finalizers of other controllers are never overwritten. The finalizers are in [`src/MsSqlOperator/Finalizers/`](../../src/MsSqlOperator/Finalizers/). When a target no longer exists, the annotation `mssql-operator.evariops.com/force-finalize: "true"` lets the deletion complete.

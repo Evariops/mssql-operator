@@ -44,6 +44,7 @@ public sealed class OperatorMetrics : IReconcileMetrics, IDisposable
     private readonly Histogram<double> _failoverCommitDelay;
     private readonly Counter<long> _ownedWatchEnqueuesTotal;
     private readonly Counter<long> _operatorLogBackupsTotal;
+    private readonly Counter<long> _targetsDeferredTotal;
     private readonly Counter<long> _writesDroppedTotal;
     private readonly Counter<long> _sourceLostTotal;
     private readonly Counter<long> _agHeartbeatFailuresTotal;
@@ -265,6 +266,10 @@ public sealed class OperatorMetrics : IReconcileMetrics, IDisposable
             "mssqloperator.writes.dropped.total",
             description: "Writes to the API server dropped under pressure, by class (events first)");
 
+        _targetsDeferredTotal = _meter.CreateCounter<long>(
+            "mssqloperator.targets.deferred.total",
+            description: "Targets left for a later pass because other resources held their slots, by kind of resource");
+
         _operatorLogBackupsTotal = _meter.CreateCounter<long>(
             "mssqloperator.operator_log_backups.total",
             description: "Log backups the operator took because nothing else truncated the log");
@@ -370,6 +375,9 @@ public sealed class OperatorMetrics : IReconcileMetrics, IDisposable
     /// <summary>A write dropped under pressure (class Event, Status or Control).</summary>
     public void WriteDropped(string writeClass, string type) =>
         _writesDroppedTotal.Add(1, new TagList { { "class", writeClass }, { "type", type } });
+
+    /// <summary>A target whose slots were all taken: the pass comes back for it.</summary>
+    public void TargetDeferred(string kind) => _targetsDeferredTotal.Add(1, new TagList { { "kind", kind } });
 
     /// <summary>The operator backed up the log of an AG database itself.</summary>
     public void OperatorLogBackup(string ns, string database) =>
