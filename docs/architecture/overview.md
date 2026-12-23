@@ -54,7 +54,8 @@ The queue itself provides the following guarantees:
 
 - at most one reconcile runs for a given key; an event received during a reconcile marks the key dirty, and the key is queued again when the reconcile ends;
 - adding a key that is already queued has no effect;
-- a failed reconcile is retried with exponential backoff (2, 4, 8 seconds and so on, up to 2 minutes), and the counter resets on success;
+- a failed reconcile is retried with exponential backoff (2, 4, 8 seconds and so on, up to 2 minutes, or 10 seconds for an AG), and the counter resets on success;
+- the interval a reconcile asks for counts from its start, so that the health checks of an AG are 10 seconds apart whatever they take; a reconcile longer than its interval is still followed by a pause of a quarter of it;
 - a successful reconcile that does not request a requeue is scheduled again after 5 minutes, with ±20 % jitter, so that drift is corrected even when the resource itself does not change.
 
 Requeue delays are capped at 24 hours, because .NET timers fail beyond about 49 days. Longer intervals, such as a yearly certificate rotation, are reached through successive capped waits, each one recomputing the actual deadline.
