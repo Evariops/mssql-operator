@@ -95,6 +95,9 @@ public class SqlStoredProcedureController(
         var deployedProcedures = 0;
         var failedTargets = 0;
         var owner = $"{ns}/{name}";
+        // What this pass wrote, target by target: one event tells it, and a pass that wrote nothing
+        // publishes none.
+        var written = new List<string>();
 
         foreach (var target in resolvedTargets)
         {
@@ -112,8 +115,7 @@ public class SqlStoredProcedureController(
                     continue;
                 }
 
-                int targetDeployed;
-                int databaseCount;
+                Deployment deployment;
                 // For AG, find primary (stored procs only run on primary)
                 if (target.IsAvailabilityGroup)
                 {
@@ -128,17 +130,17 @@ public class SqlStoredProcedureController(
                     }
 
                     await using var conn = primary.Value.Connection;
-                    (targetDeployed, databaseCount) = await DeployProceduresAsync(target, conn, entity, procedures, deploymentOptions, owner, ct);
+                    deployment = await DeployProceduresAsync(target, conn, entity, procedures, deploymentOptions, owner, ct);
                 }
                 else
                 {
-                    await using var conn = await connectionFactory.CreateConnectionAsync(target.Host, target.Port, target.SaPassword, "master", ct);
-                    (targetDeployed, databaseCount) = await DeployProceduresAsync(target, conn, entity, procedures, deploymentOptions, owner, ct);
+                    await using var conn = await connectionFactory.OpenAsync(target.Host, target.Port, target.SaPassword, SqlProfile.Ddl, "master", ct);
+                    deployment = await DeployProceduresAsync(target, conn, entity, procedures, deploymentOptions, owner, ct);
                 }
 
-                deployedProcedures += targetDeployed;
-                await eventPublisher.PublishAsync(entity, "ProceduresDeployed",
-                    $"{targetDeployed} procedures across {databaseCount} databases on {target.Kind}/{target.Name}", ct: ct);
+                deployedProcedures += deployment.Current;
+                if (deployment.Written > 0)
+                    written.Add($"{deployment.Written} across {deployment.Databases} database(s) on {target.Kind}/{target.Name}");
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
@@ -148,6 +150,9 @@ public class SqlStoredProcedureController(
                     $"Failed deploying procedures on {target.Kind}/{target.Name}: {ex.Message}", "Warning", ct);
             }
         }
+
+        if (written.Count > 0)
+            await eventPublisher.PublishAsync(entity, "ProceduresDeployed", $"Procedures deployed: {string.Join("; ", written)}", ct: ct);
 
         // A target can connect cleanly yet match zero databases (filter/explicit list), deploying
         // nothing — that must not read as full success. DryRun deploys nothing by
@@ -244,9 +249,9 @@ public class SqlStoredProcedureController(
             }
         }
 
-        var duplicate = procedures.GroupBy(p => $"{p.Schema}.{p.Name}", StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1);
-        if (duplicate != null)
-            throw new ProcedureScriptException($"procedure '{duplicate.Key}' is defined more than once.");
+        var names = new HashSet<(string, string)>(ProcedureNameComparer.Instance);
+        if (procedures.Find(p => !names.Add((p.Schema, p.Name))) is { } duplicate)
+            throw new ProcedureScriptException($"procedure '{duplicate.Schema}.{duplicate.Name}' is defined more than once.");
         return procedures;
     }
 
@@ -301,10 +306,13 @@ public class SqlStoredProcedureController(
         return sha;
     }
 
-    /// <summary>
-    /// Deploys every procedure to every matched database. Returns the number of procedures that are
-    /// current there (deployed this pass or already up to date) and the count of databases matched.
-    /// </summary>
+    /// <summary>What a pass did on one target.</summary>
+    /// <param name="Current">Procedures up to date in their database, deployed by this pass or before.</param>
+    /// <param name="Written">Procedures this pass deployed.</param>
+    /// <param name="Databases">Databases it deployed them to.</param>
+    private readonly record struct Deployment(int Current, int Written, int Databases);
+
+    /// <summary>Deploys every procedure to every matched database.</summary>
     /// <remarks>
     /// <paramref name="saConnection"/> enumerates databases, reads the deployment markers and
     /// (for LeastPrivilege) provisions the deployer login; the actual DDL runs on a connection opened
@@ -314,7 +322,7 @@ public class SqlStoredProcedureController(
     /// CREATE OR ALTER of every procedure on every resync recompiled hot procedures and took Sch-M
     /// locks every few minutes.
     /// </remarks>
-    private async Task<(int deployed, int databases)> DeployProceduresAsync(
+    private async Task<Deployment> DeployProceduresAsync(
         ResolvedTarget target, Microsoft.Data.SqlClient.SqlConnection saConnection, SqlStoredProcedure entity,
         List<ProcedureDefinition> procedures, DeploymentOptionsSpec deployOptions, string owner, CancellationToken ct)
     {
@@ -327,15 +335,15 @@ public class SqlStoredProcedureController(
             : procedures;
 
         var current = 0;
+        var allStates = targetDbs.Count == 0 ? [] : await storedProcManager.GetDeploymentStatesAsync(saConnection, targetDbs, owner, ct);
         var plan = new List<(string Database, List<ProcedureDefinition> Procedures)>();
         foreach (var db in targetDbs)
         {
-            var states = (await storedProcManager.GetDeploymentStatesAsync(saConnection, db, ct))
-                .ToDictionary(st => $"{st.Schema}.{st.Name}", StringComparer.OrdinalIgnoreCase);
+            var states = allStates[db].ToDictionary(st => (st.Schema, st.Name), ProcedureNameComparer.Instance);
             var changed = new List<ProcedureDefinition>();
             foreach (var proc in ordered)
             {
-                if (states.TryGetValue($"{proc.Schema}.{proc.Name}", out var state)
+                if (states.TryGetValue((proc.Schema, proc.Name), out var state)
                     && ProcedureMarker.Parse(state.Marker) is { } marker)
                 {
                     if (marker.Owner != owner)
@@ -362,11 +370,13 @@ public class SqlStoredProcedureController(
             if (deployOptions.ValidateSyntax)
                 foreach (var (db, changed) in plan)
                     await ValidateSyntaxAsync(saConnection, db, changed, ct);
-            return (current, targetDbs.Count);
+            return new Deployment(current, 0, 0);
         }
 
         // Deploy as the least-privilege db_ddladmin login by default, provisioned only when
         // DDL will actually run.
+        var written = 0;
+        var databases = 0;
         IProcDeployerLease? lease = null;
         Microsoft.Data.SqlClient.SqlConnection deployConnection = saConnection;
         try
@@ -386,28 +396,10 @@ public class SqlStoredProcedureController(
                 if (deployOptions.ValidateSyntax)
                     await ValidateSyntaxAsync(deployConnection, db, changed, ct);
 
-                var deferred = new List<ProcedureDefinition>();
-                if (deployOptions.Transactional)
-                {
-                    deferred.AddRange(await storedProcManager.DeployInTransactionAsync(deployConnection, db, changed, ct));
-                }
-                else
-                {
-                    foreach (var proc in changed)
-                    {
-                        try
-                        {
-                            if (deployOptions.Strategy == "DropAndCreate")
-                                await Gateway.DropProcedureAsync(entity, storedProcManager, deployConnection, db, proc.Schema, proc.Name, ActuationIntent.SpecDeclared, ct);
-                            await storedProcManager.DeployProcedureAsync(deployConnection, db, proc, ct);
-                        }
-                        catch (Microsoft.Data.SqlClient.SqlException ex) when (!ct.IsCancellationRequested
-                            && SqlErrors.Classify(ex) is SqlErrorKind.LockTimeout or SqlErrorKind.Deadlock)
-                        {
-                            deferred.Add(proc);
-                        }
-                    }
-                }
+                var dropFirst = !deployOptions.Transactional && deployOptions.Strategy == "DropAndCreate";
+                var deferred = await storedProcManager.DeployAsync(deployConnection, db, changed, ct, dropFirst
+                    ? proc => Gateway.DropProcedureAsync(entity, storedProcManager, deployConnection, db, proc.Schema, proc.Name, ActuationIntent.SpecDeclared, ct)
+                    : null);
 
                 // A procedure another session holds waits for the next pass instead of
                 // queueing its callers behind the ALTER.
@@ -421,9 +413,13 @@ public class SqlStoredProcedureController(
 
                 // The marker records the owner and both hashes; the sa connection reads definitions
                 // the deployer login may not be allowed to see.
-                foreach (var proc in changed.Except(deferred))
-                    await storedProcManager.MarkDeployedAsync(saConnection, db, proc.Schema, proc.Name, owner, proc.Hash, ct);
-                current += changed.Count - deferred.Count;
+                var deployed = deferred.Count == 0 ? changed : changed.Except(deferred).ToList();
+                if (deployed.Count > 0)
+                {
+                    await storedProcManager.MarkDeployedAsync(saConnection, db, deployed, owner, ct);
+                    written += deployed.Count;
+                    databases++;
+                }
             }
         }
         finally
@@ -434,17 +430,16 @@ public class SqlStoredProcedureController(
                 await lease.DisposeAsync();
         }
 
-        return (current, targetDbs.Count);
+        return new Deployment(current + written, written, databases);
     }
 
     private async Task ValidateSyntaxAsync(Microsoft.Data.SqlClient.SqlConnection connection, string db,
         List<ProcedureDefinition> procedures, CancellationToken ct)
     {
-        foreach (var proc in procedures)
-            if (!await storedProcManager.ValidateSyntaxAsync(connection, db, proc, ct))
-                // A syntax failure is a target failure — the caller counts it and emits an
-                // event. Silently returning made the status read "Deployed" while nothing was deployed.
-                throw new InvalidOperationException($"Syntax validation failed for procedure {proc.Schema}.{proc.Name} in database '{db}'.");
+        // A syntax failure is a target failure — the caller counts it and emits an
+        // event. Silently returning made the status read "Deployed" while nothing was deployed.
+        if (await storedProcManager.FindSyntaxErrorAsync(connection, db, procedures, ct) is var (proc, error))
+            throw new InvalidOperationException($"Syntax validation failed for procedure {proc.Schema}.{proc.Name} in database '{db}': {error}");
     }
 
     /// <summary>Reads the opt-in annotation on the resolved target CR (fresh GET).</summary>

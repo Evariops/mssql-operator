@@ -184,11 +184,11 @@ void ConfigureResilience(Microsoft.Extensions.Http.Resilience.HttpStandardResili
 
 // GitHub
 builder.Services.AddSingleton<GitHubContentCache>();
-builder.Services.AddHttpClient<IGitHubContentFetcher, GitHubContentFetcher>()
+builder.Services.AddHttpClient<IGitHubContentFetcher, GitHubContentFetcher>(client => client.MaxResponseContentBufferSize = GitHubContentFetcher.MaxBytes)
     .AddStandardResilienceHandler(ConfigureResilience);
 
 // S3 & Backup
-builder.Services.AddHttpClient<IS3Client, S3Client>()
+builder.Services.AddHttpClient<IS3Client, S3Client>(client => client.MaxResponseContentBufferSize = S3Client.MaxResponseBytes)
     // The endpoint comes from the CR — no loopback, link-local or metadata-service target.
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { ConnectCallback = S3EndpointGuard.ConnectAsync })
     .AddStandardResilienceHandler(ConfigureResilience);

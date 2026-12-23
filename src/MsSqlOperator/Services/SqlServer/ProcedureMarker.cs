@@ -14,7 +14,10 @@ public sealed record ProcedureMarker(string Owner, string SpecHash, string Defin
     private const string Version = "v1";
 
     /// <summary>The marker value up to the definition hash, which SQL Server appends itself.</summary>
-    public static string Prefix(string owner, string specHash) => $"{Version}|{owner}|{specHash}|";
+    public static string Prefix(string owner, string specHash) => $"{OwnerPrefix(owner)}{specHash}|";
+
+    /// <summary>What every marker of <paramref name="owner"/> starts with.</summary>
+    public static string OwnerPrefix(string owner) => $"{Version}|{owner}|";
 
     public static ProcedureMarker? Parse(string? value)
     {

@@ -8,5 +8,5 @@ dotnet_diagnostic.CA5394.severity = none
 dotnet_diagnostic.xUnit1051.severity = none
 
 # git object-id computation in GitHub fetcher tests mirrors the production check (CA5350 N/A).
-[Services/GitHubContentFetcherIntegrityTests.cs]
+[Services/GitHub{ContentFetcherIntegrity,RequestCost}Tests.cs]
 dotnet_diagnostic.CA5350.severity = none

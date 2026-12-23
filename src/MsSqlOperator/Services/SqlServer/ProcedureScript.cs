@@ -13,17 +13,30 @@ public sealed record ProcedureDefinition(string Schema, string Name, string Batc
 {
     /// <summary>The SET batch run right before <see cref="Batch"/>: both settings are stored with the
     /// procedure, so they are always stated instead of inherited from whatever ran before.</summary>
-    public string SettingsBatch => $"SET ANSI_NULLS {(AnsiNulls ? "ON" : "OFF")}; SET QUOTED_IDENTIFIER {(QuotedIdentifier ? "ON" : "OFF")};";
+    public string SettingsBatch { get; } = Settings(AnsiNulls, QuotedIdentifier);
 
-    /// <summary>Content hash of what gets deployed (settings + batch), line endings normalized.</summary>
-    public string Hash
-    {
-        get
-        {
-            var normalized = $"{SettingsBatch}\n{Batch.Trim().ReplaceLineEndings("\n")}";
-            return $"sha256:{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(normalized)))}";
-        }
-    }
+    /// <summary>Content hash of what gets deployed (settings + batch), line endings normalized. Computed
+    /// once: it is compared for every database. It is stored in the markers of the deployed procedures,
+    /// so a change of its computation would redeploy all of them.</summary>
+    public string Hash { get; } = ComputeHash(Settings(AnsiNulls, QuotedIdentifier), Batch);
+
+    private static string Settings(bool ansiNulls, bool quotedIdentifier)
+        => $"SET ANSI_NULLS {(ansiNulls ? "ON" : "OFF")}; SET QUOTED_IDENTIFIER {(quotedIdentifier ? "ON" : "OFF")};";
+
+    private static string ComputeHash(string settings, string batch)
+        => $"sha256:{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{settings}\n{batch.Trim().ReplaceLineEndings("\n")}")))}";
+}
+
+/// <summary>Schema and procedure names compare case-insensitively, as SQL Server's default collation does.</summary>
+public sealed class ProcedureNameComparer : IEqualityComparer<(string Schema, string Name)>
+{
+    public static readonly ProcedureNameComparer Instance = new();
+
+    public bool Equals((string Schema, string Name) x, (string Schema, string Name) y)
+        => StringComparer.OrdinalIgnoreCase.Equals(x.Schema, y.Schema) && StringComparer.OrdinalIgnoreCase.Equals(x.Name, y.Name);
+
+    public int GetHashCode((string Schema, string Name) name)
+        => HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(name.Schema), StringComparer.OrdinalIgnoreCase.GetHashCode(name.Name));
 }
 
 /// <summary>
@@ -71,7 +84,7 @@ public static class ProcedureScript
 
             var (schema, name) = ParseName(tokens, nameStart)
                 ?? throw new ProcedureScriptException($"batch {index}: cannot read the procedure name.");
-            definitions.Add(new ProcedureDefinition(schema, name, batch.Trim(), ansiNulls, quotedIdentifier));
+            definitions.Add(new ProcedureDefinition(schema, name, batch, ansiNulls, quotedIdentifier));
         }
 
         if (definitions.Count == 0)
@@ -82,43 +95,51 @@ public static class ProcedureScript
     /// <summary>
     /// Splits on lines holding only <c>GO</c> (case-insensitive, optional trailing comment), outside
     /// comments and string literals. <c>GO n</c> (repeat count) is refused: re-running a procedure
-    /// definition makes no sense.
+    /// definition makes no sense. The batches are trimmed.
     /// </summary>
     internal static List<string> SplitBatches(string script)
     {
         var batches = new List<string>();
-        var current = new StringBuilder();
         var state = LexState.Normal;
         var commentDepth = 0;
+        // The batches are slices of the script: only what is kept is copied.
+        var text = script.ReplaceLineEndings("\n");
+        var batchStart = 0;
 
-        foreach (var rawLine in script.ReplaceLineEndings("\n").Split('\n'))
+        for (var lineStart = 0; lineStart <= text.Length;)
         {
-            if (state == LexState.Normal && IsGoLine(rawLine, out var repeat))
+            var length = text.AsSpan(lineStart).IndexOf('\n');
+            var lineEnd = length < 0 ? text.Length : lineStart + length;
+            var line = text.AsSpan(lineStart, lineEnd - lineStart);
+
+            if (state == LexState.Normal && IsGoLine(line, out var repeat))
             {
                 if (repeat)
                     throw new ProcedureScriptException("'GO <count>' is not supported in a procedure script.");
-                batches.Add(current.ToString());
-                current.Clear();
-                continue;
+                batches.Add(text.AsSpan(batchStart, lineStart - batchStart).Trim().ToString());
+                batchStart = Math.Min(lineEnd + 1, text.Length);
+            }
+            else
+            {
+                (state, commentDepth) = Advance(line, state, commentDepth);
             }
 
-            current.Append(rawLine).Append('\n');
-            (state, commentDepth) = Advance(rawLine, state, commentDepth);
+            lineStart = lineEnd + 1;
         }
 
         if (state is LexState.String or LexState.QuotedIdentifier or LexState.Bracket)
             throw new ProcedureScriptException("unterminated string literal or quoted identifier.");
-        batches.Add(current.ToString());
+        batches.Add(text.AsSpan(batchStart).Trim().ToString());
         return batches;
     }
 
     private enum LexState { Normal, BlockComment, String, QuotedIdentifier, Bracket }
 
-    private static bool IsGoLine(string line, out bool repeat)
+    private static bool IsGoLine(ReadOnlySpan<char> line, out bool repeat)
     {
         repeat = false;
         var trimmed = line.Trim();
-        var comment = trimmed.IndexOf("--", StringComparison.Ordinal);
+        var comment = trimmed.IndexOf("--");
         if (comment >= 0)
             trimmed = trimmed[..comment].TrimEnd();
         if (trimmed.Length < 2 || !trimmed.StartsWith("GO", StringComparison.OrdinalIgnoreCase))
@@ -126,7 +147,7 @@ public static class ProcedureScript
         var rest = trimmed[2..].Trim();
         if (rest.Length == 0)
             return true;
-        if (rest.All(char.IsAsciiDigit) && trimmed[2] is ' ' or '\t')
+        if (!rest.ContainsAnyExceptInRange('0', '9') && trimmed[2] is ' ' or '\t')
         {
             repeat = true;
             return true;
@@ -137,7 +158,7 @@ public static class ProcedureScript
 
     /// <summary>Lexer state after <paramref name="line"/> (a line comment ends with the line; T-SQL
     /// block comments nest).</summary>
-    private static (LexState, int) Advance(string line, LexState state, int depth)
+    private static (LexState, int) Advance(ReadOnlySpan<char> line, LexState state, int depth)
     {
         for (var i = 0; i < line.Length; i++)
         {

@@ -376,10 +376,10 @@ spec:
 | `target` | required | `instances`, `availabilityGroups` and/or `matchLabels`, in the same namespace. |
 | `databases` / `databaseFilter` | | Database names, or a `pattern` with `exclude`. |
 | `inline[]` | | `name`, `schema` (`dbo`), `definition`. |
-| `github` | | `repository` (`owner/repo`), `ref.tag` or `ref.sha`, `paths[]`, `include` / `exclude` globs, `authSecretRef`. |
+| `github` | | `repository` (`owner/repo`), `ref.tag` or `ref.sha`, `paths[]` (files), `include` / `exclude` globs on the `.sql` files, `authSecretRef`. At most 32 MB of scripts. |
 | `sync.intervalMinutes` | `30` | Check interval for GitHub sources. |
 | `sync.followLatestRelease` / `releaseFilter` | `false` | Deploys the latest matching release. |
-| `deploymentOptions.transactional` | `true` | Applies the changed procedures of a database in one transaction. |
+| `deploymentOptions.transactional` | `true` | Each procedure is always applied in its own transaction. With `true`, `strategy: DropAndCreate` is ignored: a procedure is never dropped first. |
 | `deploymentOptions.dryRun` | `false` | Plans without deploying. |
 | `deploymentOptions.deployAs` | `LeastPrivilege` | Deploys through a `db_ddladmin`-only login. `Sa` requires the target annotation `allow-sa-deployments`. |
 
@@ -429,7 +429,15 @@ The annotation `mssql-operator.evariops.com/rotate: "true"` starts a rotation. T
 
 ### Status
 
-`kubectl get sqltdecertificate` shows the encrypted and pending counts. `status.rotationPhase` is one of `Idle`, `Preparing`, `Rotating`, `RetentionWaiting` or `Failed`. The conditions `CertificateExpiry` and `CertificateAge` warn before the certificate expires or gets old. `kubectl get tdedatabasestates` shows the state of each database.
+`kubectl get sqltdecertificate` shows the encrypted and pending counts. `status.rotationPhase` is one of:
+
+- `Idle`: nothing to do.
+- `Preparing`: a target is not ready — unreachable, a replica without the certificate, or a missing backup of the key. No database is written there.
+- `Rotating`: databases still wait for the new certificate or for the regeneration of their key.
+- `RetentionWaiting`: the rotation is done. Keep the previous certificate until `status.retireNotBefore`.
+- `Failed`: the operation failed on a database.
+
+The conditions `CertificateExpiry` and `CertificateAge` warn before the certificate expires or gets old. `kubectl get tdedatabasestates` shows the state of each database.
 
 ## SqlControlRecord
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 using MsSqlOperator.Entities.Common;
 
@@ -41,11 +42,30 @@ public partial class DatabaseFilter : IDatabaseFilter
         }
     }
 
+    // Building the automaton of a pattern costs far more than matching the names of a server, and the
+    // same few patterns come back with every pass and every target.
+    private const int MaxCachedPatterns = 256;
+    private readonly ConcurrentDictionary<string, Regex> _regexes = new(StringComparer.Ordinal);
+
+    internal int CachedPatterns => _regexes.Count;
+
+    private Regex RegexFor(string pattern)
+    {
+        if (_regexes.TryGetValue(pattern, out var regex))
+            return regex;
+        regex = BuildPatternRegex(pattern);
+        if (_regexes.Count >= MaxCachedPatterns)
+            _regexes.Clear();
+        _regexes[pattern] = regex;
+        return regex;
+    }
+
     public List<string> Apply(List<string> allDatabases, List<string>? explicitDatabases, DatabaseFilterSpec? filter)
     {
         if (explicitDatabases is { Count: > 0 })
         {
-            return allDatabases.Where(d => explicitDatabases.Contains(d, StringComparer.OrdinalIgnoreCase)).ToList();
+            var wanted = explicitDatabases.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            return allDatabases.Where(wanted.Contains).ToList();
         }
 
         if (filter == null) return allDatabases;
@@ -54,7 +74,7 @@ public partial class DatabaseFilter : IDatabaseFilter
 
         if (!string.IsNullOrEmpty(filter.Pattern))
         {
-            var regex = BuildPatternRegex(filter.Pattern);
+            var regex = RegexFor(filter.Pattern);
             result = result.Where(d => regex.IsMatch(d));
         }
 
@@ -65,7 +85,8 @@ public partial class DatabaseFilter : IDatabaseFilter
 
         if (filter.Exclude is { Count: > 0 })
         {
-            result = result.Where(d => !filter.Exclude.Contains(d, StringComparer.OrdinalIgnoreCase));
+            var excluded = filter.Exclude.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            result = result.Where(d => !excluded.Contains(d));
         }
 
         return result.ToList();
