@@ -25,7 +25,9 @@ if (args.Length > 0 && args[0] == "generate")
 if (args.Length > 0 && args[0] == "refresh-images")
     return await ImageCatalogRefresher.RunAsync(args);
 
-var builder = WebApplication.CreateBuilder(args);
+// The configuration comes from the environment, and the file system of the image is read-only: watching its
+// files for changes only takes an inotify instance, which a node may refuse, and the process did not start.
+var builder = WebApplication.CreateBuilder(["--hostBuilder:reloadConfigOnChange=false", .. args]);
 
 // Built-in console logging. Levels are driven by the `Logging` configuration section
 // (e.g. the env var Logging__LogLevel__Default the Helm chart sets), so verbosity changes without

@@ -4,6 +4,14 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- With less than one CPU of quota, .NET sees one processor and starts the pool with one thread: a call
+         that blocks it (first opening of a SQL pool, DNS, TLS) held every health check and the renewal of
+         the Lease until the pool added another. -->
+    <ThreadPoolMinThreads>16</ThreadPoolMinThreads>
+    <!-- The Web SDK asks for the server GC: one heap per core of the node, once the CPU is not limited, for
+         a process that holds a few tens of MiB. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
   </PropertyGroup>
 
   <ItemGroup>
