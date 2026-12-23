@@ -14,7 +14,7 @@ internal static class DatabaseProperties
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = $"SELECT CAST(value AS nvarchar(4000)) FROM {SqlQuoting.QuoteIdentifier(database)}.sys.extended_properties " +
                           "WHERE class = 0 AND name = @name";
-        cmd.Parameters.AddWithValue("@name", name);
+        cmd.AddSysname("@name", name);
         return await cmd.ExecuteScalarAsync(ct) as string;
     }
 
@@ -29,8 +29,8 @@ internal static class DatabaseProperties
             IF @value IS NOT NULL
                 EXEC {db}.sys.sp_addextendedproperty @name = @name, @value = @value;
             """;
-        cmd.Parameters.AddWithValue("@name", name);
-        cmd.Parameters.AddWithValue("@value", (object?)value ?? DBNull.Value);
+        cmd.AddSysname("@name", name);
+        cmd.AddText("@value", value, 4000);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 }

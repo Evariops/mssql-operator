@@ -112,7 +112,7 @@ public class SqlUserController(
         }
 
         // ── Resolve targets via selector ──────────────────────
-        resolvedTargets ??= await targetResolver.ResolveAsync(entity.Spec.Target, ns, ct);
+        resolvedTargets ??= await targetResolver.ResolveWatchedAsync(entity.Spec.Target, ns, ct);
 
         var pass = new Pass();
         var failures = new List<string>();

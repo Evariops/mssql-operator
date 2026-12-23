@@ -53,11 +53,12 @@ public static class TargetConnections
     /// (3 s, no retry, DDL commands and session settings) — a dead replica costs seconds, not the
     /// retries of the regular profile, and does not stop the others: it is returned in <c>Failed</c>.
     /// The caller disposes the open ones. <paramref name="exceptHost"/> is left out: the caller
-    /// already works on it.
+    /// already works on it. Where nothing comes back later for a server missed here, the
+    /// <paramref name="profile"/> is <see cref="SqlProfile.Ddl"/>, with its retries.
     /// </summary>
     public static async Task<(List<(SqlConnection Connection, string? ReplicaName)> Open, List<(string Server, string Error)> Failed)>
         OpenEveryServerPartialAsync(ResolvedTarget target, ISqlConnectionFactory connectionFactory, IKubernetesClient kubernetesClient,
-            CancellationToken ct, string? exceptHost = null)
+            CancellationToken ct, string? exceptHost = null, SqlProfile profile = SqlProfile.DdlFanout)
     {
         var servers = await EveryServerAsync(target, kubernetesClient, ct);
         var attempts = await Task.WhenAll(servers.Where(s => !s.Host.Equals(exceptHost, StringComparison.OrdinalIgnoreCase)).Select(async server =>
@@ -65,7 +66,7 @@ public static class TargetConnections
             SqlConnection? conn = null;
             try
             {
-                conn = await connectionFactory.OpenAsync(server.Host, server.Port, target.SaPassword, SqlProfile.DdlFanout, "master", ct);
+                conn = await connectionFactory.OpenAsync(server.Host, server.Port, target.SaPassword, profile, "master", ct);
                 return (Connection: conn, server.ReplicaName, Error: (string?)null);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)

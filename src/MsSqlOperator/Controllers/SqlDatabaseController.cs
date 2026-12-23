@@ -8,6 +8,7 @@ using MsSqlOperator.Operator.Client;
 using MsSqlOperator.Services.Actuation;
 using MsSqlOperator.Services.ConnectionFactory;
 using MsSqlOperator.Services.Kubernetes;
+using MsSqlOperator.Services.Metrics;
 using MsSqlOperator.Services.SqlServer;
 using MsSqlOperator.Validators;
 
@@ -33,7 +34,8 @@ public class SqlDatabaseController(
     IEventPublisher eventPublisher,
     TimeProvider? timeProvider = null,
     TargetLimiter? targetLimiter = null,
-    MsSqlOperator.Services.Actuation.ActuationGateway? gateway = null) : IEntityController<SqlDatabase>
+    MsSqlOperator.Services.Actuation.ActuationGateway? gateway = null,
+    OperatorMetrics? metrics = null) : IEntityController<SqlDatabase>
 {
     private MsSqlOperator.Services.Actuation.ActuationGateway Gateway => gateway ?? MsSqlOperator.Services.Actuation.ActuationGateway.Default;
 
@@ -59,6 +61,7 @@ public class SqlDatabaseController(
 
     public async Task<ReconciliationResult<SqlDatabase>> ReconcileAsync(SqlDatabase entity, CancellationToken ct)
     {
+        var observed = entity.Status?.Conditions?.Any(c => c.Type == "Ready") == true;
         entity.Status ??= new SqlDatabaseStatus();
         entity.Status.ObservedGeneration = entity.Metadata.Generation ?? 0;
         var spec = entity.Spec;
@@ -66,16 +69,27 @@ public class SqlDatabaseController(
         var onAg = spec.AvailabilityGroupRef is { Name.Length: > 0 };
         var targetName = onAg ? spec.AvailabilityGroupRef!.Name : spec.InstanceRef?.Name ?? "";
 
-        var target = (await targetResolver.ResolveAsync(onAg
+        var target = (await targetResolver.ResolveWatchedAsync(onAg
                 ? new TargetSelector { AvailabilityGroups = [targetName] }
                 : new TargetSelector { Instances = [targetName] }, ns, ct))
             .FirstOrDefault();
-        if (target is null || !await TargetReadyAsync(onAg, targetName, ns, ct))
+        if (target is not null)
+            target = await ReadyTargetAsync(target, ct);
+        if (target is null)
             return await FinishAsync(entity, Phases.Pending, "False", "WaitingForTarget",
                 $"{(onAg ? "SqlAvailabilityGroup" : "SqlInstance")} '{targetName}' is not running yet", ct, WaitInterval);
 
-        await using var slot = await targetLimiter.ForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
-        var ownerPending = false;
+        await using var slot = await targetLimiter.TryForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+        if (slot is null)
+        {
+            // Neither ready nor failed: what the last pass said stands until the next one.
+            metrics?.TargetDeferred("SqlDatabase");
+            return observed
+                ? ReconciliationResult<SqlDatabase>.Success(entity, TargetLimiterExtensions.BusyRetryDelay)
+                : await FinishAsync(entity, Phases.Pending, "False", "TargetBusy", $"Waiting for {targetName}, busy with other resources", ct,
+                    TargetLimiterExtensions.BusyRetryDelay);
+        }
+        var waiting = false;
         SqlConnection connection;
         string server;
         if (onAg)
@@ -114,8 +128,9 @@ public class SqlDatabaseController(
                 return conflict;
             }
 
-            ownerPending = await ConvergeOptionsAsync(entity, connection, database, target, server, ct);
-            database = await databases.GetDatabaseAsync(connection, spec.DatabaseName, ct) ?? database;
+            (waiting, var altered) = await ConvergeOptionsAsync(entity, connection, database, target, server, ct);
+            if (altered)
+                database = await databases.GetDatabaseAsync(connection, spec.DatabaseName, ct) ?? database;
             entity.Status.Collation = database.Collation;
             entity.Status.RecoveryModel = database.RecoveryModel;
             entity.Status.CompatibilityLevel = database.CompatibilityLevel;
@@ -125,7 +140,7 @@ public class SqlDatabaseController(
         }
 
         // A login created later (by a SqlUser) is picked up within 30 s, not at the next resync.
-        var retry = ownerPending ? WaitInterval * 2 : (TimeSpan?)null;
+        var retry = waiting ? WaitInterval * 2 : (TimeSpan?)null;
         if (!onAg)
             return await FinishAsync(entity, Phases.Ready, "True", "DatabaseReady", $"Database '{spec.DatabaseName}' is ready on {server}", ct, retry);
         return await JoinAvailabilityGroupAsync(entity, targetName, ct, retry);
@@ -134,13 +149,21 @@ public class SqlDatabaseController(
     public Task<ReconciliationResult<SqlDatabase>> DeletedAsync(SqlDatabase entity, CancellationToken ct)
         => Task.FromResult(ReconciliationResult<SqlDatabase>.Success(entity));
 
-    private async Task<bool> TargetReadyAsync(bool onAg, string name, string ns, CancellationToken ct)
+    /// <summary>The target when it can take a database, as the API server knows it now: every replica of an
+    /// AG is looked at before a creation, one that was just added too.</summary>
+    private async Task<ResolvedTarget?> ReadyTargetAsync(ResolvedTarget target, CancellationToken ct)
     {
-        if (onAg)
-            return await kubernetesClient.GetAsync<SqlAvailabilityGroup>(name, ns, ct) is { Status: { PrimaryReplica.Length: > 0 } status }
-                   && status.Phase is Phases.Running or Phases.Degraded;
-        return await kubernetesClient.GetAsync<SqlInstance>(name, ns, ct) is { Status.Phase: Phases.Running };
+        if (!target.IsAvailabilityGroup)
+            return await kubernetesClient.GetAsync<SqlInstance>(target.Name, target.Namespace, ct) is { Status.Phase: Phases.Running } ? target : null;
+        return await kubernetesClient.GetAsync<SqlAvailabilityGroup>(target.Name, target.Namespace, ct) is
+        { Status: { PrimaryReplica.Length: > 0, Phase: Phases.Running or Phases.Degraded } } ag
+            ? target with { ReplicaCount = ag.Spec.Replicas.Count }
+            : null;
     }
+
+    /// <summary>The address of a replica, as <see cref="TargetConnections.EveryServerAsync"/> gives it.</summary>
+    internal static string PodHost(ResolvedTarget target, string replica)
+        => $"{replica}.{target.Name}-headless.{target.Namespace}.svc.cluster.local";
 
     /// <summary>Creates the database and records its owner; a refusal result when it cannot.</summary>
     private async Task<ReconciliationResult<SqlDatabase>?> CreateAsync(SqlDatabase entity, SqlConnection connection, ResolvedTarget target,
@@ -179,22 +202,15 @@ public class SqlDatabaseController(
         CancellationToken ct)
     {
         var dbName = entity.Spec.DatabaseName;
-        foreach (var (host, port, replica) in await TargetConnections.EveryServerAsync(target, kubernetesClient, ct))
+        var (copies, unreachable) = await TargetConnections.OpenEveryServerPartialAsync(target, connectionFactory, kubernetesClient, ct,
+            exceptHost: PodHost(target, primary), SqlProfile.Ddl);
+        foreach (var (replica, error) in unreachable)
+            logger.LogDebug("Replica {Replica} not reachable while looking for copies of {Db}: {Error}", replica, dbName, error);
+        try
         {
-            if (replica is null || replica == primary)
-                continue;
-            SqlConnection conn;
-            try
+            foreach (var (conn, server) in copies)
             {
-                conn = await connectionFactory.OpenAsync(host, port, target.SaPassword, SqlProfile.Ddl, "master", ct);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogDebug(ex, "Replica {Replica} not reachable while looking for copies of {Db}", replica, dbName);
-                continue;
-            }
-            await using (conn)
-            {
+                var replica = server!;
                 if (await databases.GetDatabaseAsync(conn, dbName, ct) is not { } copy)
                     continue;
                 if (copy.InAvailabilityGroup)
@@ -220,6 +236,11 @@ public class SqlDatabaseController(
                 await eventPublisher.PublishAsync(entity, "OrphanCopyDropped", message, "Warning", ct);
                 SetCondition(entity, "OrphanCopy", true, "BackedUpAndDropped", message);
             }
+        }
+        finally
+        {
+            foreach (var (conn, _) in copies)
+                await conn.DisposeAsync();
         }
         return null;
     }
@@ -271,16 +292,19 @@ public class SqlDatabaseController(
     /// <summary>Applies the declared options, each on its own: one that SQL Server refuses, or a file
     /// that would not fit on its volume, is reported (condition OptionsApplied, event) and does not stop
     /// the others (a failing MODIFY FILE failed the whole pass, again and again, while the
-    /// status still said Ready). True while something waits (an owner login, an option to retry).</summary>
-    private async Task<bool> ConvergeOptionsAsync(SqlDatabase entity, SqlConnection connection, DatabaseInfo database, ResolvedTarget target,
+    /// status still said Ready). <c>Waiting</c> while something does (an owner login, an option to
+    /// retry); <c>Altered</c> when the database is no longer as it was read.</summary>
+    private async Task<(bool Waiting, bool Altered)> ConvergeOptionsAsync(SqlDatabase entity, SqlConnection connection, DatabaseInfo database, ResolvedTarget target,
         string server, CancellationToken ct)
     {
         var spec = entity.Spec;
         var dbName = spec.DatabaseName;
         var problems = new List<string>();
+        var altered = false;
 
         async Task Try(string what, Func<Task> apply)
         {
+            altered = true;
             try
             {
                 await apply();
@@ -380,7 +404,7 @@ public class SqlDatabaseController(
             ConditionOps.Set(entity.Status!.Conditions ??= [], "OptionsApplied", "False", "OptionsNotApplied", message, now: _clock.GetUtcNow().UtcDateTime);
         else if (entity.Status!.Conditions?.Any(c => c.Type == "OptionsApplied") == true)
             ConditionOps.Set(entity.Status.Conditions, "OptionsApplied", "True", "OptionsApplied", "", now: _clock.GetUtcNow().UtcDateTime);
-        return ownerMissing || failed;
+        return (ownerMissing || failed, altered);
     }
 
     /// <summary>A file size that would not fit on the volume of a server of the target: the message, or null.</summary>
@@ -389,8 +413,10 @@ public class SqlDatabaseController(
         var pods = target.IsAvailabilityGroup
             ? Enumerable.Range(0, target.ReplicaCount ?? 3).Select(i => $"{target.Name}-{i}")
             : [$"{target.Name}-0"];
-        foreach (var pod in pods)
-            if (await kubernetesClient.GetAsync<V1PersistentVolumeClaim>($"{volume}-{pod}", target.Namespace, ct) is { Status.Capacity: { } capacity }
+        var claims = await Task.WhenAll(pods.Select(async pod =>
+            (Pod: pod, Claim: await kubernetesClient.GetAsync<V1PersistentVolumeClaim>($"{volume}-{pod}", target.Namespace, ct))));
+        foreach (var (pod, claim) in claims)
+            if (claim is { Status.Capacity: { } capacity }
                 && capacity.TryGetValue("storage", out var quantity) && (long)quantity.ToDecimal() < bytes)
                 return $"The {volume} file ({declared}) does not fit on the {volume} volume of {pod} ({quantity}): grow the volume first.";
         return null;
@@ -406,15 +432,23 @@ public class SqlDatabaseController(
     {
         var ns = entity.Metadata.NamespaceProperty;
         var spec = entity.Spec;
-        var existing = (await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, ct))
-            .FirstOrDefault(d => d.Spec.AvailabilityGroupRef.Name == agName
-                                 && d.Spec.DatabaseName.Equals(spec.DatabaseName, StringComparison.OrdinalIgnoreCase));
+        bool Joins(SqlAvailabilityGroupDatabase d) => d.Spec.AvailabilityGroupRef.Name == agName
+                                                      && d.Spec.DatabaseName.Equals(spec.DatabaseName, StringComparison.OrdinalIgnoreCase);
+        // Its name is known but for the first pass: all of those of the namespace are not listed for one.
+        var existing = await kubernetesClient.GetAsync<SqlAvailabilityGroupDatabase>(
+            entity.Status!.AvailabilityGroupDatabase ?? entity.Metadata.Name, ns, ct);
+        IList<SqlAvailabilityGroupDatabase> all = [];
+        if (existing is null || !Joins(existing))
+        {
+            all = await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, ct);
+            existing = all.FirstOrDefault(Joins);
+        }
 
         SqlAvailabilityGroupDatabase agd;
         string? logBackupMode;
         if (existing is null)
         {
-            if (await kubernetesClient.GetAsync<SqlAvailabilityGroupDatabase>(entity.Metadata.Name, ns, ct) is not null)
+            if (all.Any(d => d.Metadata.Name == entity.Metadata.Name))
                 return await FinishAsync(entity, Phases.Conflict, "False", "AvailabilityGroupDatabaseNameTaken",
                     $"A SqlAvailabilityGroupDatabase named '{entity.Metadata.Name}' already exists for another database", ct, TimeSpan.FromMinutes(5));
             agd = new SqlAvailabilityGroupDatabase
@@ -459,19 +493,18 @@ public class SqlDatabaseController(
                     $"SqlAvailabilityGroupDatabase '{agd.Metadata.Name}' already joins '{spec.DatabaseName}' to '{agName}': it is now managed by this SqlDatabase", ct: ct);
             }
             // Custom resources are patched, never PUT: one operation per block that differs.
-            var desired = k8s.KubernetesJson.Deserialize<SqlAvailabilityGroupDatabaseSpec>(k8s.KubernetesJson.Serialize(agd.Spec));
-            ApplyAgSettings(entity, desired);
-            logBackupMode = desired.LogBackup?.Mode;
+            var declared = spec.AvailabilityGroup;
+            logBackupMode = (declared?.LogBackup ?? agd.Spec.LogBackup)?.Mode;
             var operations = new List<Dictionary<string, object?>>();
             foreach (var (path, current, wanted) in new (string, object?, object?)[]
                      {
-                         ("/spec/seedingMode", agd.Spec.SeedingMode, desired.SeedingMode),
-                         ("/spec/logBackup", agd.Spec.LogBackup, desired.LogBackup),
-                         ("/spec/initialization", agd.Spec.Initialization, desired.Initialization),
-                         ("/spec/dataMovement", agd.Spec.DataMovement, desired.DataMovement),
-                         ("/spec/automation", agd.Spec.Automation, desired.Automation),
+                         ("/spec/seedingMode", agd.Spec.SeedingMode, declared?.SeedingMode),
+                         ("/spec/logBackup", agd.Spec.LogBackup, declared?.LogBackup),
+                         ("/spec/initialization", agd.Spec.Initialization, declared?.Initialization),
+                         ("/spec/dataMovement", agd.Spec.DataMovement, declared?.DataMovement),
+                         ("/spec/automation", agd.Spec.Automation, spec.Automation),
                      })
-                if (Json(current) != Json(wanted))
+                if (wanted is not null && Json(current) != Json(wanted))
                     operations.Add(MsSqlOperator.Operator.Client.JsonPatch.Add(path, wanted));
             if (operations.Count > 0)
                 agd = await kubernetesClient.PatchAsync(agd, operations, ct);
