@@ -34,7 +34,7 @@ public class MachineKeyManager(ILogger<MachineKeyManager> logger, IKubernetesCli
     /// with. A Secret whose key no longer matches it was overwritten.</summary>
     public const string FingerprintAnnotation = "mssql-operator.evariops.com/machine-key-sha256";
 
-    public static string Fingerprint(byte[] key) => Convert.ToHexString(SHA256.HashData(key)).ToLowerInvariant();
+    public static string Fingerprint(byte[] key) => Convert.ToHexStringLower(SHA256.HashData(key));
 
     public async Task<MachineKeyInfo> EnsureMachineKeySecretAsync(string name, string ns, V1OwnerReference owner,
         string? existingSecretName, string? existingSecretKey, CancellationToken ct)
@@ -49,7 +49,7 @@ public class MachineKeyManager(ILogger<MachineKeyManager> logger, IKubernetesCli
             var existing = await kubernetesClient.GetAsync<V1Secret>(existingSecretName, ns, ct);
             if (existing?.Data != null && existing.Data.TryGetValue(key, out var referenced))
             {
-                logger.LogInformation("Using existing machine key secret {Secret} for {Name}", existingSecretName, name);
+                logger.LogDebug("Using existing machine key secret {Secret} for {Name}", existingSecretName, name);
                 return new MachineKeyInfo(existingSecretName, Fingerprint(referenced), StampOf(existing));
             }
 
@@ -163,10 +163,11 @@ public class MachineKeyManager(ILogger<MachineKeyManager> logger, IKubernetesCli
     /// template and ordinal), matched exactly so that another StatefulSet's PVCs never count.</summary>
     private async Task<List<string>> ExistingDataVolumesAsync(string name, string ns, CancellationToken ct)
     {
-        var pattern = new System.Text.RegularExpressions.Regex(
-            $"^({string.Join("|", StatefulSetBuilder.VolumeClaimTemplateNames)})-{System.Text.RegularExpressions.Regex.Escape(name)}-\\d+$");
+        var prefixes = StatefulSetBuilder.VolumeClaimTemplateNames.Select(template => $"{template}-{name}-").ToList();
+        bool IsClaim(string claim) => prefixes.Any(prefix => claim.StartsWith(prefix, StringComparison.Ordinal)
+            && claim.AsSpan(prefix.Length) is { Length: > 0 } ordinal && !ordinal.ContainsAnyExceptInRange('0', '9'));
         var claims = await kubernetesClient.ListAsync<V1PersistentVolumeClaim>(ns, ct: ct);
-        return claims.Select(c => c.Metadata?.Name).Where(n => n is not null && pattern.IsMatch(n)).Select(n => n!).OrderBy(n => n).ToList();
+        return claims.Select(c => c.Metadata?.Name).OfType<string>().Where(IsClaim).OrderBy(n => n).ToList();
     }
 
     internal const string RetentionAnnotation = "mssql-operator.evariops.com/retention-notice";

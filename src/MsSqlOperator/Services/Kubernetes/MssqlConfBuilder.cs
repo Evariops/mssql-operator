@@ -31,7 +31,7 @@ public class MssqlConfBuilder : IMssqlConfBuilder
     public string Build(SqlConfigurationSpec? configSpec, MemorySpec? memorySpec, StorageSpec? storageSpec, string? runtimeClassName = null,
         TlsSpec? tls = null)
     {
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(1024);
 
         // EULA
         sb.AppendLine("[EULA]");
