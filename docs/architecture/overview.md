@@ -76,9 +76,9 @@ The same metadata avoids useless writes. A child whose desired state is the one 
 
 ### Shared targets
 
-Many resources can target the same server. At most two of them work on it at the same time ([`TargetLimiter`](../../src/MsSqlOperator/Services/ConnectionFactory/EndpointHealth.cs)). A `SqlUser`, a `SqlConfiguration` or a `SqlDatabase` that finds a target busy for one second leaves it for a reconcile a few seconds later, because waiting would hold a worker that other targets need. This is counted by `mssqloperator_targets_deferred_total` and is not a failure.
+Many resources can target the same server. At most two of them work on it at the same time ([`TargetLimiter`](../../src/MsSqlOperator/Services/ConnectionFactory/EndpointHealth.cs)). A `SqlUser`, a `SqlConfiguration`, a `SqlDatabase` or a `SqlAgentJob` that finds a target busy for one second leaves it for a reconcile a few seconds later, because waiting would hold a worker that other targets need. This is counted by `mssqloperator_targets_deferred_total` and is not a failure.
 
-When a target fails, the resource is retried after 30 seconds. That reconcile works on the failed target only: the ones that converged less than five minutes ago, for the same spec, are not visited again ([`TargetProgress`](../../src/MsSqlOperator/Services/Kubernetes/TargetProgress.cs)). This is kept in memory, so a new leader starts by visiting every target.
+When a target fails, the resource is retried after 30 seconds. For a `SqlUser`, a `SqlConfiguration` or a `SqlAgentJob`, that reconcile works on the failed target only: the ones that converged less than five minutes ago, for the same spec, are not visited again ([`TargetProgress`](../../src/MsSqlOperator/Services/Kubernetes/TargetProgress.cs)). This is kept in memory, so a new leader starts by visiting every target. A `SqlTdeCertificate` and a `SqlStoredProcedure` always visit all of them, because their status adds up what each target answers.
 
 ### Finalizers
 

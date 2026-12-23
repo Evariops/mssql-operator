@@ -3,6 +3,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 using MsSqlOperator.Controllers;
 using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
+using MsSqlOperator.Services.ConnectionFactory;
+using MsSqlOperator.Services.Kubernetes;
 using MsSqlOperator.Services.Metrics;
 using MsSqlOperator.Services.SqlServer;
 using MsSqlOperator.Tests.Fakes;
@@ -16,12 +18,13 @@ public class SqlAgentJobControllerTests
     private readonly FakeSqlAgentManager _agent = new();
     private readonly FakeTargetResolver _targets = new();
     private readonly FakeEventPublisher _events = new();
+    private readonly TargetLimiter _limiter = new();
     private readonly SqlAgentJobController _controller;
 
     public SqlAgentJobControllerTests()
     {
         _controller = new SqlAgentJobController(NullLogger<SqlAgentJobController>.Instance, _k8s, _agent, new FakeSqlUserManager(),
-            _connections, _targets, _events, new OperatorMetrics());
+            _connections, _targets, _events, new OperatorMetrics(), targetLimiter: _limiter, progress: new TargetProgress());
         _targets.Resolved =
         [
             new(TargetKinds.AvailabilityGroup, "ag", "default", "", 1433, "pw", 3),
@@ -116,5 +119,48 @@ public class SqlAgentJobControllerTests
         Assert.InRange(description.Length, 1, 512);
         Assert.StartsWith(new string('d', Math.Min(length, 480)), description);
         Assert.Matches(@" \[mssqlop:[0-9a-f]{16}\]$", description);
+    }
+
+    [Fact]
+    public async Task TargetThatFailed_IsRetriedAlone()
+    {
+        var entity = Job();
+        entity.Metadata.Uid = "uid-1";
+        Converged(entity);
+        _connections.ConnectionForHost = h => h.StartsWith("ag-1.", StringComparison.Ordinal) ? throw new InvalidOperationException("down") : new($"Server={h}");
+        await _controller.ReconcileAsync(entity, CancellationToken.None);
+        Assert.Equal("PartiallyConfigured", entity.Status!.Phase);
+        _connections.ProfileCalls.Clear();
+
+        await _controller.ReconcileAsync(entity, CancellationToken.None);
+
+        Assert.All(_connections.ProfileCalls, c => Assert.StartsWith("ag-", c.Host));
+        Assert.Equal(1, entity.Status.ConfiguredTargets); // the instance still counts
+
+        _connections.ConnectionForHost = h => new($"Server={h}");
+        await _controller.ReconcileAsync(entity, CancellationToken.None);
+        Assert.Equal("Ready", entity.Status.Phase);
+        _connections.ProfileCalls.Clear();
+
+        // The pass after a complete one goes to every server: a drift is repaired as before.
+        await _controller.ReconcileAsync(entity, CancellationToken.None);
+        Assert.Equal(4, _connections.ProfileCalls.Count);
+    }
+
+    [Fact]
+    public async Task BusyTarget_IsLeftForALaterPass_AndTheStatusStands()
+    {
+        var entity = Job();
+        Converged(entity);
+        await _controller.ReconcileAsync(entity, CancellationToken.None);
+        entity.Metadata.Generation = 2;
+        await using var one = await _limiter.ForTargetAsync(TargetKinds.Instance, "default", "sql", CancellationToken.None);
+        await using var two = await _limiter.ForTargetAsync(TargetKinds.Instance, "default", "sql", CancellationToken.None);
+
+        var result = await _controller.ReconcileAsync(entity, CancellationToken.None);
+
+        Assert.Equal("Ready", entity.Status!.Phase);
+        Assert.Equal(1, entity.Status.ObservedGeneration);
+        Assert.InRange(result.RequeueAfter!.Value, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(7));
     }
 }

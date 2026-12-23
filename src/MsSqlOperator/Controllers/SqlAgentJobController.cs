@@ -22,7 +22,8 @@ public class SqlAgentJobController(
     IEventPublisher eventPublisher,
     OperatorMetrics metrics,
     MsSqlOperator.Services.Actuation.ActuationGateway? gateway = null,
-    Services.ConnectionFactory.TargetLimiter? targetLimiter = null) : IEntityController<SqlAgentJob>
+    Services.ConnectionFactory.TargetLimiter? targetLimiter = null,
+    TargetProgress? progress = null) : IEntityController<SqlAgentJob>
 {
     /// <summary>The way to a disruptive or destructive action.</summary>
     private MsSqlOperator.Services.Actuation.ActuationGateway Gateway => gateway ?? MsSqlOperator.Services.Actuation.ActuationGateway.Default;
@@ -36,6 +37,7 @@ public class SqlAgentJobController(
         var job = entity.Spec.Job;
 
         entity.Status ??= new SqlAgentJobStatus();
+        var observedGeneration = entity.Status.ObservedGeneration;
         entity.Status.ObservedGeneration = entity.Metadata.Generation ?? 0;
 
         if (job == null)
@@ -58,15 +60,30 @@ public class SqlAgentJobController(
 
         var configured = 0;
         var failed = 0;
+        var deferred = new List<string>();
         // Where this pass wrote the definition: one event tells it, and a pass that wrote nothing
         // publishes none.
         var written = new List<string>();
         foreach (var target in resolvedTargets)
         {
+            var targetKey = $"{target.Kind}/{target.Name}";
+            var fingerprint = TargetProgress.Fingerprint($"{entity.Metadata.Generation}", target.Host, $"{target.Port}", $"{target.ReplicaCount}", target.SaPassword);
+            // This pass came back for a target that failed: not a reason to go again through the others.
+            if (progress?.IsDone(entity.Metadata.Uid, targetKey, fingerprint) == true)
+            {
+                configured++;
+                continue;
+            }
             try
             {
                 // A slot of the target's DDL sessions, shared with the other kinds.
-                await using var slot = await targetLimiter.ForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+                await using var slot = await targetLimiter.TryForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+                if (slot is null)
+                {
+                    deferred.Add(targetKey);
+                    metrics.TargetDeferred("SqlAgentJob");
+                    continue;
+                }
 
                 // A privileged job is not something the author of the CR can grant itself —
                 // allowDangerous is self-declared; the target must opt in as well.
@@ -102,8 +119,9 @@ public class SqlAgentJobController(
                 }
 
                 configured++;
+                progress?.Converged(entity.Metadata.Uid, targetKey, fingerprint);
                 if (changed)
-                    written.Add($"{target.Kind}/{target.Name}");
+                    written.Add(targetKey);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
@@ -113,8 +131,19 @@ public class SqlAgentJobController(
             }
         }
 
+        progress?.EndPass(entity.Metadata.Uid, complete: failed == 0 && deferred.Count == 0);
+
         if (written.Count > 0)
             await eventPublisher.PublishAsync(entity, "JobConfigured", $"Job '{job.Name}' configured on {string.Join(", ", written)}", ct: ct);
+
+        if (failed == 0 && deferred.Count > 0)
+        {
+            // Neither done nor failed: what the last complete pass said stands until the next one.
+            if (observedGeneration == 0)
+                Finish(entity, "Pending", "False", "TargetBusy", $"Waiting for {string.Join(", ", deferred)}, busy with other resources", configured, resolvedTargets.Count);
+            entity.Status.ObservedGeneration = observedGeneration;
+            return ReconciliationResult<SqlAgentJob>.Success((await SaveAsync(entity, ct)).Entity, TargetLimiterExtensions.BusyRetryDelay);
+        }
 
         var phase = failed == 0 ? "Ready" : configured > 0 ? "PartiallyConfigured" : "Failed";
         var (status, reason, message) = failed == 0
@@ -133,6 +162,7 @@ public class SqlAgentJobController(
     {
         logger.LogInformation("SqlAgentJob {Name} deleted", entity.Metadata.Name);
         metrics.ForgetResource("SqlAgentJob", entity.Metadata.NamespaceProperty, entity.Metadata.Name);
+        progress?.Forget(entity.Metadata.Uid);
         return Task.FromResult(ReconciliationResult<SqlAgentJob>.Success(entity));
     }
 
