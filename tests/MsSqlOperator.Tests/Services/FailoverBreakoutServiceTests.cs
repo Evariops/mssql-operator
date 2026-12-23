@@ -640,4 +640,20 @@ public class FailoverBreakoutServiceTests
 
         Assert.Empty(_blacklistManager.AddNodeCalls);
     }
+
+    [Fact]
+    public async Task ProcessTerminating_RecentFencingAtLimit_TheOtherPodsOfAFencedNodeAreStillRelocated()
+    {
+        _options.MaxConcurrentFencing = 1;
+        _options.FencingRateWindowSeconds = 300;
+        ArrangeFenceablePod();
+        // The node of this pod is the one that was fenced: relocating the pod fences nothing more. Three
+        // nodes lost together used to leave the rest of their pods there for the whole window.
+        _blacklistManager.BlacklistedNodes = new Dictionary<string, DateTime> { ["node-1"] = _timeProvider.GetUtcNow().AddSeconds(-60).UtcDateTime };
+
+        await ProcessTerminatingPodsAsync();
+
+        Assert.Single(_fencingDriver.ForceDeleteCalls);
+        Assert.Contains("PodRelocated", _eventPublisher.Reasons);
+    }
 }

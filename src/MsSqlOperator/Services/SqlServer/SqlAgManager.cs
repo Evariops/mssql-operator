@@ -281,23 +281,6 @@ public partial class SqlAgManager : ISqlAgManager
         return result as string;
     }
 
-    /// <summary>
-    /// Establishes the log chain a database needs before ADD DATABASE.
-    /// The engine's own signal is used, not an msdb heuristic: <c>last_log_backup_lsn</c> is
-    /// non-NULL exactly when a log chain is established under FULL recovery, which is the real
-    /// ADD DATABASE prerequisite. The previous check ("any type='D' backupset in the last 24h")
-    /// accepted fulls taken under SIMPLE, copy-only fulls of a same-named dropped database, and
-    /// externally-taken fulls — then ADD DATABASE failed in a loop for 24h.
-    ///
-    /// The backup used to be COPY_ONLY, which does NOT start a log chain —
-    /// last_log_backup_lsn stayed NULL, so every pass took another full backup of the primary and
-    /// ADD DATABASE failed with 1475 (changes minimally logged while the database had no chain).
-    /// Without a chain there is nothing to break, except the differential base of a backup plan
-    /// that ran before a SIMPLE→FULL switch: a differential backup then starts the chain and keeps
-    /// that base; otherwise a full backup does. A log backup follows, which is what ADD DATABASE
-    /// requires after minimally logged changes — the two files open the log chain.
-    /// Returns true when backups were actually taken.
-    /// </summary>
     public async Task<List<BackupChainEntry>> GetBackupChainAsync(SqlConnection connection, string database, int limit, CancellationToken ct = default)
     {
         await using var cmd = connection.CreateCommand();
@@ -361,6 +344,23 @@ public partial class SqlAgManager : ISqlAgManager
         return Convert.ToInt32(await check.ExecuteScalarAsync(ct)) > 0;
     }
 
+    /// <summary>
+    /// Establishes the log chain a database needs before ADD DATABASE.
+    /// The engine's own signal is used, not an msdb heuristic: <c>last_log_backup_lsn</c> is
+    /// non-NULL exactly when a log chain is established under FULL recovery, which is the real
+    /// ADD DATABASE prerequisite. The previous check ("any type='D' backupset in the last 24h")
+    /// accepted fulls taken under SIMPLE, copy-only fulls of a same-named dropped database, and
+    /// externally-taken fulls — then ADD DATABASE failed in a loop for 24h.
+    ///
+    /// The backup used to be COPY_ONLY, which does NOT start a log chain —
+    /// last_log_backup_lsn stayed NULL, so every pass took another full backup of the primary and
+    /// ADD DATABASE failed with 1475 (changes minimally logged while the database had no chain).
+    /// Without a chain there is nothing to break, except the differential base of a backup plan
+    /// that ran before a SIMPLE→FULL switch: a differential backup then starts the chain and keeps
+    /// that base; otherwise a full backup does. A log backup follows, which is what ADD DATABASE
+    /// requires after minimally logged changes — the two files open the log chain.
+    /// Returns true when backups were actually taken.
+    /// </summary>
     public async Task<bool> PrepareDatabaseForAgAsync(SqlConnection connection, string database, string backupPath, CancellationToken ct = default)
     {
         // Set FULL recovery model

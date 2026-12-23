@@ -306,15 +306,15 @@ public class FailoverBreakoutService(
 
         foreach (var batch in terminatingPods.Chunk(VerificationBatch))
         {
-            var limitReached = false;
             var relocations = new List<Relocation>();
             foreach (var pod in batch)
             {
-                limitReached = reads.Blacklist.Values.Count(at => at >= windowStart) >= opts.MaxConcurrentFencing;
-                if (limitReached)
+                // The limit is on nodes: the other pods of a node already fenced fence nothing more.
+                if (!reads.Blacklist.ContainsKey(pod.Spec?.NodeName ?? "")
+                    && reads.Blacklist.Values.Count(at => at >= windowStart) >= opts.MaxConcurrentFencing)
                 {
-                    logger.LogWarning("Max concurrent fencing limit ({Max}) reached, skipping remaining pods", opts.MaxConcurrentFencing);
-                    break;
+                    logger.LogWarning("Max concurrent fencing limit ({Max}) reached, skipping pod {PodName}", opts.MaxConcurrentFencing, pod.Metadata.Name);
+                    continue;
                 }
 
                 try
@@ -329,8 +329,6 @@ public class FailoverBreakoutService(
             }
 
             await DeleteDetachedPodsAsync(relocations, ct);
-            if (limitReached)
-                break;
         }
     }
 
@@ -570,23 +568,25 @@ public class FailoverBreakoutService(
             {
                 var remaining = AttachmentsOf(relocation, attachments);
                 if (remaining.Count > 0)
+                {
                     // Do NOT delete the pod until VAs are truly gone
                     logger.LogWarning(
                         "Post-detach verification: {Count} VolumeAttachment(s) still present for pod {PodName}; deferring the pod deletion " +
                         "(the CSI external-attacher has not run ControllerUnpublishVolume yet)",
                         remaining.Count, podName);
-                else
-                {
-                    await Gateway.ForceDeletePodAsync(pod, fencingDriver, ct);
-                    metrics.RecordForceDelete(podName);
-
-                    await PublishEventAsync(pod, "ForcedDeletion",
-                        $"Pod {podName} force-deleted after volume detachment", "Warning", ct);
-
-                    logger.LogWarning("Pod {PodName} force-deleted from fenced node {Node}", podName, nodeName);
+                    continue;
                 }
 
-                if (relocation.NewFence)
+                await Gateway.ForceDeletePodAsync(pod, fencingDriver, ct);
+                metrics.RecordForceDelete(podName);
+
+                await PublishEventAsync(pod, "ForcedDeletion",
+                    $"Pod {podName} force-deleted after volume detachment", "Warning", ct);
+
+                logger.LogWarning("Pod {PodName} force-deleted from fenced node {Node}", podName, nodeName);
+
+                // Once per pod: a dry run leaves it there, for the next passes to find again.
+                if (relocation.NewFence || !IsDryRun)
                     await PublishEventAsync(pod,
                         IsDryRun ? "PodRelocationSimulated" : "PodRelocated",
                         IsDryRun

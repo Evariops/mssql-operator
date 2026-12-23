@@ -55,7 +55,7 @@ After `kill -9`, an access violation or an OOM kill, the container restarts, run
 
 A frozen process (`SIGSTOP`, a blocked kernel call, a node swapping heavily) keeps its TCP connections open but answers nothing. Each health probe is bounded: a connection must answer a `SELECT 1` within 5 seconds, and a probe that exceeds its deadline is abandoned and the replica counted unreachable. Before this bound existed, the health pass waited seven and a half minutes on a pooled connection whose first command ignored its cancellation.
 
-After three passes and at least 20 seconds, with the secondaries reporting that they are disconnected, the operator fences the primary. It deletes the pod with a grace period capped at 30 seconds, since a frozen process answers neither the `preStop` hook nor `SIGTERM`, waits for the kubelet to confirm that the containers are stopped, and promotes the most advanced secondary. The old primary is demoted when its pod comes back.
+After three passes and at least 20 seconds, with the secondaries reporting that they are disconnected, the operator fences the primary. It deletes the pod with a grace period capped at 10 seconds, since a frozen process answers neither the `preStop` hook nor `SIGTERM`, waits for the kubelet to confirm that the containers are stopped, and promotes the most advanced secondary. The old primary is demoted when its pod comes back.
 
 The events are `PrimaryUnreachable` (with the pass count), `AutoFailoverStarted`, `FencingInProgress`, `ReplicaFenced`, `FailoverCompleted`, then `ResurrectedPrimaryDemoted`. Writes stopped for 96.8 to 104.3 seconds, with no data loss, and all replicas were synchronized again about 45 seconds after the promotion.
 

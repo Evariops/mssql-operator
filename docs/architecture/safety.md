@@ -117,7 +117,7 @@ Each connection is opened with the profile of its purpose ([`SqlProfile`](../../
 
 With `operator.targetCircuitBreakers: Enforce` (`Shadow` by default), the operator goes one step further: a connection to a server that the last health read could not reach fails immediately, instead of after about 2.6 minutes of timeouts and retries, and the mark is cleared as soon as the server answers again.
 
-Operations that last longer than a reconcile, such as the initialization backup of a large database, run in a bounded background pool ([`LongOperations`](../../src/MsSqlOperator/Services/SqlServer/LongOperations.cs)); the reconcile only starts and follows them. After an operator restart, the next reconcile checks that SQL Server is no longer running the operation before starting it again. And every reconcile has a timeout, 2 minutes for an AG, whose reconcile is its health check.
+Operations that last longer than a reconcile, such as the initialization backup of a large database, run in a bounded background pool ([`LongOperations`](../../src/MsSqlOperator/Services/SqlServer/LongOperations.cs)); the reconcile only starts and follows them. The log backups of the operator have places of their own in it, because a log that fills up cannot wait behind initialization backups that last hours. After an operator restart, the next reconcile checks that SQL Server is no longer running the operation before starting it again. And every reconcile has a timeout, 2 minutes for an AG, whose reconcile is its health check.
 
 ## SQL injection
 

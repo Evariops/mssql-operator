@@ -48,7 +48,8 @@ This page lists the main Helm values, the view API resources and the metrics. Al
 | `breakout.topologySpreadConstraints` | zone spread | Same as `topologySpreadConstraints`, for the breakout replicas. |
 | `breakout.fencingDriver` | `volumeattachment` | `none` reports without acting, and also removes the operator's permission to delete VolumeAttachments. |
 | `breakout.terminatingThresholdSeconds` / `nodeReadyGracePeriodSeconds` | `30` / `60` | Minimum time a pod must be stuck, and its node NotReady, before the breakout considers it. |
-| `breakout.maxConcurrentFencing` | `3` | Maximum number of nodes handled at the same time. |
+| `breakout.maxConcurrentFencing` | `3` | Maximum number of nodes fenced within five minutes. |
+| `breakout.fencingGracePeriodSeconds` | `10` | Longest grace period of the pod of an unreachable AG primary that a failover fences. A frozen primary uses it in full, while the AG has no writer. Set on the operator Deployment in all cases. |
 | `breakout.trustedFencingCsiDrivers` | `[]` | CSI drivers whose detach removes a lost node's access to the data. A pod stuck on a lost node is relocated automatically only when all its volumes use one of them. Empty: every lost node needs the [manual procedure](../failure-modes.md#a-node-is-lost). When set, the fencing of an unreachable AG primary before a failover also accepts a detachment as proof only for these drivers. |
 | `breakout.relocationDelaySeconds` | `600` | Time the node must stay NotReady, its Lease not renewed, before that relocation. |
 
@@ -120,6 +121,7 @@ Metrics are OpenTelemetry instruments exported in Prometheus format on port 8080
 | Human decisions | `needs_attention` (labels kind, namespace, name): 1 while the resource needs a decision, absent otherwise |
 | Node maintenance | `maintenance.in_progress` (labels kind, namespace, name): 1 while a pod of the resource carries a maintenance signal, absent otherwise |
 | Planned failovers | `ag.failover.write_pause` (histogram, seconds; labels namespace, ag, reason `PlannedFailover`, `NodeMaintenance`…): how long a planned failover routed no writer, from the old primary de-routed to the new one routed |
+| Return of the writes | `ag.failover.commit_delay` (histogram, seconds; same labels): from the promotion until enough secondaries are synchronized with the new primary for its commits to complete |
 | Eviction delays | `eviction.delay` (histogram, seconds; labels namespace, ag, outcome `verdict`, `deadline` or `release`): how long the eviction webhook delayed a replica |
 | Availability groups | `ag.replicas.total`, `ag.replicas.synchronized`, `ag.replicas.disconnected`, `ag.replicas.resolving`, `ag.synced_secondaries`, `ag.log_send_queue.bytes`, `ag.redo_queue.bytes`, `ag.failover.total`, `ag.health_check.duration`, `ag.last_health_check_timestamp`, `ag.rolling_update.in_progress`, `operation.in_progress`, `ag.heartbeat.duration`, `ag.heartbeat.failures.total`, `watchdog.last_run_timestamp` |
 | Decisions | `actuation.decisions.total` (by risk and decision), `operator_log_backups.total` |

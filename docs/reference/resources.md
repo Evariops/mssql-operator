@@ -123,7 +123,7 @@ The operator creates a StatefulSet `<name>` (pods `<name>-0` to `<name>-N`), the
 | `failover.maxDataLossKb` | | Blocks the automatic failover with data loss, since the loss cannot be measured without the primary. |
 | `failover.preferredTargets[]` | | Ordinals preferred among equally advanced candidates. |
 | `failover.removeDisconnectedReplicaAfterMinutes` | `30` | Removes a replica that holds the log back (log 85 % full), and adds it back when it returns. `0` disables. |
-| `failover.splitBrainProtection.fencingTimeoutSeconds` | `30` | Maximum wait for VolumeAttachments to disappear when fencing a primary on a NotReady node. |
+| `failover.splitBrainProtection.fencingTimeoutSeconds` | `60` (`30` without `splitBrainProtection`) | Maximum wait for VolumeAttachments to disappear when fencing a primary on a NotReady node. |
 | `updateStrategy.rollingUpdate.pauseBetweenPodsSeconds` | `60` | Pause between two replicas during a rolling update. |
 | `volumeAutoGrow.mode` | `Auto` | Grows data and log volumes online at 80 % usage, up to 4 times their declared size. |
 | `topologySpread` / `antiAffinity` | spread over nodes and zones, preferred | Replica placement. |

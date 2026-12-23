@@ -871,13 +871,10 @@ public class AgFailoverOrchestrator(
     /// <summary>A database whose copy on this replica has never been synchronized: it is being
     /// seeded (or was just added). Losing it costs nothing that the primary does not already own.</summary>
     private static bool IsSeeding(AgDatabaseStateInfo d) =>
-        Normalize(d.SynchronizationState) is "INITIALIZING" or "RESTORING" or "REVERTING";
+        AgHealthChecker.NormalizeState(d.SynchronizationState) is "INITIALIZING" or "RESTORING" or "REVERTING";
 
     private static bool IsSynchronized(AgDatabaseStateInfo d) =>
-        Normalize(d.SynchronizationState) is "SYNCHRONIZED";
-
-    /// <summary>DMV values use spaces ("NOT SYNCHRONIZING"); older code compared underscores.</summary>
-    private static string Normalize(string s) => s.Replace('_', ' ').Trim().ToUpperInvariant();
+        AgHealthChecker.NormalizeState(d.SynchronizationState) is "SYNCHRONIZED";
 
     internal static bool IsLosslessTarget(AgReplicaStateInfo? target, AgHealthReport health, out string reason)
     {
@@ -1480,7 +1477,7 @@ public class AgFailoverOrchestrator(
                     expected.Remove(oldPrimary!); // still RESOLVING: said, and retried on the next pass
                 var stalled = states
                     .Where(d => expected.Contains(d.ReplicaName)
-                                && (d.IsSuspended || Normalize(d.SynchronizationState) is not ("SYNCHRONIZED" or "SYNCHRONIZING"))
+                                && (d.IsSuspended || AgHealthChecker.NormalizeState(d.SynchronizationState) is not ("SYNCHRONIZED" or "SYNCHRONIZING"))
                                 && !resume.GivenUp.ContainsKey($"{d.DatabaseName}@{d.ReplicaName}"))
                     .GroupBy(d => d.ReplicaName, StringComparer.OrdinalIgnoreCase)
                     .ToList();
