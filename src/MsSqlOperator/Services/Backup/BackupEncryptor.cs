@@ -41,21 +41,21 @@ public class BackupEncryptor : IBackupEncryptor
         if (aesKey.Length != 32)
             throw new ArgumentException("AES key must be 32 bytes (AES-256)");
 
-        var header = BuildHeader();
-        var iv = RandomNumberGenerator.GetBytes(IvLength);
-        var ciphertext = new byte[plaintext.Length];
-        var tag = new byte[TagLength];
-
-        using var aes = new AesGcm(aesKey, TagLength);
-        aes.Encrypt(iv, plaintext, ciphertext, tag, BuildAssociatedData(header, aad));
-
         // Format v2: Header(5) + IV(12) + Tag(16) + Ciphertext
-        var result = new byte[HeaderLength + IvLength + TagLength + ciphertext.Length];
+        var result = new byte[HeaderLength + IvLength + TagLength + plaintext.Length];
+        var header = BuildHeader();
         header.CopyTo(result, 0);
-        iv.CopyTo(result, HeaderLength);
-        tag.CopyTo(result, HeaderLength + IvLength);
-        ciphertext.CopyTo(result, HeaderLength + IvLength + TagLength);
+        Seal(result.AsSpan(HeaderLength), plaintext, aesKey, BuildAssociatedData(header, aad));
         return result;
+    }
+
+    /// <summary>Writes IV(12) + Tag(16) + Ciphertext in place, under a new random IV.</summary>
+    private static void Seal(Span<byte> destination, byte[] plaintext, byte[] key, byte[] associatedData)
+    {
+        var iv = destination[..IvLength];
+        RandomNumberGenerator.Fill(iv);
+        using var aes = new AesGcm(key, TagLength);
+        aes.Encrypt(iv, plaintext, destination[(IvLength + TagLength)..], destination.Slice(IvLength, TagLength), associatedData);
     }
 
     public byte[] DecryptWithAesKey(byte[] data, byte[] aesKey, byte[] aad, bool allowLegacyV1 = false)
@@ -106,29 +106,21 @@ public class BackupEncryptor : IBackupEncryptor
 
     public byte[] EncryptWithEnvelope(byte[] plaintext, byte[] rsaPublicKeyPem, byte[] aad)
     {
-        var header = BuildHeader();
         var dek = RandomNumberGenerator.GetBytes(32);
-        var iv = RandomNumberGenerator.GetBytes(IvLength);
-        var ciphertext = new byte[plaintext.Length];
-        var tag = new byte[TagLength];
 
         try
         {
-            using var aes = new AesGcm(dek, TagLength);
-            aes.Encrypt(iv, plaintext, ciphertext, tag, BuildAssociatedData(header, aad));
-
             using var rsa = RSA.Create();
             rsa.ImportFromPem(System.Text.Encoding.UTF8.GetString(rsaPublicKeyPem));
             var encryptedDek = rsa.Encrypt(dek, RSAEncryptionPadding.OaepSHA256);
 
             // Format v2: Header(5) + EncKeyLen(4 BE) + EncryptedDEK + IV(12) + Tag(16) + Ciphertext
-            var result = new byte[HeaderLength + 4 + encryptedDek.Length + IvLength + TagLength + ciphertext.Length];
+            var result = new byte[HeaderLength + 4 + encryptedDek.Length + IvLength + TagLength + plaintext.Length];
+            var header = BuildHeader();
             header.CopyTo(result, 0);
             BinaryPrimitives.WriteInt32BigEndian(result.AsSpan(HeaderLength, 4), encryptedDek.Length);
             encryptedDek.CopyTo(result, HeaderLength + 4);
-            iv.CopyTo(result, HeaderLength + 4 + encryptedDek.Length);
-            tag.CopyTo(result, HeaderLength + 4 + encryptedDek.Length + IvLength);
-            ciphertext.CopyTo(result, HeaderLength + 4 + encryptedDek.Length + IvLength + TagLength);
+            Seal(result.AsSpan(HeaderLength + 4 + encryptedDek.Length), plaintext, dek, BuildAssociatedData(header, aad));
             return result;
         }
         finally

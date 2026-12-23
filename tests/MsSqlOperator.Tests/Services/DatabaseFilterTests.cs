@@ -69,4 +69,28 @@ public class DatabaseFilterTests
 
         Assert.Empty(result);
     }
+
+    [Fact]
+    public void Apply_NamesCompareWithoutCase()
+    {
+        List<string> databases = ["AppDb", "LogDb", "Other"];
+
+        Assert.Equal(["AppDb"], _filter.Apply(databases, ["appdb", "APPDB", "missing"], null));
+        Assert.Equal(["LogDb", "Other"], _filter.Apply(databases, null, new DatabaseFilterSpec { Exclude = ["appdb"] }));
+    }
+
+    [Fact]
+    public void Apply_PatternIsBuiltOnce_AndTheCacheIsBounded()
+    {
+        var filter = new DatabaseFilter();
+        List<string> databases = ["app_1", "legacy_app_1"];
+
+        for (var i = 0; i < 3; i++)
+            Assert.Equal(["app_1"], filter.Apply(databases, null, new DatabaseFilterSpec { Pattern = "app_.*" }));
+        Assert.Equal(1, filter.CachedPatterns);
+
+        for (var i = 0; i < 1000; i++)
+            Assert.Empty(filter.Apply(databases, null, new DatabaseFilterSpec { Pattern = $"db_{i}" }));
+        Assert.InRange(filter.CachedPatterns, 1, 256);
+    }
 }
