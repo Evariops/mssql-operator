@@ -1,0 +1,43 @@
+name: Simulation
+
+# The election protocol of safety level 2 against random faults, every night on main and on demand.
+# Every build already runs all the scenarios of one fault. About 10 minutes.
+on:
+  schedule:
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  simulation:
+    name: Random faults on the election core
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          global-json-file: global.json
+
+      - name: Build the unit tests
+        run: dotnet build tests/MsSqlOperator.Tests/MsSqlOperator.Tests.csproj -c Release
+
+      # The runner succeeds when its filter matches no test, so the summary has to count one.
+      - name: Run the random scenarios
+        env:
+          MSSQLOP_SIM_SEEDS: "300000"
+        run: |
+          set -euo pipefail
+          ./tests/MsSqlOperator.Tests/bin/Release/net10.0/MsSqlOperator.Tests -noColor -showLiveOutput -failSkips \
+            -method "*.SimulationTests.ManyRandomSeeds_WhenAsked" | tee simulation.log
+          grep -q "Total: 1," simulation.log
