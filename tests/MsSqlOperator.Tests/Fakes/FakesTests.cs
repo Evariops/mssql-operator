@@ -37,7 +37,7 @@ public class FakesTests
         => type == typeof(string) ? "x"
             : type == typeof(SqlConnection) ? new SqlConnection("Server=host-0")
             : type == typeof(IReadOnlyDictionary<string, string?>) ? new Dictionary<string, string?>()
-            : type.IsInterface ? null
+            : type.IsInterface || type.IsSubclassOf(typeof(Delegate)) ? null
             : type.IsArray ? Array.CreateInstance(type.GetElementType()!, 0)
             : RuntimeHelpers.GetUninitializedObject(type);
 

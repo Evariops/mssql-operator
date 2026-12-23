@@ -180,13 +180,13 @@ spec:
   github:
     repository: my-org/orders-db
     authSecretRef: { name: github-token, key: token }   # private repositories
-    paths: [{ path: procedures/ }]
+    include: ["procedures/**"]   # or paths: [{ path: procedures/orders.sql }] for named files
   sync:
     followLatestRelease: true
     releaseFilter: "v*"
 ```
 
-Procedures come from inline T-SQL or from `.sql` files in a GitHub repository, pinned with `ref.tag` or `ref.sha`, or following the latest matching release. They are deployed with `CREATE OR ALTER`. Only procedures whose definition changed are redeployed (compared by hash), and the changed procedures of a database are applied in a single transaction.
+Procedures come from inline T-SQL or from `.sql` files in a GitHub repository, pinned with `ref.tag` or `ref.sha`, or following the latest matching release. They are deployed with `CREATE OR ALTER`. Only procedures whose definition changed are redeployed (compared by hash). Each one is created whole or not at all, and a procedure that another session holds is left for the next pass while the others are deployed.
 
 Deployments use an operator-managed login that is only `db_ddladmin` on the targeted databases (`deployAs: LeastPrivilege`, the default). Deploying as `sa` (`deployAs: Sa`) requires the annotation `mssql-operator.evariops.com/allow-sa-deployments: "true"` on the target. GitHub sources need egress to `api.github.com`, which the operator's network policy allows by default.
 

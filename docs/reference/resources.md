@@ -379,7 +379,7 @@ spec:
 | `github` | | `repository` (`owner/repo`), `ref.tag` or `ref.sha`, `paths[]`, `include` / `exclude` globs, `authSecretRef`. |
 | `sync.intervalMinutes` | `30` | Check interval for GitHub sources. |
 | `sync.followLatestRelease` / `releaseFilter` | `false` | Deploys the latest matching release. |
-| `deploymentOptions.transactional` | `true` | Applies the changed procedures of a database in one transaction. |
+| `deploymentOptions.transactional` | `true` | Each procedure is always applied in its own transaction. With `true`, `strategy: DropAndCreate` is ignored: a procedure is never dropped first. |
 | `deploymentOptions.dryRun` | `false` | Plans without deploying. |
 | `deploymentOptions.deployAs` | `LeastPrivilege` | Deploys through a `db_ddladmin`-only login. `Sa` requires the target annotation `allow-sa-deployments`. |
 
