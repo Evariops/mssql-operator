@@ -62,6 +62,11 @@ public sealed class FakeSqlConnectionFactory : FakeBase, ISqlConnectionFactory
         return connection ?? await new TaskCompletionSource<SqlConnection>().Task;
     }
 
+    /// <summary>The hosts whose pools were emptied.</summary>
+    public readonly List<string> PoolsCleared = [];
+
+    public void ClearPools(string host) => PoolsCleared.Add(host);
+
     public string BuildConnectionString(string host, int port, string password,
         string database = "master", string? applicationIntent = null, string user = "sa", string? component = null)
         => $"Server={host},{port};Database={database};User Id={user};";

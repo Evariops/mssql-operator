@@ -24,11 +24,12 @@ public interface IAgPodManager
         bool? readOnlyTarget = null);
 
     /// <summary>
-    /// Role, sync and read-routing labels of a replica in one go: one GET and at most one
-    /// patch per replica and pass, instead of three of each.
+    /// Role, sync and read-routing labels of a replica in one go: at most one patch per replica and
+    /// pass, instead of three. <paramref name="pod"/>, as just listed, is what they are compared with;
+    /// the pod is read when it is not given.
     /// </summary>
     async Task SetReplicaLabelsAsync(string podName, string ns, string agName, string role, string syncState, bool failoverReady,
-        bool readable, bool readIntentReady, string listenerReady, CancellationToken ct = default, bool? readOnlyTarget = null)
+        bool readable, bool readIntentReady, string listenerReady, CancellationToken ct = default, bool? readOnlyTarget = null, V1Pod? pod = null)
     {
         await SetPodRoleLabelAsync(podName, ns, agName, role, ct);
         await SetPodSyncLabelsAsync(podName, ns, syncState, failoverReady, ct);
@@ -69,9 +70,9 @@ public class AgPodManager(
     /// <summary>Labels are applied with a no-op comparison + merge patch limited to
     /// metadata.labels — no GET+PUT full replace, no 409s against the kubelet on the path
     /// that drives the R/W listener.</summary>
-    private async Task ApplyLabelsAsync(string podName, string ns, Dictionary<string, string> desired, CancellationToken ct)
+    private async Task ApplyLabelsAsync(string podName, string ns, Dictionary<string, string> desired, CancellationToken ct, V1Pod? pod = null)
     {
-        var pod = await kubernetesClient.GetAsync<V1Pod>(podName, ns, ct);
+        pod ??= await kubernetesClient.GetAsync<V1Pod>(podName, ns, ct);
         if (pod == null) return;
 
         var current = pod.Metadata.Labels ?? new Dictionary<string, string>();
@@ -134,7 +135,7 @@ public class AgPodManager(
     public const string ReadOnlyTargetLabel = "mssql-operator.evariops.com/read-only-target";
 
     public Task SetReplicaLabelsAsync(string podName, string ns, string agName, string role, string syncState, bool failoverReady,
-        bool readable, bool readIntentReady, string listenerReady, CancellationToken ct = default, bool? readOnlyTarget = null)
+        bool readable, bool readIntentReady, string listenerReady, CancellationToken ct = default, bool? readOnlyTarget = null, V1Pod? pod = null)
         => ApplyLabelsAsync(podName, ns, new Dictionary<string, string>
         {
             [ReadOnlyTargetLabel] = readOnlyTarget ?? readIntentReady ? "true" : "false",
@@ -145,7 +146,7 @@ public class AgPodManager(
             ["mssql-operator.evariops.com/readable"] = readable ? "true" : "false",
             ["mssql-operator.evariops.com/read-intent-ready"] = readIntentReady ? "true" : "false",
             ["mssql-operator.evariops.com/listener-ready"] = listenerReady,
-        }, ct);
+        }, ct, pod);
 
     public async Task<bool> IsPodReadyAsync(string podName, string ns, CancellationToken ct = default)
     {

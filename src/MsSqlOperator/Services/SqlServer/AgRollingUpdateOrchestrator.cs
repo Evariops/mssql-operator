@@ -26,7 +26,10 @@ namespace MsSqlOperator.Services.SqlServer;
 /// </summary>
 public interface IAgRollingUpdateOrchestrator
 {
-    Task<RollingUpdateOutcome> ReconcileAsync(SqlAvailabilityGroup ag, AgHealthReport health, string saPassword, CancellationToken ct);
+    /// <summary><paramref name="statefulSet"/> and <paramref name="pods"/>: as the caller read them in
+    /// this pass; read here when not given.</summary>
+    Task<RollingUpdateOutcome> ReconcileAsync(SqlAvailabilityGroup ag, AgHealthReport health, string saPassword, CancellationToken ct,
+        V1StatefulSet? statefulSet = null, IReadOnlyList<V1Pod>? pods = null);
 }
 
 public enum RollingUpdateOutcome
@@ -57,19 +60,20 @@ public class AgRollingUpdateOrchestrator(
     /// <summary>Operator annotation to resume a rollout that was stopped (Failed) after a timeout.</summary>
     public const string RetryAnnotation = "mssql-operator.evariops.com/retry-rolling-update";
 
-    public async Task<RollingUpdateOutcome> ReconcileAsync(SqlAvailabilityGroup ag, AgHealthReport health, string saPassword, CancellationToken ct)
+    public async Task<RollingUpdateOutcome> ReconcileAsync(SqlAvailabilityGroup ag, AgHealthReport health, string saPassword, CancellationToken ct,
+        V1StatefulSet? statefulSet = null, IReadOnlyList<V1Pod>? pods = null)
     {
         var name = ag.Metadata.Name;
         var ns = ag.Metadata.NamespaceProperty;
         var now = timeProvider.GetUtcNow().UtcDateTime;
         ag.Status ??= new SqlAvailabilityGroupStatus();
 
-        var sts = await kubernetesClient.GetAsync<V1StatefulSet>(name, ns, ct);
+        var sts = statefulSet ?? await kubernetesClient.GetAsync<V1StatefulSet>(name, ns, ct);
         var targetRevision = sts?.Status?.UpdateRevision;
         if (sts is null || string.IsNullOrEmpty(targetRevision))
             return RollingUpdateOutcome.Idle; // No STS / revision yet (still initializing).
 
-        var pods = await agPodManager.GetAgPodsAsync(name, ns, name, ct);
+        pods ??= await agPodManager.GetAgPodsAsync(name, ns, name, ct);
         var stalePods = pods
             .Where(p => p.Metadata.Labels is null
                         || !p.Metadata.Labels.TryGetValue(RevisionLabel, out var rev)

@@ -421,10 +421,17 @@ public sealed class FakeSqlAgManager : FakeBase, ISqlAgManager
         => Reply([c, agName], () => false, ct);
     /// <summary>Every read-only routing list configured on a primary, in order.</summary>
     public readonly List<List<string>> ReadOnlyRoutingLists = [];
+    public bool ReadOnlyRoutingFails { get; set; }
+
     public Task ConfigureReadOnlyRoutingAsync(SqlConnection c, string agName, string primaryName, List<string> secondaryNames, string headlessService, string ns, CancellationToken ct = default,
         bool endWithPrimary = false)
         => Reply([c, agName, primaryName, secondaryNames, headlessService, ns, endWithPrimary],
-            () => ReadOnlyRoutingLists.Add(endWithPrimary ? [.. secondaryNames, primaryName] : [.. secondaryNames]), ct);
+            () =>
+            {
+                if (ReadOnlyRoutingFails)
+                    throw new InvalidOperationException("the routing list was refused");
+                ReadOnlyRoutingLists.Add(endWithPrimary ? [.. secondaryNames, primaryName] : [.. secondaryNames]);
+            }, ct);
     public Task SetBackupPreferenceAsync(SqlConnection c, string agName, string preference, CancellationToken ct = default)
         => Reply([c, agName, preference], () =>
         {

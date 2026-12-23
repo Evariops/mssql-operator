@@ -35,6 +35,10 @@ public interface IAgFailoverOrchestrator
 {
     Task<FailoverOutcome> ReconcileFailoverAsync(SqlAvailabilityGroup ag, string saPassword, AgHealthReport health, CancellationToken ct);
 
+    /// <summary>True while a RESOLVING replica of the AG has just refused the secondary role: the next
+    /// pass, which asks it again, comes soon — for a minute at most, then at the normal pace.</summary>
+    bool IsReattaching(string ns, string name) => false;
+
     /// <summary>Drops what is remembered of a deleted AG.</summary>
     void Forget(string ns, string name) { }
 }
@@ -1605,8 +1609,15 @@ public class AgFailoverOrchestrator(
     /// <summary>Passes a RESOLVING replica refused the secondary role before its endpoint is restarted.</summary>
     private const int RefusalsBeforeEndpointRestart = 4;
 
-    /// <summary>The refusals in a row of each RESOLVING replica.</summary>
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Ns, string Ag, string Replica), int> _roleRefusals = new();
+    /// <summary>The refusals of each RESOLVING replica since its endpoint was last restarted, and when
+    /// it first refused.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Ns, string Ag, string Replica), (int Count, DateTimeOffset Since)>
+        _roleRefusals = new();
+
+    private static readonly TimeSpan ReattachingSoonFor = TimeSpan.FromMinutes(1);
+
+    public bool IsReattaching(string ns, string name)
+        => _roleRefusals.Any(r => r.Key.Ns == ns && r.Key.Ag == name && timeProvider.GetUtcNow() - r.Value.Since < ReattachingSoonFor);
 
     public void Forget(string ns, string name)
     {
@@ -1637,7 +1648,8 @@ public class AgFailoverOrchestrator(
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                if (_roleRefusals.AddOrUpdate(key, 1, (_, refusals) => refusals + 1) < RefusalsBeforeEndpointRestart)
+                var refusals = _roleRefusals.AddOrUpdate(key, _ => (1, timeProvider.GetUtcNow()), (_, known) => (known.Count + 1, known.Since));
+                if (refusals.Count < RefusalsBeforeEndpointRestart)
                 {
                     logger.LogInformation(ex, "AG {Ag}: RESOLVING replica {Replica} refused the secondary role for now", name, replica);
                     return;
@@ -1647,7 +1659,7 @@ public class AgFailoverOrchestrator(
                 // before dialing again — refusing the role all along. Restarting the endpoint of a
                 // replica that serves nothing makes it dial at once.
                 logger.LogWarning(ex, "AG {Ag}: RESOLVING replica {Replica} refused the secondary role; restarting its endpoint", name, replica);
-                _roleRefusals.TryRemove(key, out _);
+                _roleRefusals[key] = (0, refusals.Since);
                 await agManager.RestartEndpointAsync(conn, (ag.Spec.Endpoint ?? new AgEndpointSpec()).Name, ct);
                 await agManager.SetSecondaryRoleAsync(conn, name, ct);
             }
