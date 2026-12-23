@@ -59,15 +59,110 @@ public class OwnershipRegistryTests(SqlServerFixture fixture)
         await registry.RecordOriginalSettingAsync(connection, setting, 4, owner); // already changed: not the original
         await registry.RecordTraceFlagAsync(connection, flag, owner);
 
-        Assert.Equal(0, Assert.Single(await registry.GetOwnedSettingsAsync(connection, owner)).OriginalValue);
+        Assert.Equal(0, Assert.Single((await registry.GetOwnedChangesAsync(connection, owner)).Settings).OriginalValue);
         // A configuration recreated by GitOps (same name, new UID) finds the records.
         var recreated = owner with { Uid = Guid.NewGuid().ToString() };
-        Assert.Equal([flag], await registry.GetOwnedTraceFlagsAsync(connection, recreated));
+        Assert.Equal([flag], (await registry.GetOwnedChangesAsync(connection, recreated)).TraceFlags);
 
         await registry.ForgetSettingAsync(connection, setting, recreated);
         await registry.ForgetTraceFlagAsync(connection, flag, recreated);
-        Assert.Empty(await registry.GetOwnedSettingsAsync(connection, owner));
-        Assert.Empty(await registry.GetOwnedTraceFlagsAsync(connection, owner));
+        var left = await registry.GetOwnedChangesAsync(connection, owner);
+        Assert.Empty(left.Settings);
+        Assert.Empty(left.TraceFlags);
+    }
+
+    [Fact]
+    public async Task ForgetOwnedChanges_ForgetsThoseOfTheOwnerOnly()
+    {
+        var registry = new SqlOwnershipRegistry();
+        await using var connection = await fixture.CreateConnectionAsync();
+        var mine = Owner("mine") with { Kind = "SqlConfiguration" };
+        var other = Owner("other") with { Kind = "SqlConfiguration" };
+        var id = Guid.NewGuid().ToString("N")[..12];
+        var flag = 900_000 + Random.Shared.Next(0, 99_998);
+        await registry.RecordOriginalSettingAsync(connection, $"{id} a", 1, mine);
+        await registry.RecordOriginalSettingAsync(connection, $"{id} b", 2, mine);
+        await registry.RecordOriginalSettingAsync(connection, $"{id} c", 3, other);
+        await registry.RecordTraceFlagAsync(connection, flag, mine);
+        await registry.RecordTraceFlagAsync(connection, flag + 1, other);
+
+        await registry.ForgetOwnedChangesAsync(connection, mine with { Uid = "recreated" });
+
+        var forgotten = await registry.GetOwnedChangesAsync(connection, mine);
+        Assert.Empty(forgotten.Settings);
+        Assert.Empty(forgotten.TraceFlags);
+        var kept = await registry.GetOwnedChangesAsync(connection, other);
+        Assert.Equal([$"{id} c"], kept.Settings.Select(s => s.Setting));
+        Assert.Equal([flag + 1], kept.TraceFlags);
+    }
+
+    [Fact]
+    public async Task ServerReprovisionedOnBlankVolumes_TheSchemaComesBackAtTheFirstCommand()
+    {
+        // Same server name, another msdb: the registry believes the schema is still there.
+        var registry = new SqlOwnershipRegistry();
+        await using var connection = await fixture.CreateConnectionAsync();
+        await ExecAsync(connection, "SET XACT_ABORT ON"); // as the operator opens its sessions
+        var owner = Owner("back");
+        await registry.GetPrincipalAsync(connection, "any");
+
+        await DropSchemaAsync(connection);
+        Assert.Equal(owner, (await registry.ClaimPrincipalAsync(connection, "back", owner)).Owner);
+        Assert.Equal(0, await ScalarAsync(connection, "SELECT @@TRANCOUNT"));
+
+        await DropSchemaAsync(connection);
+        Assert.Null(await registry.GetPrincipalAsync(connection, "back"));
+
+        await DropSchemaAsync(connection);
+        await registry.RecordOriginalSettingAsync(connection, "back", 1, owner);
+        Assert.Single((await registry.GetOwnedChangesAsync(connection, owner)).Settings);
+
+        await DropSchemaAsync(connection);
+        await registry.ForgetOwnedChangesAsync(connection, owner);
+    }
+
+    [Fact]
+    public async Task Stamper_LooksAtTheSchemaOnlyWhenItIsMissing_AndStillStampsBeforeTheCommand()
+    {
+        await using var connection = await fixture.CreateConnectionAsync();
+        await ExecAsync(connection, "SET XACT_ABORT ON");
+        await MssqlopSchema.EnsureAsync(connection, CancellationToken.None);
+        var stamper = new SqlEpochStamper();
+        const string stamped = "SELECT CAST(ISNULL((SELECT epoch FROM msdb.mssqlop.epoch WHERE scope = N'blank'), 0) AS int)";
+        const string locked = "SELECT CASE APPLOCK_MODE('public', N'mssqlop:blank', 'Session') WHEN 'Exclusive' THEN 1 ELSE 0 END";
+
+        // A table of the registry is missing: not the business of a topology command.
+        await ExecAsync(connection, "DROP TABLE msdb.mssqlop.owned_setting");
+        await stamper.RunAsync(connection, "blank", 3, "leader", enforce: true, async _ =>
+        {
+            Assert.Equal(3, await ScalarAsync(connection, stamped));
+            Assert.Equal(1, await ScalarAsync(connection, locked));
+        }, CancellationToken.None);
+        Assert.Equal(0, await ScalarAsync(connection, "SELECT ISNULL(OBJECT_ID(N'msdb.mssqlop.owned_setting'), 0)"));
+        Assert.Equal(0, await ScalarAsync(connection, locked));
+
+        await DropSchemaAsync(connection);
+        await stamper.RunAsync(connection, "blank", 4, "leader", enforce: true, async _ =>
+        {
+            Assert.Equal(4, await ScalarAsync(connection, stamped));
+            Assert.Equal(1, await ScalarAsync(connection, locked));
+        }, CancellationToken.None);
+        Assert.NotEqual(0, await ScalarAsync(connection, "SELECT ISNULL(OBJECT_ID(N'msdb.mssqlop.owned_setting'), 0)"));
+        Assert.Equal(0, await ScalarAsync(connection, locked));
+    }
+
+    private static Task DropSchemaAsync(Microsoft.Data.SqlClient.SqlConnection connection) => ExecAsync(connection, """
+        DECLARE @drop nvarchar(max) = (
+            SELECT STRING_AGG(CONCAT(N'DROP TABLE mssqlop.', QUOTENAME(t.name), N';'), N' ')
+            FROM msdb.sys.tables t JOIN msdb.sys.schemas s ON s.schema_id = t.schema_id WHERE s.name = N'mssqlop') + N' DROP SCHEMA mssqlop;';
+        EXEC msdb.sys.sp_executesql @drop;
+        """);
+
+    private static async Task<int> ScalarAsync(Microsoft.Data.SqlClient.SqlConnection connection, string sql)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = sql;
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture);
     }
 
     [Fact]

@@ -52,10 +52,7 @@ public class SqlConfigurationFinalizer(
                 if (ownership is not null && entity.Metadata.Uid is { Length: > 0 } uid)
                 {
                     var owner = new ResourceOwner("SqlConfiguration", ns, entity.Metadata.Name, uid);
-                    foreach (var setting in await ownership.GetOwnedSettingsAsync(connection, owner, ct))
-                        await ownership.ForgetSettingAsync(connection, setting.Setting, owner, ct);
-                    foreach (var flag in await ownership.GetOwnedTraceFlagsAsync(connection, owner, ct))
-                        await ownership.ForgetTraceFlagAsync(connection, flag, owner, ct);
+                    await ownership.ForgetOwnedChangesAsync(connection, owner, ct);
                 }
                 logger.LogInformation("SqlConfiguration {Name}: restored the settings it changed on {Instance}", entity.Metadata.Name, target.Instance);
             }

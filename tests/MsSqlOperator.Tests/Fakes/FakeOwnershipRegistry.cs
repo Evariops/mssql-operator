@@ -57,8 +57,19 @@ public sealed class FakeOwnershipRegistry : FakeBase, ISqlOwnershipRegistry
     public Task RecordOriginalSettingAsync(SqlConnection c, string setting, long originalValue, ResourceOwner owner, CancellationToken ct = default)
         => Reply([c, setting, originalValue, owner], () => Settings.TryAdd((Server(c), setting), new OwnedSetting(setting, originalValue, owner)), ct);
 
-    public Task<List<OwnedSetting>> GetOwnedSettingsAsync(SqlConnection c, ResourceOwner owner, CancellationToken ct = default)
-        => Reply([c, owner], () => Settings.Where(e => e.Key.Server == Server(c) && Same(e.Value.Owner, owner)).Select(e => e.Value).ToList(), ct);
+    public Task<OwnedChanges> GetOwnedChangesAsync(SqlConnection c, ResourceOwner owner, CancellationToken ct = default)
+        => Reply([c, owner], () => new OwnedChanges(
+            Settings.Where(e => e.Key.Server == Server(c) && Same(e.Value.Owner, owner)).Select(e => e.Value).ToList(),
+            TraceFlags.Where(e => e.Key.Server == Server(c) && Same(e.Value, owner)).Select(e => e.Key.Flag).Order().ToList()), ct);
+
+    public Task ForgetOwnedChangesAsync(SqlConnection c, ResourceOwner owner, CancellationToken ct = default)
+        => Reply([c, owner], () =>
+        {
+            foreach (var key in Settings.Where(e => e.Key.Server == Server(c) && Same(e.Value.Owner, owner)).Select(e => e.Key).ToList())
+                Settings.Remove(key);
+            foreach (var key in TraceFlags.Where(e => e.Key.Server == Server(c) && Same(e.Value, owner)).Select(e => e.Key).ToList())
+                TraceFlags.Remove(key);
+        }, ct);
 
     public Task ForgetSettingAsync(SqlConnection c, string setting, ResourceOwner owner, CancellationToken ct = default)
         => Reply([c, setting, owner], () =>
@@ -69,9 +80,6 @@ public sealed class FakeOwnershipRegistry : FakeBase, ISqlOwnershipRegistry
 
     public Task RecordTraceFlagAsync(SqlConnection c, int traceFlag, ResourceOwner owner, CancellationToken ct = default)
         => Reply([c, traceFlag, owner], () => TraceFlags.TryAdd((Server(c), traceFlag), owner), ct);
-
-    public Task<List<int>> GetOwnedTraceFlagsAsync(SqlConnection c, ResourceOwner owner, CancellationToken ct = default)
-        => Reply([c, owner], () => TraceFlags.Where(e => e.Key.Server == Server(c) && Same(e.Value, owner)).Select(e => e.Key.Flag).Order().ToList(), ct);
 
     public Task ForgetTraceFlagAsync(SqlConnection c, int traceFlag, ResourceOwner owner, CancellationToken ct = default)
         => Reply([c, traceFlag, owner], () =>

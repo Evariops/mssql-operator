@@ -660,17 +660,16 @@ public class SqlConfigController(
     {
         if (ownership is null || OwnerOf(config) is not { } owner)
             return;
-        var settings = (await ownership.GetOwnedSettingsAsync(connection, owner, ct)).Select(s => s.Setting)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var flags = (await ownership.GetOwnedTraceFlagsAsync(connection, owner, ct)).ToHashSet();
+        var recorded = await ownership.GetOwnedChangesAsync(connection, owner, ct);
+        var settings = recorded.Settings.Select(s => s.Setting).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var (option, value) in ledger.Originals(instanceKey).Where(o => !settings.Contains(o.Option)).ToList())
             await ownership.RecordOriginalSettingAsync(connection, option, value, owner, ct);
-        foreach (var flag in ledger.TraceFlags(instanceKey).Where(f => !flags.Contains(f)).ToList())
+        foreach (var flag in ledger.TraceFlags(instanceKey).Except(recorded.TraceFlags).ToList())
             await ownership.RecordTraceFlagAsync(connection, flag, owner, ct);
 
-        foreach (var setting in await ownership.GetOwnedSettingsAsync(connection, owner, ct))
+        foreach (var setting in recorded.Settings)
             ledger.RecordOriginal(instanceKey, setting.Setting, (int)setting.OriginalValue);
-        ledger.TraceFlags(instanceKey).UnionWith(flags);
+        ledger.TraceFlags(instanceKey).UnionWith(recorded.TraceFlags);
     }
 
     /// <summary>The records of this server dropped once everything is put back.</summary>
@@ -678,9 +677,6 @@ public class SqlConfigController(
     {
         if (ownership is null || OwnerOf(config) is not { } owner)
             return;
-        foreach (var setting in await ownership.GetOwnedSettingsAsync(connection, owner, ct))
-            await ownership.ForgetSettingAsync(connection, setting.Setting, owner, ct);
-        foreach (var flag in await ownership.GetOwnedTraceFlagsAsync(connection, owner, ct))
-            await ownership.ForgetTraceFlagAsync(connection, flag, owner, ct);
+        await ownership.ForgetOwnedChangesAsync(connection, owner, ct);
     }
 }
