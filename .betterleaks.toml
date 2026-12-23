@@ -10,3 +10,10 @@ targetRules = ["generic-password"]
 regexes = [
   '''^(?:YourStr0ngP@ssw0rd!|An0therStr0ngP@ss!|M@sterK3yP@ssw0rd!|AppUs3rP@ss!|E2e-Str0ngP@ssw0rd!|Str0ng#HA#(?:Sa|Mk|Cert)#2026|test-password)$''',
 ]
+
+[[allowlists]]
+description = "Made-up values given to the fakes, in the tests only"
+targetRules = ["generic-password"]
+condition = "AND"
+paths = ['''^tests/''']
+regexes = ['''^(?:T3stP@ss!|changed by hand|another)$''']
