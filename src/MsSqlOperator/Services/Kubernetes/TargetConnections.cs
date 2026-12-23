@@ -52,19 +52,21 @@ public static class TargetConnections
     /// One connection per server, opened in parallel with <see cref="SqlProfile.DdlFanout"/>
     /// (3 s, no retry, DDL commands and session settings) — a dead replica costs seconds, not the
     /// retries of the regular profile, and does not stop the others: it is returned in <c>Failed</c>.
-    /// The caller disposes the open ones.
+    /// The caller disposes the open ones. <paramref name="exceptHost"/> is left out: the caller
+    /// already works on it. Where nothing comes back later for a server missed here, the
+    /// <paramref name="profile"/> is <see cref="SqlProfile.Ddl"/>, with its retries.
     /// </summary>
     public static async Task<(List<(SqlConnection Connection, string? ReplicaName)> Open, List<(string Server, string Error)> Failed)>
         OpenEveryServerPartialAsync(ResolvedTarget target, ISqlConnectionFactory connectionFactory, IKubernetesClient kubernetesClient,
-            CancellationToken ct)
+            CancellationToken ct, string? exceptHost = null, SqlProfile profile = SqlProfile.DdlFanout)
     {
         var servers = await EveryServerAsync(target, kubernetesClient, ct);
-        var attempts = await Task.WhenAll(servers.Select(async server =>
+        var attempts = await Task.WhenAll(servers.Where(s => !s.Host.Equals(exceptHost, StringComparison.OrdinalIgnoreCase)).Select(async server =>
         {
             SqlConnection? conn = null;
             try
             {
-                conn = await connectionFactory.OpenAsync(server.Host, server.Port, target.SaPassword, SqlProfile.DdlFanout, "master", ct);
+                conn = await connectionFactory.OpenAsync(server.Host, server.Port, target.SaPassword, profile, "master", ct);
                 return (Connection: conn, server.ReplicaName, Error: (string?)null);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -83,12 +85,14 @@ public static class TargetConnections
     /// <paramref name="action"/> on every server of the target, opened in parallel
     /// (<see cref="OpenEveryServerPartialAsync"/>). A server that cannot be reached, or where the
     /// action fails, is returned with its error; the others are done. The connections are disposed.
+    /// The action runs on one server after the other: callers gather what they find in plain
+    /// collections.
     /// </summary>
     public static async Task<List<(string Server, string Error)>> ForEveryServerAsync(ResolvedTarget target,
         ISqlConnectionFactory connectionFactory, IKubernetesClient kubernetesClient,
-        Func<SqlConnection, string?, Task> action, CancellationToken ct)
+        Func<SqlConnection, string?, Task> action, CancellationToken ct, string? exceptHost = null)
     {
-        var (open, failed) = await OpenEveryServerPartialAsync(target, connectionFactory, kubernetesClient, ct);
+        var (open, failed) = await OpenEveryServerPartialAsync(target, connectionFactory, kubernetesClient, ct, exceptHost);
         try
         {
             foreach (var (connection, replicaName) in open)
@@ -109,30 +113,6 @@ public static class TargetConnections
                 await connection.DisposeAsync();
         }
         return failed;
-    }
-
-    /// <summary>One connection per server (<see cref="EveryServerAsync"/>). The caller disposes them.</summary>
-    public static async Task<List<(SqlConnection Connection, string? ReplicaName)>> OpenEveryServerAsync(ResolvedTarget target,
-        ISqlConnectionFactory connectionFactory, IKubernetesClient kubernetesClient, CancellationToken ct)
-    {
-        var results = new List<(SqlConnection, string?)>();
-        try
-        {
-            foreach (var (host, port, replicaName) in await EveryServerAsync(target, kubernetesClient, ct))
-            {
-                var conn = await connectionFactory.OpenAsync(host, port, target.SaPassword, SqlProfile.Ddl, "master", ct);
-                results.Add((conn, replicaName));
-            }
-        }
-        catch
-        {
-            // Failing on replica N must not leak the N-1 connections already opened.
-            foreach (var (conn, _) in results)
-                await conn.DisposeAsync();
-            throw;
-        }
-
-        return results;
     }
 
     /// <summary>The annotations of the target's CR, read fresh — the opt-ins they carry

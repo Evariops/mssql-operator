@@ -16,7 +16,8 @@ public class SqlAgentJobFinalizer(
     ISqlAgentManager sqlAgentManager,
     ITargetResolver targetResolver,
     IEventPublisher eventPublisher,
-    MsSqlOperator.Services.Actuation.ActuationGateway? gateway = null) : IEntityFinalizer<SqlAgentJob>
+    MsSqlOperator.Services.Actuation.ActuationGateway? gateway = null,
+    TargetLimiter? targetLimiter = null) : IEntityFinalizer<SqlAgentJob>
 {
     /// <summary>The way to a disruptive or destructive action.</summary>
     private MsSqlOperator.Services.Actuation.ActuationGateway Gateway => gateway ?? MsSqlOperator.Services.Actuation.ActuationGateway.Default;
@@ -36,32 +37,47 @@ public class SqlAgentJobFinalizer(
         var ns = entity.Metadata.NamespaceProperty;
         var resolvedTargets = await targetResolver.ResolveAsync(entity.Spec.Target, ns, ct);
 
+        var busy = new List<string>();
+
         foreach (var target in resolvedTargets)
         {
             try
             {
+                await using var slot = await targetLimiter.TryForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+                if (slot is null)
+                {
+                    busy.Add($"{target.Kind}/{target.Name}");
+                    continue;
+                }
                 if (target.IsAvailabilityGroup)
                 {
                     // The job lives in the msdb of every replica (it is not replicated). A
                     // replica that cannot be reached (node lost, pod pending) does not hold the
                     // deletion back: its copy is reported, as the unreachable primary was before.
-                    foreach (var (host, port, replica) in await TargetConnections.EveryServerAsync(target, kubernetesClient, ct))
+                    // Opened together: a silent one costs its own retries, not those of the others too.
+                    // The retries stay — nothing comes back later for a replica missed here.
+                    var replicas = await Task.WhenAll((await TargetConnections.EveryServerAsync(target, kubernetesClient, ct))
+                        .Select(server => OpenReplicaAsync(server.Host, server.Port, server.ReplicaName, target, ct)));
+                    try
                     {
-                        Microsoft.Data.SqlClient.SqlConnection conn;
-                        try
+                        foreach (var (replica, conn, error) in replicas)
                         {
-                            conn = await connectionFactory.OpenAsync(host, port, target.SaPassword, SqlProfile.Ddl, "master", ct);
-                        }
-                        catch (Exception ex) when (!ct.IsCancellationRequested)
-                        {
-                            logger.LogWarning(ex, "Replica {Replica} unreachable while deleting SQL Agent job {JobName}", replica, job.Name);
+                            if (conn is not null)
+                            {
+                                await DeleteIfOperatorManagedAsync(entity, conn, job.Name, target, ct);
+                                continue;
+                            }
+
+                            logger.LogWarning("Replica {Replica} unreachable while deleting SQL Agent job {JobName}: {Error}", replica, job.Name, error);
                             await eventPublisher.PublishAsync(entity, "SqlArtifactsOrphaned",
                                 $"Replica {replica} of {target.Kind}/{target.Name} is not reachable; SQL Agent job '{job.Name}' may remain in its msdb", "Warning", ct);
-                            continue;
                         }
-
-                        await using (conn)
-                            await DeleteIfOperatorManagedAsync(entity, conn, job.Name, target, ct);
+                    }
+                    finally
+                    {
+                        foreach (var (_, conn, _) in replicas)
+                            if (conn is not null)
+                                await conn.DisposeAsync();
                     }
                 }
                 else
@@ -83,7 +99,22 @@ public class SqlAgentJobFinalizer(
             }
         }
 
-        return ReconciliationResult<SqlAgentJob>.Success(entity);
+        return busy.Count == 0
+            ? ReconciliationResult<SqlAgentJob>.Success(entity)
+            : ReconciliationResult<SqlAgentJob>.Failure(entity, $"Finalization waits for {string.Join(", ", busy)}, busy with other resources");
+    }
+
+    private async Task<(string? Replica, Microsoft.Data.SqlClient.SqlConnection? Connection, string? Error)> OpenReplicaAsync(
+        string host, int port, string? replica, Entities.Common.ResolvedTarget target, CancellationToken ct)
+    {
+        try
+        {
+            return (replica, await connectionFactory.OpenAsync(host, port, target.SaPassword, SqlProfile.Ddl, "master", ct), null);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            return (replica, null, ex.Message);
+        }
     }
 
     /// <summary>
@@ -96,11 +127,10 @@ public class SqlAgentJobFinalizer(
         SqlAgentJob entity, Microsoft.Data.SqlClient.SqlConnection conn, string jobName,
         Entities.Common.ResolvedTarget target, CancellationToken ct)
     {
-        var description = await sqlAgentManager.GetJobDescriptionAsync(conn, jobName, ct);
-        if (description is null)
+        if (await sqlAgentManager.GetJobAsync(conn, jobName, ct) is not { } existing)
             return true; // nothing there: deleting is a no-op (and DeleteJobAsync is idempotent)
 
-        if (!Controllers.SqlAgentJobController.IsOperatorManaged(description))
+        if (!Controllers.SqlAgentJobController.IsOperatorManaged(existing.Description))
         {
             logger.LogWarning(
                 "SQL Agent job {JobName} on {Kind}/{Target} was not created by the operator (no [mssqlop:…] marker); leaving it in msdb",

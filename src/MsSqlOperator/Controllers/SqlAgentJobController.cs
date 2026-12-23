@@ -22,7 +22,8 @@ public class SqlAgentJobController(
     IEventPublisher eventPublisher,
     OperatorMetrics metrics,
     MsSqlOperator.Services.Actuation.ActuationGateway? gateway = null,
-    Services.ConnectionFactory.TargetLimiter? targetLimiter = null) : IEntityController<SqlAgentJob>
+    Services.ConnectionFactory.TargetLimiter? targetLimiter = null,
+    TargetProgress? progress = null) : IEntityController<SqlAgentJob>
 {
     /// <summary>The way to a disruptive or destructive action.</summary>
     private MsSqlOperator.Services.Actuation.ActuationGateway Gateway => gateway ?? MsSqlOperator.Services.Actuation.ActuationGateway.Default;
@@ -36,6 +37,7 @@ public class SqlAgentJobController(
         var job = entity.Spec.Job;
 
         entity.Status ??= new SqlAgentJobStatus();
+        var observedGeneration = entity.Status.ObservedGeneration;
         entity.Status.ObservedGeneration = entity.Metadata.Generation ?? 0;
 
         if (job == null)
@@ -46,7 +48,7 @@ public class SqlAgentJobController(
             return await SaveAsync(entity, ct);
         }
 
-        var resolvedTargets = await targetResolver.ResolveAsync(entity.Spec.Target, ns, ct);
+        var resolvedTargets = await targetResolver.ResolveWatchedAsync(entity.Spec.Target, ns, ct);
         if (resolvedTargets.Count == 0)
         {
             Finish(entity, "Pending", "False", "NoMatch", "No targets matched the selector", 0, 0);
@@ -58,12 +60,30 @@ public class SqlAgentJobController(
 
         var configured = 0;
         var failed = 0;
+        var deferred = new List<string>();
+        // Where this pass wrote the definition: one event tells it, and a pass that wrote nothing
+        // publishes none.
+        var written = new List<string>();
         foreach (var target in resolvedTargets)
         {
+            var targetKey = $"{target.Kind}/{target.Name}";
+            var fingerprint = TargetProgress.Fingerprint($"{entity.Metadata.Generation}", target.Host, $"{target.Port}", $"{target.ReplicaCount}", target.SaPassword);
+            // This pass came back for a target that failed: not a reason to go again through the others.
+            if (progress?.IsDone(entity.Metadata.Uid, targetKey, fingerprint) == true)
+            {
+                configured++;
+                continue;
+            }
             try
             {
                 // A slot of the target's DDL sessions, shared with the other kinds.
-                await using var slot = await targetLimiter.ForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+                await using var slot = await targetLimiter.TryForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+                if (slot is null)
+                {
+                    deferred.Add(targetKey);
+                    metrics.TargetDeferred("SqlAgentJob");
+                    continue;
+                }
 
                 // A privileged job is not something the author of the CR can grant itself —
                 // allowDangerous is self-declared; the target must opt in as well.
@@ -72,6 +92,9 @@ public class SqlAgentJobController(
                         $"Job '{job.Name}' runs with sysadmin privileges or operating-system commands: the target {target.Kind}/{target.Name} " +
                         $"must carry the annotation {SqlIdentifierRules.AllowPrivilegedRolesAnnotation}=\"true\".");
 
+                // The same on every server of the target.
+                var definition = BuildDefinition(job, target.IsAvailabilityGroup ? target.Name : null);
+                var changed = false;
                 if (target.IsAvailabilityGroup)
                 {
                     // Msdb is not replicated. The job used to exist on the primary of the day
@@ -81,7 +104,7 @@ public class SqlAgentJobController(
                     // The replicas are opened in parallel; one that is down fails the target
                     // (retried) without holding the others behind its timeouts.
                     var replicaFailures = await TargetConnections.ForEveryServerAsync(target, connectionFactory, kubernetesClient,
-                        (conn, _) => ProvisionJobAsync(entity, conn, job, entity.Status?.AppliedJobName, target.Name, ct), ct);
+                        async (conn, _) => changed |= await ProvisionJobAsync(entity, conn, job, definition, ct), ct);
                     foreach (var (replica, error) in replicaFailures)
                         logger.LogWarning("Could not provision job {Job} on replica {Replica}: {Error}", job.Name, replica, error);
 
@@ -92,11 +115,13 @@ public class SqlAgentJobController(
                 else
                 {
                     await using var conn = await connectionFactory.OpenAsync(target.Host, target.Port, target.SaPassword, SqlProfile.Ddl, "master", ct);
-                    await ProvisionJobAsync(entity, conn, job, entity.Status?.AppliedJobName, null, ct);
+                    changed = await ProvisionJobAsync(entity, conn, job, definition, ct);
                 }
 
                 configured++;
-                await eventPublisher.PublishAsync(entity, "JobConfigured", $"Job '{job.Name}' configured on {target.Kind}/{target.Name}", ct: ct);
+                progress?.Converged(entity.Metadata.Uid, targetKey, fingerprint);
+                if (changed)
+                    written.Add(targetKey);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
@@ -104,6 +129,20 @@ public class SqlAgentJobController(
                 logger.LogWarning(ex, "Error provisioning job on {Kind}/{Name}", target.Kind, target.Name);
                 await eventPublisher.PublishAsync(entity, "JobConfigurationFailed", $"{target.Kind}/{target.Name}: {ex.Message}", "Warning", ct);
             }
+        }
+
+        progress?.EndPass(entity.Metadata.Uid, complete: failed == 0 && deferred.Count == 0);
+
+        if (written.Count > 0)
+            await eventPublisher.PublishAsync(entity, "JobConfigured", $"Job '{job.Name}' configured on {string.Join(", ", written)}", ct: ct);
+
+        if (failed == 0 && deferred.Count > 0)
+        {
+            // Neither done nor failed: what the last complete pass said stands until the next one.
+            if (observedGeneration == 0)
+                Finish(entity, "Pending", "False", "TargetBusy", $"Waiting for {string.Join(", ", deferred)}, busy with other resources", configured, resolvedTargets.Count);
+            entity.Status.ObservedGeneration = observedGeneration;
+            return ReconciliationResult<SqlAgentJob>.Success((await SaveAsync(entity, ct)).Entity, TargetLimiterExtensions.BusyRetryDelay);
         }
 
         var phase = failed == 0 ? "Ready" : configured > 0 ? "PartiallyConfigured" : "Failed";
@@ -123,6 +162,7 @@ public class SqlAgentJobController(
     {
         logger.LogInformation("SqlAgentJob {Name} deleted", entity.Metadata.Name);
         metrics.ForgetResource("SqlAgentJob", entity.Metadata.NamespaceProperty, entity.Metadata.Name);
+        progress?.Forget(entity.Metadata.Uid);
         return Task.FromResult(ReconciliationResult<SqlAgentJob>.Success(entity));
     }
 
@@ -152,8 +192,16 @@ public class SqlAgentJobController(
                       + (LastStepFallsThrough(job) ? "|last-step-quits" : "");
         var hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(payload)))[..16];
         var marker = $"[mssqlop:{hash}]";
-        return string.IsNullOrWhiteSpace(job.Description) ? marker : $"{job.Description} {marker}";
+        if (string.IsNullOrWhiteSpace(job.Description))
+            return marker;
+        // msdb cuts a longer description at its end, where the marker is: the job would no longer be
+        // recognized as the operator's.
+        var room = MaxDescriptionLength - marker.Length - 1;
+        return $"{(job.Description.Length > room ? job.Description[..room] : job.Description)} {marker}";
     }
+
+    /// <summary>Length of <c>msdb.dbo.sysjobs.description</c>.</summary>
+    private const int MaxDescriptionLength = 512;
 
     /// <summary>True when an msdb job carries the operator's marker, i.e. the operator created it
     /// Everything else belongs to someone else and is not ours to rewrite or drop.</summary>
@@ -184,9 +232,25 @@ public class SqlAgentJobController(
            $"WHERE ag.name = {SqlQuoting.QuoteNStringLiteral(agName)} AND ars.is_local = 1 AND ars.role_desc = N'PRIMARY') " +
            $"THROW 50000, {SqlQuoting.QuoteNStringLiteral($"Not the primary replica of availability group {agName}: the job does not run here.")}, 1;";
 
-    private async Task ProvisionJobAsync(SqlAgentJob entity, Microsoft.Data.SqlClient.SqlConnection connection, JobDefinitionSpec job, string? appliedJobName,
-        string? primaryGuardAg, CancellationToken ct)
+    /// <summary>The job as msdb takes it, its marker included. The definition of an availability group
+    /// starts with the primary guard.</summary>
+    internal static JobDefinition BuildDefinition(JobDefinitionSpec job, string? primaryGuardAg)
     {
+        JobNotifications? notifications = null;
+        if (job.Notifications != null)
+        {
+            var (notifyLevelEmail, emailOp, notifyLevelEventLog, notifyLevelPage, pageOp) = MapNotifications(job.Notifications);
+            notifications = new JobNotifications(notifyLevelEmail, emailOp, notifyLevelEventLog, notifyLevelPage, pageOp);
+        }
+        return new JobDefinition(job.Name, DescriptionWithHash(job, primaryGuardAg), job.Enabled, job.Category, job.Owner,
+            BuildSteps(job, primaryGuardAg), (job.Schedules ?? []).Select(BuildSchedule).ToList(), notifications);
+    }
+
+    /// <summary>Brings the job of one server to <paramref name="definition"/>. False when it already was.</summary>
+    private async Task<bool> ProvisionJobAsync(SqlAgentJob entity, Microsoft.Data.SqlClient.SqlConnection connection, JobDefinitionSpec job,
+        JobDefinition definition, CancellationToken ct)
+    {
+        var appliedJobName = entity.Status?.AppliedJobName;
         // job.name changed → delete the previously applied msdb job first, so the
         // rename never leaves an orphan running on the old name.
         if (appliedJobName != null && !appliedJobName.Equals(job.Name, StringComparison.OrdinalIgnoreCase))
@@ -200,25 +264,18 @@ public class SqlAgentJobController(
                 $"job.owner '{job.Owner}' is a member of sysadmin: the job's steps would run as sysadmin. " +
                 "Set job.allowDangerous: true (the target must allow privileged grants too), or use a non-privileged owner.");
 
-        var desiredDescription = DescriptionWithHash(job, primaryGuardAg);
-        var existingJobId = await sqlAgentManager.GetJobIdAsync(connection, job.Name, ct);
-
-        if (existingJobId != null)
+        if (await sqlAgentManager.GetJobAsync(connection, job.Name, ct) is { } existing)
         {
-            var currentDescription = await sqlAgentManager.GetJobDescriptionAsync(connection, job.Name, ct);
-            if (string.Equals(currentDescription, desiredDescription, StringComparison.Ordinal))
-            {
-                // Definition unchanged — leave the live job untouched. The marker is
-                // written last, so it promises a complete definition; a job disabled or stripped of
-                // steps by hand since is repaired.
-                if (await sqlAgentManager.GetJobShapeAsync(connection, job.Name, ct) is { } shape
-                    && shape.Enabled == job.Enabled && shape.StepCount == BuildSteps(job, primaryGuardAg).Count)
-                    return;
-            }
+            // Definition unchanged — leave the live job untouched. The marker is
+            // written last, so it promises a complete definition; a job disabled or stripped of
+            // steps by hand since is repaired.
+            if (existing == new AgentJobState(definition.Description, definition.Enabled, definition.Steps.Count))
+                return false;
+
             // A job with this name already exists in msdb. If it carries no operator
             // marker, it belongs to a DBA — adopting it silently overwrites its steps and schedules,
             // and the finalizer would later DROP it. Refuse; adoption must be explicit.
-            else if (!IsOperatorManaged(currentDescription))
+            if (!IsOperatorManaged(existing.Description))
                 throw new JobNameConflictException(
                     $"A SQL Agent job named '{job.Name}' already exists in msdb and was not created by the operator " +
                     "(its description carries no [mssqlop:…] marker). Refusing to overwrite its steps and schedules — " +
@@ -226,16 +283,9 @@ public class SqlAgentJobController(
         }
 
         // One transaction for the whole definition; an error leaves the previous one intact.
-        JobNotifications? notifications = null;
-        if (job.Notifications != null)
-        {
-            var (notifyLevelEmail, emailOp, notifyLevelEventLog, notifyLevelPage, pageOp) = MapNotifications(job.Notifications);
-            notifications = new JobNotifications(notifyLevelEmail, emailOp, notifyLevelEventLog, notifyLevelPage, pageOp);
-        }
-        await sqlAgentManager.ReplaceJobDefinitionAsync(connection, new JobDefinition(
-            job.Name, desiredDescription, job.Enabled, job.Category, job.Owner,
-            BuildSteps(job, primaryGuardAg), (job.Schedules ?? []).Select(BuildSchedule).ToList(), notifications), ct);
+        await sqlAgentManager.ReplaceJobDefinitionAsync(connection, definition, ct);
         // Live run state (last/next run) is no longer persisted to status — served by the APIService.
+        return true;
     }
 
     /// <summary>GoToNextStep — the default — on the last step. SQL Agent then fails the

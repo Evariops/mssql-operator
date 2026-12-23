@@ -35,8 +35,13 @@ public class SqlInstanceController(
     Services.Control.KeyFingerprints? keyFingerprints = null,
     Services.ConnectionFactory.TargetLimiter? targetLimiter = null,
     Services.Maintenance.MaintenanceObserver? maintenanceObserver = null,
-    Services.Maintenance.EvictionVerdictPublisher? evictionVerdicts = null) : IEntityController<SqlInstance>
+    Services.Maintenance.EvictionVerdictPublisher? evictionVerdicts = null,
+    MsSqlOperator.Operator.Runtime.IResourceCache? resourceCache = null,
+    SettledChecks? settledChecks = null,
+    ISqlInstanceProbe? sqlInstanceProbe = null) : IEntityController<SqlInstance>
 {
+    private readonly ISqlInstanceProbe _engine = sqlInstanceProbe ?? new SqlInstanceProbe();
+
     public async Task<ReconciliationResult<SqlInstance>> ReconcileAsync(SqlInstance entity, CancellationToken ct)
     {
         try
@@ -118,7 +123,7 @@ public class SqlInstanceController(
         if (evictionVerdicts is not null)
             await evictionVerdicts.TrackAsync(entity, ct);
         var (sqlConfig, ambiguity) = await SqlConfigurationResolver.ResolveAsync(
-            kubernetesClient, ns, entity.Spec.ConfigurationRef, entity.Metadata.Labels, ct);
+            kubernetesClient, ns, entity.Spec.ConfigurationRef, entity.Metadata.Labels, ct, resourceCache);
         ConditionOps.Set(entity.Status.Conditions ??= [], "StartupConfigurationResolved", ambiguity is null ? "True" : "False",
             ambiguity is null ? "Resolved" : "Ambiguous",
             ambiguity ?? (sqlConfig is null ? "No SqlConfiguration applies" : $"mssql.conf from SqlConfiguration {sqlConfig.Metadata.Name}"));
@@ -167,13 +172,16 @@ public class SqlInstanceController(
         // Build and apply StatefulSet (uses configHash for rolling restart detection)
         var sts = statefulSetBuilder.Build(entity, configHash, machineKeySecretName);
         ChildOwnershipGuard.StampOwner(sts, entity);
-        await OwnedChildren.GuardExistingDataVolumesAsync(kubernetesClient, eventPublisher, logger, entity, sts, replicas: 1, ct);
-        if (await ApplyStatefulSetAsync(sts, entity, ct))
+        var snapshot = new StatefulSetSnapshot(kubernetesClient, ns, name);
+        await OwnedChildren.GuardExistingDataVolumesAsync(kubernetesClient, eventPublisher, logger, entity, sts, replicas: 1, ct,
+            snapshot, resourceCache);
+        var existing = await snapshot.StatefulSetAsync(ct);
+        if (await ApplyStatefulSetAsync(sts, existing, entity, ct))
         {
             // Written first, a ConfigMap pointing masterdatafile/errorlogfile at a volume the
             // refused StatefulSet never mounted was read at the next restart (a crash, or a blank master
             // on a writable root filesystem).
-            await OwnedChildren.ApplyMssqlConfAsync(kubernetesClient, entity, OperatorLabels.Instance, confContent, ct);
+            await OwnedChildren.ApplyMssqlConfAsync(kubernetesClient, entity, OperatorLabels.Instance, confContent, ct, resourceCache);
         }
 
         // Build and apply Service
@@ -182,12 +190,13 @@ public class SqlInstanceController(
 
         var serviceSpec = entity.Spec.Service ?? new ServiceSpec();
         var svc = serviceBuilder.Build(name, ns, labels, serviceSpec, owner);
-        await ApplyServiceAsync(svc, ct);
+        // SSA preserves clusterIP and third-party fields automatically.
+        await kubernetesClient.EnsureAppliedAsync(svc, ct);
 
         // The opt-in PDB of earlier versions (maxUnavailable=0) blocked every drain of the node for
         // good — the pod cannot move off node-local storage — and a node reboot must never wait on the
         // operator. The field is ignored, and a PDB it created is removed.
-        await OwnedChildren.DeletePodDisruptionBudgetAsync(kubernetesClient, logger, entity, ct);
+        await OwnedChildren.DeletePodDisruptionBudgetAsync(kubernetesClient, logger, entity, ct, settledChecks);
 
         // Converge the sa login BEFORE the serving gate. The gate connects with the
         // Secret's password, so after a Secret rotation it can only fail — and it used to return
@@ -198,18 +207,18 @@ public class SqlInstanceController(
             sa == SaConvergence.Converged
                 ? "SQL Server accepts the sa password of the referenced Secret"
                 : "The sa password of the referenced Secret is not yet applied (see events)");
-        await DropLegacySaHashAnnotationAsync(name, ns, ct);
+        await DropLegacySaHashAnnotationAsync(existing, ct);
 
         // The phase must be honest — "Running" only once the pod is Ready AND SQL
         // answers a SELECT 1 through the Service. Until then the instance is Provisioning.
         var endpoint = $"{name}.{ns}.svc.cluster.local:{serviceSpec.Port}";
-        var productVersion = await ProbeEngineBuildAsync(name, ns, saPassword, serviceSpec.Port, ct);
-        if (productVersion is null)
+        var engine = await ReadEngineAsync(name, ns, saPassword, serviceSpec.Port, ct);
+        if (engine.ProductVersion is null)
         {
             // A pod stuck Pending because a hard topology constraint can't be met is
             // reported distinctly (reason SchedulingBlocked) rather than masquerading as a normal
             // "still starting up" wait.
-            var pod = await kubernetesClient.GetAsync<V1Pod>($"{name}-0", ns, ct);
+            var pod = engine.Pod;
             if (SchedulingDiagnostics.UnschedulableReason(pod) is { } unschedulable)
             {
                 await eventPublisher.PublishAsync(entity, "SchedulingBlocked",
@@ -237,18 +246,17 @@ public class SqlInstanceController(
 
         // Apply memory alignment if spec.memory is defined
         if (entity.Spec.Memory != null)
-        {
-            entity = await ApplyMemoryAlignmentAsync(entity, saPassword, ns, name, serviceSpec.Port, ct);
-        }
+            await ApplyMemoryAlignmentAsync(entity, engine.Facts, saPassword, ns, name, ct);
 
         // Full-text visibility. The operator was completely blind to it — which is why pods that
         // took minutes to become usable after a restart were so hard to
         // diagnose: the readiness probe answered SELECT 1 happily while the engine was being crushed by
         // population crawls resumed at startup. Now the state is in the CR.
-        await ReconcileFullTextStatusAsync(entity, saPassword, ns, name, serviceSpec.Port, ct);
+        if (engine.FullText is { } fullText)
+            await ReconcileFullTextStatusAsync(entity, fullText, ct);
 
         // Backup Service Master Key
-        await BackupSmkAsync(entity, saPassword, ns, name, ct);
+        await BackupSmkAsync(entity, engine, saPassword, ns, name, ct);
 
         // CiliumNetworkPolicy. Before the final status write — the condition used to be set
         // after it, so it was never persisted.
@@ -262,7 +270,7 @@ public class SqlInstanceController(
             try
             {
                 // Server-side apply — no GET+PUT that wrote back what others had set.
-                await kubernetesClient.ApplyAsync(netpol, ct);
+                await kubernetesClient.EnsureAppliedAsync(netpol, ct);
                 ConditionOps.Set(entity.Status!.Conditions ??= [], "NetworkPolicyApplied", "True",
                     "Applied", $"CiliumNetworkPolicy {netpol.Metadata.Name} applied");
             }
@@ -278,12 +286,12 @@ public class SqlInstanceController(
         }
 
         // Update status after all side effects have completed
-        entity = await UpdateStatus(entity, Phases.Running, "InstanceRunning", "SQL Server instance is running", ct, endpoint, productVersion);
+        entity = await UpdateStatus(entity, Phases.Running, "InstanceRunning", "SQL Server instance is running", ct, endpoint, engine.ProductVersion);
 
         // Success events only on a real phase transition, not every reconcile.
         if (previousPhase != "Running")
             await eventPublisher.PublishAsync(entity, "InstanceProvisioned", $"SQL Server instance {name} is running", ct: ct);
-        logger.LogInformation("SqlInstance {Name} reconciled successfully", name);
+        logger.LogDebug("SqlInstance {Name} reconciled successfully", name);
         // Periodic requeue so instance drift (pod loss, config drift) is re-detected in steady state
         return ReconciliationResult<SqlInstance>.Success(entity, TimeSpan.FromSeconds(60));
     }
@@ -292,6 +300,8 @@ public class SqlInstanceController(
     {
         logger.LogInformation("SqlInstance {Name} deleted", entity.Metadata.Name);
         metrics.ForgetResource("SqlInstance", entity.Metadata.NamespaceProperty, entity.Metadata.Name);
+        if (entity.Metadata.Uid is { } uid)
+            settledChecks?.Forget(uid);
         // The target's DDL slots go with it.
         targetLimiter?.ForgetTarget(TargetKinds.Instance, entity.Metadata.NamespaceProperty, entity.Metadata.Name);
         return Task.FromResult(ReconciliationResult<SqlInstance>.Success(entity));
@@ -302,13 +312,17 @@ public class SqlInstanceController(
     /// away from the password. Convergence now compares with the retained applied-password Secret.</summary>
     private const string LegacySaPasswordHashAnnotation = "mssql-operator.evariops.com/sa-password-hash";
 
-    private async Task DropLegacySaHashAnnotationAsync(string name, string ns, CancellationToken ct)
+    private async Task DropLegacySaHashAnnotationAsync(V1StatefulSet? existing, CancellationToken ct)
     {
-        var sts = await kubernetesClient.GetAsync<V1StatefulSet>(name, ns, ct);
-        if (sts?.Metadata.Annotations?.ContainsKey(LegacySaPasswordHashAnnotation) != true)
+        if (existing?.Metadata.Annotations?.ContainsKey(LegacySaPasswordHashAnnotation) != true)
             return;
+        var name = existing.Metadata.Name;
         try
         {
+            // The pass has applied it since it was read, or replaced it: patch what is there now.
+            var sts = await kubernetesClient.GetAsync<V1StatefulSet>(name, existing.Metadata.NamespaceProperty, ct);
+            if (sts?.Metadata.Annotations?.ContainsKey(LegacySaPasswordHashAnnotation) != true)
+                return;
             await kubernetesClient.PatchAsync(sts,
                 [JsonPatch.Remove("/metadata/annotations/" + JsonPatch.Escape(LegacySaPasswordHashAnnotation))], ct);
         }
@@ -318,12 +332,12 @@ public class SqlInstanceController(
         }
     }
 
-    /// <summary>Applies the StatefulSet; false when the change is held back (engine upgrade awaiting
-    /// approval keeps the running image; a restart over the fleet budget waits).</summary>
-    private async Task<bool> ApplyStatefulSetAsync(V1StatefulSet sts, SqlInstance owner, CancellationToken ct)
+    /// <summary>Applies the StatefulSet over <paramref name="existing"/>, the live one read by this
+    /// pass; false when the change is held back (engine upgrade awaiting approval keeps the running
+    /// image; a restart over the fleet budget waits).</summary>
+    private async Task<bool> ApplyStatefulSetAsync(V1StatefulSet sts, V1StatefulSet? existing, SqlInstance owner, CancellationToken ct)
     {
         var ns = sts.Metadata.NamespaceProperty;
-        var existing = await kubernetesClient.GetAsync<V1StatefulSet>(sts.Metadata.Name, ns, ct);
         // A template change restarts the pod, which would load the wrong machine key.
         if (existing is not null && Services.Control.KeyFingerprints.BlocksRestarts(owner.Status?.Conditions))
         {
@@ -348,27 +362,30 @@ public class SqlInstanceController(
         // place (requires allowVolumeExpansion on the StorageClass), then recreate the
         // StatefulSet around the live pods (volumeClaimTemplates are immutable). Shrinking is
         // rejected at admission.
+        var recreated = existing is null;
         if (existing != null && await StatefulSetRecreation.ExpandVolumeClaimsAsync(kubernetesClient, logger, existing, sts, ct))
-            await StatefulSetRecreation.OrphanDeleteAsync(kubernetesClient, sts.Metadata.Name, ns, "the storage expansion", ct);
+        {
+            await StatefulSetRecreation.OrphanDeleteAsync(kubernetesClient, sts.Metadata.Name, ns, "the storage expansion", ct, Clock);
+            recreated = true;
+        }
         // The selector is immutable too. A StatefulSet built with the former selector
         // (version and edition included) is recreated once around its pods, which it adopts.
         else if (existing != null && StatefulSetRecreation.SelectorChanged(existing, sts))
         {
-            await StatefulSetRecreation.OrphanDeleteAsync(kubernetesClient, sts.Metadata.Name, ns, "the selector migration", ct);
+            await StatefulSetRecreation.OrphanDeleteAsync(kubernetesClient, sts.Metadata.Name, ns, "the selector migration", ct, Clock);
+            recreated = true;
             await eventPublisher.PublishAsync(owner, "StatefulSetRecreated",
                 "The StatefulSet was recreated around its pods to carry the identity-only selector; the pods kept running.", ct: ct);
         }
 
         // Server-side apply — no 422 loop on immutable fields, no clobbering of
-        // fields owned by other actors (webhooks, sidecar injectors).
-        await kubernetesClient.ApplyAsync(sts, ct);
+        // fields owned by other actors (webhooks, sidecar injectors). Where there is none to compare
+        // with, nothing may decide that the write is not needed.
+        if (recreated)
+            await kubernetesClient.ApplyAsync(sts, ct);
+        else
+            await kubernetesClient.EnsureAppliedAsync(sts, ct);
         return true;
-    }
-
-    private async Task ApplyServiceAsync(V1Service svc, CancellationToken ct)
-    {
-        // SSA preserves clusterIP and third-party fields automatically.
-        await kubernetesClient.ApplyAsync(svc, ct);
     }
 
     /// <summary>Null only when the Secret or its key is absent. An API error used to read as
@@ -376,30 +393,46 @@ public class SqlInstanceController(
     private Task<string?> ResolveSaPasswordAsync(SqlInstance entity, string ns, CancellationToken ct)
         => SecretValues.TryGetAsync(kubernetesClient, entity.Spec.SaPasswordSecretRef, ns, ct);
 
-    /// <summary>Pod Ready (real Ready condition) + the engine answering through the Service.
-    /// Returns SERVERPROPERTY('ProductVersion') — the build that is actually serving — or null when
-    /// the instance is not serving. It costs the same round-trip the old SELECT 1 did, and it is the
-    /// only way to tell a CU upgrade that has landed from one the pod has not picked up yet.</summary>
-    private async Task<string?> ProbeEngineBuildAsync(string name, string ns, string saPassword, int port, CancellationToken ct)
+    /// <summary>What a pass learns of the engine. <see cref="ProductVersion"/> is null when it is not
+    /// serving; the rest is null when it could not be read, and is then left as it was.</summary>
+    private sealed record EngineReading(V1Pod? Pod, string? ProductVersion = null, SqlInstanceFacts? Facts = null,
+        FullTextStatusInfo? FullText = null);
+
+    /// <summary>
+    /// Pod Ready (real Ready condition) + the engine answering through the Service.
+    /// SERVERPROPERTY('ProductVersion') is the build that is actually serving: it costs the same
+    /// round-trip the old SELECT 1 did, and it is the only way to tell a CU upgrade that has landed
+    /// from one the pod has not picked up yet. What the rest of the pass compares with the spec is read
+    /// on the same connection: a stable pass opens no other.
+    /// </summary>
+    private async Task<EngineReading> ReadEngineAsync(string name, string ns, string saPassword, int port, CancellationToken ct)
     {
-        var pod = await kubernetesClient.GetAsync<k8s.Models.V1Pod>($"{name}-0", ns, ct);
+        var pod = await kubernetesClient.GetAsync<V1Pod>($"{name}-0", ns, ct);
         var podReady = pod?.Status?.Conditions?.Any(c => c.Type == "Ready" && c.Status == "True") == true;
         if (!podReady)
-            return null;
+            return new EngineReading(pod);
 
+        string? version = null;
+        SqlInstanceFacts? facts = null;
         try
         {
             // The probe profile (3s, no retry) — the full profile (30s × 4 retries) held
             // a reconcile worker for ~2 minutes per unreachable instance, and this gate runs on every
             // single pass.
             await using var conn = await connectionFactory.CreateProbeConnectionAsync(
-                $"{name}.{ns}.svc.cluster.local", port, saPassword, "master", ct);
-            return await SqlProbes.GetProductVersionAsync(conn, ct);
+                SqlEndpoints.ServiceFqdn(name, ns), port, saPassword, "master", ct);
+            version = await _engine.GetProductVersionAsync(conn, ct);
+            if (version is null)
+                return new EngineReading(pod);
+            facts = await _engine.ReadFactsAsync(conn, ct);
+            return new EngineReading(pod, version, facts, await fullTextManager.GetStatusAsync(conn, ct));
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            logger.LogDebug(ex, "SqlInstance {Name} pod is Ready but SQL is not serving yet", name);
-            return null;
+            // The version alone says whether the instance serves.
+            logger.LogDebug(ex, "SqlInstance {Name}: {What}", name,
+                version is null ? "the pod is Ready but SQL is not serving yet" : "its state could not be read in full");
+            return new EngineReading(pod, version, facts);
         }
     }
 
@@ -528,7 +561,7 @@ public class SqlInstanceController(
         return await kubernetesClient.UpdateStatusAsync(entity, ct);
     }
 
-    private async Task<SqlInstance> ApplyMemoryAlignmentAsync(SqlInstance entity, string saPassword, string ns, string name, int port, CancellationToken ct)
+    private async Task ApplyMemoryAlignmentAsync(SqlInstance entity, SqlInstanceFacts? facts, string saPassword, string ns, string name, CancellationToken ct)
     {
         var memSpec = entity.Spec.Memory!;
         var totalMb = MemoryCalculator.ParseToMb(memSpec.Total);
@@ -537,30 +570,34 @@ public class SqlInstanceController(
         var sqlMaxMb = MemoryCalculator.CalculateSqlMaxMemoryMb(memSpec, entity.Spec.RuntimeClassName);
         var sqlMinMb = MemoryCalculator.CalculateSqlMinMemoryMb(memSpec);
 
+        // Without minMemory there is no floor to align. SQL Server runs a floor below 16 MB at 16: the
+        // value in use is what it can be, not what was asked.
+        bool Aligned(int max, int min) => max == sqlMaxMb && (sqlMinMb == 0 || min == Math.Max(sqlMinMb, 16));
+
         try
         {
-            var host = $"{name}-0.{name}.{ns}.svc.cluster.local";
-            await using var conn = await connectionFactory.CreateConnectionAsync(host, 1433, saPassword, "master", ct);
-
-            var currentConfig = await sqlServerManager.GetCurrentConfigAsync(conn, ct);
-            var currentMax = currentConfig.GetValueOrDefault("max server memory (MB)", 0);
-            var currentMin = currentConfig.GetValueOrDefault("min server memory (MB)", 0);
-            var aligned = currentMax == sqlMaxMb && currentMin == sqlMinMb;
-
-            if (!aligned)
+            if (facts is null || !Aligned(facts.MaxServerMemoryMb, facts.MinServerMemoryMb))
             {
-                var values = new Dictionary<string, int>();
-                if (currentMax != sqlMaxMb)
-                    values["max server memory (MB)"] = sqlMaxMb;
-                if (currentMin != sqlMinMb && sqlMinMb > 0)
-                    values["min server memory (MB)"] = sqlMinMb;
-                await sqlServerManager.ApplyConfigurationAsync(conn, values, ct);
-                logger.LogInformation("Applied max server memory = {MaxMb} MB, min = {MinMb} MB on {Name} (pod limit: {TotalMb} MB, reserve: {ReserveMb} MB)",
-                    sqlMaxMb, sqlMinMb, name, totalMb, reserveMb);
+                var host = $"{name}-0.{name}.{ns}.svc.cluster.local";
+                await using var conn = await connectionFactory.OpenAsync(host, SqlEndpoints.ContainerPort, saPassword, SqlProfile.Ddl, "master", ct);
 
-                await eventPublisher.PublishAsync(entity, "MemoryConfigured",
-                    $"max server memory set to {sqlMaxMb} MB (pod limit: {totalMb} MB, system reserve: {reserveMb} MB)", ct: ct);
-                aligned = true;
+                var currentConfig = await sqlServerManager.GetConfigAsync(conn, SpConfigure.MemoryOptions, ct);
+                var currentMax = currentConfig.GetValueOrDefault("max server memory (MB)").InUse;
+                var currentMin = currentConfig.GetValueOrDefault("min server memory (MB)").InUse;
+                if (!Aligned(currentMax, currentMin))
+                {
+                    var values = new Dictionary<string, int>();
+                    if (currentMax != sqlMaxMb)
+                        values["max server memory (MB)"] = sqlMaxMb;
+                    if (currentMin != sqlMinMb && sqlMinMb > 0)
+                        values["min server memory (MB)"] = sqlMinMb;
+                    await sqlServerManager.ApplyConfigurationAsync(conn, values, ct);
+                    logger.LogInformation("Applied max server memory = {MaxMb} MB, min = {MinMb} MB on {Name} (pod limit: {TotalMb} MB, reserve: {ReserveMb} MB)",
+                        sqlMaxMb, sqlMinMb, name, totalMb, reserveMb);
+
+                    await eventPublisher.PublishAsync(entity, "MemoryConfigured",
+                        $"max server memory set to {sqlMaxMb} MB (pod limit: {totalMb} MB, system reserve: {reserveMb} MB)", ct: ct);
+                }
             }
 
             entity.Status!.Memory = new MemoryStatus
@@ -569,7 +606,7 @@ public class SqlInstanceController(
                 SqlMaxMemoryMb = sqlMaxMb,
                 SqlMinMemoryMb = sqlMinMb,
                 SystemReserveMb = reserveMb,
-                Aligned = aligned
+                Aligned = true
             };
             // Dedicated condition — alignment problems stay visible without
             // degrading the phase while the instance is serving.
@@ -604,15 +641,17 @@ public class SqlInstanceController(
             await eventPublisher.PublishAsync(entity, "MemoryDriftDetected",
                 $"max server memory should be {sqlMaxMb} MB but alignment failed: {ex.Message}", "Warning", ct);
         }
-
-        entity = await kubernetesClient.UpdateStatusAsync(entity, ct);
-        return entity;
     }
 
-    private async Task BackupSmkAsync(SqlInstance entity, string saPassword, string ns, string name, CancellationToken ct)
+    private async Task BackupSmkAsync(SqlInstance entity, EngineReading engine, string saPassword, string ns, string name, CancellationToken ct)
     {
         var smkSecretName = $"{name}-smk-backup";
         entity.Status ??= new SqlInstanceStatus();
+        var subject = entity.Metadata.Uid ?? $"{ns}/{name}";
+        var podUid = engine.Pod?.Metadata.Uid;
+        // Same pod, same key: the backup checked a moment ago is still the right one.
+        if (SmkBackups.IsSettled(settledChecks, subject, podUid, engine.Facts?.SmkModifiedAt))
+            return;
         try
         {
             // Resolve or generate SMK backup password
@@ -620,12 +659,14 @@ public class SqlInstanceController(
             if (smkPassword == null) return;
 
             var host = $"{name}-0.{name}.{ns}.svc.cluster.local";
-            await using var conn = await connectionFactory.CreateConnectionAsync(host, SqlEndpoints.ContainerPort, saPassword, "master", ct);
+            await using var conn = await connectionFactory.OpenAsync(host, SqlEndpoints.ContainerPort, saPassword, SqlProfile.LongRunning, "master", ct);
 
             // A key that changed since the latest backup gets a new version; the
             // earlier ones stay, in case the change was the accident.
             var result = await SmkBackups.EnsureAsync(conn, smkSecretName, ns, entity, smkPassword, smkManager, kubernetesClient,
-                TimeProvider.System, logger, ct, await SmkBackups.PodMountsKeyVolumeAsync(kubernetesClient, $"{name}-0", ns, ct));
+                Clock, logger, () => SmkBackups.PodMountsKeyVolumeAsync(kubernetesClient, $"{name}-0", ns, ct), ct);
+            // The date read before the backup: a key changed in between is not settled.
+            SmkBackups.Settle(settledChecks, subject, podUid, engine.Facts?.SmkModifiedAt);
             if (result.Replaced)
                 await eventPublisher.PublishAsync(entity, "SmkBackupStale",
                     $"The service master key changed after the latest backup was taken: added version {result.Key} to secret " +
@@ -650,80 +691,66 @@ public class SqlInstanceController(
     /// minutes because it resumed an interrupted FULL population looked, to Kubernetes and to the
     /// operator, exactly like an instance that was simply slow.
     /// </summary>
-    private async Task ReconcileFullTextStatusAsync(
-        SqlInstance entity, string saPassword, string ns, string name, int port, CancellationToken ct)
+    private async Task ReconcileFullTextStatusAsync(SqlInstance entity, FullTextStatusInfo status, CancellationToken ct)
     {
-        try
+        entity.Status ??= new SqlInstanceStatus();
+        entity.Status.FullText = new FullTextStatus
         {
-            await using var conn = await connectionFactory.CreateProbeConnectionAsync(
-                SqlEndpoints.ServiceFqdn(name, ns), port, saPassword, "master", ct);
-            var status = await fullTextManager.GetStatusAsync(conn, ct);
+            Installed = status.Installed,
+            UpgradeOption = status.Installed ? status.UpgradeOption : null,
+            ActivePopulations = status.ActivePopulations.Count,
+        };
 
-            entity.Status ??= new SqlInstanceStatus();
-            entity.Status.FullText = new FullTextStatus
-            {
-                Installed = status.Installed,
-                UpgradeOption = status.Installed ? status.UpgradeOption : null,
-                ActivePopulations = status.ActivePopulations.Count,
-            };
-
-            if (!status.Installed)
-            {
-                ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextPopulationActive", "False",
-                    "FullTextNotInstalled", "Full-Text Search is not installed on this instance");
-                return;
-            }
-
-            if (status.HasActivePopulations)
-            {
-                var first = status.ActivePopulations[0];
-                var message =
-                    $"{status.ActivePopulations.Count} full-text population(s) running (e.g. {first.PopulationType} on " +
-                    $"database {first.DatabaseName}, status {first.Status}). The instance is usable but under crawl load; " +
-                    "avoid restarting it now — an interrupted population is resumed at the next startup, on a cold cache.";
-                ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextPopulationActive", "True",
-                    "PopulationRunning", message);
-                await eventPublisher.PublishAsync(entity, "FullTextPopulationActive", message, ct: ct);
-            }
-            else
-            {
-                ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextPopulationActive", "False",
-                    "NoPopulationRunning", "No full-text population is running");
-            }
-
-            // Rebuild/Reset repopulate EVERY catalogue on the first boot after an engine
-            // upgrade — the full-text storm, scheduled for the worst possible moment.
-            // on SQL Server 2022+ the option is removed altogether (NotApplicable) — there is nothing
-            // to configure, and the pre-2022 advice (Import = 2) no longer exists there.
-            if (status.UpgradeOption.Equals("Import", StringComparison.OrdinalIgnoreCase))
-            {
-                ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextUpgradeOptionSafe", "True",
-                    "Import", "Full-text indexes will be imported (not rebuilt) on the next engine upgrade");
-            }
-            else if (status.UpgradeOption.Equals("NotApplicable", StringComparison.OrdinalIgnoreCase))
-            {
-                ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextUpgradeOptionSafe", "True",
-                    "NotApplicable", "SQL Server 2022+ removed sp_fulltext_service 'upgrade_option'; there is nothing to configure");
-            }
-            else if (!status.UpgradeOption.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
-            {
-                var message =
-                    $"sp_fulltext_service 'upgrade_option' is {status.UpgradeOption}: the next SQL Server upgrade will " +
-                    "repopulate every full-text catalogue on first boot (hours of crawl on a cold cache). Set it to Import " +
-                    "before any CU campaign: EXEC sp_fulltext_service 'upgrade_option', 2.";
-                ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextUpgradeOptionSafe", "False",
-                    "RepopulateOnUpgrade", message);
-                await eventPublisher.PublishAsync(entity, "FullTextUpgradeOptionUnsafe", message, "Warning", ct);
-            }
+        if (!status.Installed)
+        {
+            ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextPopulationActive", "False",
+                "FullTextNotInstalled", "Full-Text Search is not installed on this instance");
+            return;
         }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
+
+        if (status.HasActivePopulations)
         {
-            logger.LogDebug(ex, "Could not read the full-text state of {Name}", name);
+            var first = status.ActivePopulations[0];
+            var message =
+                $"{status.ActivePopulations.Count} full-text population(s) running (e.g. {first.PopulationType} on " +
+                $"database {first.DatabaseName}, status {first.Status}). The instance is usable but under crawl load; " +
+                "avoid restarting it now — an interrupted population is resumed at the next startup, on a cold cache.";
+            ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextPopulationActive", "True",
+                "PopulationRunning", message);
+            await eventPublisher.PublishAsync(entity, "FullTextPopulationActive", message, ct: ct);
+        }
+        else
+        {
+            ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextPopulationActive", "False",
+                "NoPopulationRunning", "No full-text population is running");
+        }
+
+        // Rebuild/Reset repopulate EVERY catalogue on the first boot after an engine
+        // upgrade — the full-text storm, scheduled for the worst possible moment.
+        // on SQL Server 2022+ the option is removed altogether (NotApplicable) — there is nothing
+        // to configure, and the pre-2022 advice (Import = 2) no longer exists there.
+        if (status.UpgradeOption.Equals("Import", StringComparison.OrdinalIgnoreCase))
+        {
+            ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextUpgradeOptionSafe", "True",
+                "Import", "Full-text indexes will be imported (not rebuilt) on the next engine upgrade");
+        }
+        else if (status.UpgradeOption.Equals("NotApplicable", StringComparison.OrdinalIgnoreCase))
+        {
+            ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextUpgradeOptionSafe", "True",
+                "NotApplicable", "SQL Server 2022+ removed sp_fulltext_service 'upgrade_option'; there is nothing to configure");
+        }
+        else if (!status.UpgradeOption.Equals("Unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            var message =
+                $"sp_fulltext_service 'upgrade_option' is {status.UpgradeOption}: the next SQL Server upgrade will " +
+                "repopulate every full-text catalogue on first boot (hours of crawl on a cold cache). Set it to Import " +
+                "before any CU campaign: EXEC sp_fulltext_service 'upgrade_option', 2.";
+            ConditionOps.Set(entity.Status.Conditions ??= [], "FullTextUpgradeOptionSafe", "False",
+                "RepopulateOnUpgrade", message);
+            await eventPublisher.PublishAsync(entity, "FullTextUpgradeOptionUnsafe", message, "Warning", ct);
         }
     }
 
     private Task<string?> ResolveSmkPasswordAsync(SqlInstance entity, string ns, CancellationToken ct)
         => KeyMaterialSecrets.GetOrCreateSmkBackupPasswordAsync(kubernetesClient, entity, entity.Spec.SmkBackupPasswordSecretRef, ns, logger, ct);
-
-
 }

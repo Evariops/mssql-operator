@@ -1,6 +1,7 @@
 using k8s;
 using k8s.Models;
 using MsSqlOperator.Operator;
+using MsSqlOperator.Operator.Runtime;
 
 namespace MsSqlOperator.Services.Kubernetes;
 
@@ -87,6 +88,14 @@ public static class ChildOwnershipGuard
         => existing.Metadata.Labels is { } labels
            && labels.TryGetValue(OperatorLabels.OwnerKind, out var kind) && kind == owner.Kind
            && labels.TryGetValue(OperatorLabels.OwnerUid, out var uid) && uid == owner.Metadata.Uid;
+
+    /// <summary>True when the watch shows this child with this exact owner's stamp: the checks above
+    /// would pass, and it need not be read. False for anything else — a child without our labels is not
+    /// watched at all, and it may be someone else's: read it.</summary>
+    public static bool IsKnownStampedBy(IResourceCache? cache, string kind, string ns, string name, IKubernetesObject<V1ObjectMeta> owner)
+        => cache is not null && cache.TryGetChild(kind, ns, name, out var child) && child is not null
+           && child.Labels.TryGetValue(OperatorLabels.OwnerKind, out var ownerKind) && ownerKind == owner.Kind
+           && child.Labels.TryGetValue(OperatorLabels.OwnerUid, out var uid) && uid == owner.Metadata.Uid;
 
     /// <summary>True when the child was last owned by a CR of the same kind but a different UID —
     /// i.e. a deliberately retained child (PVC, key Secret) left behind by a previous CR of the same

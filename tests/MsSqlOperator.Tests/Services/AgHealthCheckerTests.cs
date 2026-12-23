@@ -62,6 +62,133 @@ public class AgHealthCheckerTests
     }
 
     [Fact]
+    public async Task ReplicaThatHonoursTheDeadline_IsUnreachable_ThePassDoesNotFail()
+    {
+        // With a pass shorter than a connection plus a command, the cancellation of one probe went
+        // through and failed the whole health check: no detection, no failover.
+        _connFactory.ConnectionForHost = host => host.StartsWith("ha-0.", StringComparison.Ordinal)
+            ? throw new OperationCanceledException("the deadline of the pass")
+            : new SqlConnection($"Server={host},1433");
+        _agManager.RoleResolver = _ => "SECONDARY";
+
+        var report = await Checker().CheckHealthAsync(Ag(), "pw", TestContext.Current.CancellationToken);
+
+        Assert.Equal(["ha-1"], report.ReachableReplicas);
+    }
+
+    [Fact]
+    public async Task CancelledPass_DoesNotReportAnything()
+    {
+        using var cts = new CancellationTokenSource();
+        var gate = _connFactory.Hold(nameof(FakeSqlConnectionFactory.OpenAsync));
+        var check = Checker().CheckHealthAsync(Ag(), "pw", cts.Token);
+        await gate.WaitForAsync(2);
+
+        await cts.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => check);
+    }
+
+    // ── A secondary that stays silent ─────────────────────────
+
+    /// <summary>ha-0 is the primary; ha-2 never answers until told otherwise.</summary>
+    private (AgHealthChecker Checker, SqlAvailabilityGroup Ag, FakeTimeProvider Clock) OneSilentReplica(string silent = "ha-2")
+    {
+        var clock = new FakeTimeProvider { SkipDelays = true };
+        _connFactory.ProbeHangs = host => host.StartsWith(silent + ".", StringComparison.Ordinal);
+        _agManager.RoleResolver = c => IsReplica(c, 0) ? "PRIMARY" : "SECONDARY";
+        _agManager.ReplicaStatesResolver = _ => [Replica("ha-0", "PRIMARY"), Replica("ha-1", "SECONDARY")];
+        var ag = Ag(3);
+        ag.Spec.Failover = new AgFailoverSpec { HealthCheckTimeoutSeconds = 5 };
+        ag.Status = new SqlAvailabilityGroupStatus { PrimaryReplica = "ha-0" };
+        return (new AgHealthChecker(_connFactory, _agManager, NullLogger<AgHealthChecker>.Instance, clock), ag, clock);
+    }
+
+    /// <summary>Two passes that waited for <paramref name="silent"/> in vain.</summary>
+    private async Task SilentTwiceAsync(AgHealthChecker checker, SqlAvailabilityGroup ag, string silent = "ha-2")
+    {
+        var connection = _connFactory.ConnectionForHost;
+        _connFactory.ProbeHangs = _ => false;
+        _connFactory.ConnectionForHost = host => host.StartsWith(silent + ".", StringComparison.Ordinal)
+            ? throw new InvalidOperationException("unreachable") : connection(host);
+        for (var pass = 0; pass < 2; pass++)
+            Assert.DoesNotContain(silent, (await checker.CheckHealthAsync(ag, "pw")).ReachableReplicas);
+        _connFactory.ConnectionForHost = connection;
+        _connFactory.ProbeHangs = host => host.StartsWith(silent + ".", StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SilentSecondary_IsNoLongerWaitedFor_AndIsBackAsSoonAsItAnswers()
+    {
+        // A dead secondary made every pass last the 3 s of its connection, on one of the workers of the kind.
+        var (checker, ag, clock) = OneSilentReplica();
+        await SilentTwiceAsync(checker, ag);
+
+        var before = clock.GetUtcNow();
+        var report = await checker.CheckHealthAsync(ag, "pw").WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(AgHealthChecker.SilentReplicaMargin, clock.GetUtcNow() - before);
+        Assert.Equal("ha-0", report.PrimaryReplica);
+        Assert.Equal(["ha-0", "ha-1"], report.ReachableReplicas);
+        Assert.Contains("Replica ha-2 is unreachable", report.Warnings);
+
+        // Still probed on the side, one probe at a time.
+        var opened = _connFactory.Calls.Count(c => c.Host.StartsWith("ha-2.", StringComparison.Ordinal));
+        await checker.CheckHealthAsync(ag, "pw").WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(opened, _connFactory.Calls.Count(c => c.Host.StartsWith("ha-2.", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task SilentSecondary_ThatAnswers_IsInTheReportOfTheSamePass()
+    {
+        var (checker, ag, _) = OneSilentReplica();
+        await SilentTwiceAsync(checker, ag);
+        _connFactory.ProbeHangs = _ => false;
+
+        var report = await checker.CheckHealthAsync(ag, "pw");
+
+        Assert.Equal(["ha-0", "ha-1", "ha-2"], report.ReachableReplicas);
+    }
+
+    [Theory]
+    [InlineData("lastKnownPrimary")]
+    [InlineData("fencing")]
+    [InlineData("previousPrimary")]
+    [InlineData("noPrimary")]
+    public async Task ReplicaWhoseAnswerDecides_IsAlwaysWaitedFor(string why)
+    {
+        var (checker, ag, clock) = OneSilentReplica();
+        switch (why)
+        {
+            case "lastKnownPrimary": ag.Status!.PrimaryReplica = "ha-2"; break;
+            case "fencing": ag.Status!.Fencing = new AgFencingStatus { Pod = "ha-2" }; break;
+            // It comes back as PRIMARY from its own metadata.
+            case "previousPrimary":
+                ag.Status!.LastFailover = new AgLastFailoverStatus { From = "ha-2", To = "ha-0", Timestamp = clock.GetUtcNow().UtcDateTime.AddMinutes(-9) };
+                break;
+            // No failover may be decided while a replica might still answer.
+            case "noPrimary": _agManager.RoleResolver = _ => "SECONDARY"; break;
+        }
+        await SilentTwiceAsync(checker, ag);
+
+        var check = checker.CheckHealthAsync(ag, "pw");
+
+        Assert.NotSame(check, await Task.WhenAny(check, Task.Delay(300, TestContext.Current.CancellationToken)));
+    }
+
+    [Fact]
+    public async Task PreviousPrimary_SilentForLong_IsASecondaryLikeAnother()
+    {
+        var (checker, ag, clock) = OneSilentReplica();
+        ag.Status!.LastFailover = new AgLastFailoverStatus { From = "ha-2", To = "ha-0", Timestamp = clock.GetUtcNow().UtcDateTime.AddMinutes(-11) };
+        await SilentTwiceAsync(checker, ag);
+
+        var report = await checker.CheckHealthAsync(ag, "pw").WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal("ha-0", report.PrimaryReplica);
+    }
+
+    [Fact]
     public async Task ExactlyOnePrimary_AllConnected_IsHealthy()
     {
         _agManager.RoleResolver = c => IsReplica(c, 0) ? "PRIMARY" : "SECONDARY";

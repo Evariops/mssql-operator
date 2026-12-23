@@ -93,7 +93,7 @@ NAME                       RESOURCE                      ACTION     RISK        
 orders.failover.241a8913   SqlAvailabilityGroup/orders   Failover   Disruptive   Withheld   false      Failover:orders-1:15:241a8913
 ```
 
-`operatorplans` lists the latest decisions for each resource: executed, withheld, or waiting for approval. The list is kept in the leader's memory, not in etcd, and is emptied by a restart. Each decision is also published as an event: `ActionPlanned`, `ActionRequiresApproval` or `ActionDenied`.
+`operatorplans` lists the latest decisions for each resource: executed, withheld, or waiting for approval. The list is kept in the leader's memory, not in etcd: it is emptied by a restart, and the decisions about a resource go when the resource is deleted. Each decision is also published as an event: `ActionPlanned`, `ActionRequiresApproval` or `ActionDenied`.
 
 ## Safety levels
 
@@ -118,7 +118,7 @@ The recommended setting is `safety-level: "1"` on every AG with the ceiling at 1
 
 ### NeedsAttention
 
-Every resource has a `NeedsAttention` condition. It is `True` only when a human decision is required, and its reason and message describe the decision. It is exported as the gauge `mssqloperator_needs_attention{kind,namespace,name}`. The following command lists the resources that need attention:
+Every resource has a `NeedsAttention` condition. It is `True` only when a human decision is required, and its reason and message describe the decision. It is exported as the gauge `mssqloperator_needs_attention{kind,namespace,name}`, which is 1 while the condition is `True` and absent otherwise. The following command lists the resources that need attention:
 
 ```bash
 kubectl get sqlavailabilitygroup,sagdb,sqldb,sqlinstance -A \
@@ -129,13 +129,13 @@ kubectl get sqlavailabilitygroup,sagdb,sqldb,sqlinstance -A \
 
 ### Alerts
 
-`prometheusRule.enabled=true` installs reference alerting rules for prometheus-operator.
+`prometheusRule.enabled=true` installs reference alerting rules for prometheus-operator. They need the metrics of the operator pods to be scraped, which `podMonitor.enabled=true` sets up ([Metrics](#events-view-api-and-metrics)).
 
 | Alert | Severity | Meaning |
 |---|---|---|
 | `MsSqlOperatorNeedsAttention` | critical | a resource needs a decision; the only alert that should page |
 | `MsSqlOperatorAgNotHealthChecked` | critical | an AG has not been checked for 2 minutes, so a primary failure would go undetected |
-| `MsSqlOperatorNoLeader` | critical | no operator replica holds the leadership, nothing is reconciled |
+| `MsSqlOperatorNoLeader` | critical | no operator replica holds the leadership, or none is scraped: nothing is reconciled, or nobody would know |
 | `MsSqlOperatorWatchdogSilent` | critical | a quorum watchdog job stopped running (safety level 2) |
 | `MsSqlOperatorReplicaResolving` | warning | a replica stays `RESOLVING` while another one is primary |
 | `MsSqlOperatorActionAwaitingApproval` | warning | a destructive action is waiting for approval |
@@ -148,7 +148,7 @@ Events are published on the resources and can be read with `kubectl describe` or
 
 Live data that is not stored in the status (replica state, backups recorded in msdb, plans) is served by the [view API](../reference/operator.md#view-api): `kubectl get agreplicastates`, `logchains`, `operatorplans`, and so on.
 
-The operator pods serve Prometheus metrics on port 8080 (`/metrics`), listed in the [reference](../reference/operator.md#metrics). A Grafana dashboard is provided in [`grafana-dashboard.json`](../observability/grafana-dashboard.json).
+The operator pods serve Prometheus metrics on port 8080 (`/metrics`), listed in the [reference](../reference/operator.md#metrics). `podMonitor.enabled=true` has prometheus-operator scrape them; add the labels its `podMonitorSelector` expects in `podMonitor.labels`. Without prometheus-operator, scrape every operator and breakout pod on that port and keep the labels of the metrics when they clash with those of the target (`honor_labels: true`), because `namespace` is the one of the SQL resource. A Grafana dashboard is provided in [`grafana-dashboard.json`](../observability/grafana-dashboard.json).
 
 ### Traces, logs and probes
 

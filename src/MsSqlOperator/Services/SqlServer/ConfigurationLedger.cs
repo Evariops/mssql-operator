@@ -1,6 +1,7 @@
 using Microsoft.Data.SqlClient;
 using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
+using MsSqlOperator.Services.ConnectionFactory;
 using MsSqlOperator.Services.Kubernetes;
 
 namespace MsSqlOperator.Services.SqlServer;
@@ -15,7 +16,7 @@ public sealed class ConfigurationLedger
     public const string LegacyTraceFlagsAnnotationPrefix = "mssql-operator.evariops.com/managed-traceflags-";
 
     private readonly Dictionary<string, SortedSet<int>> _traceFlags = new(StringComparer.Ordinal);
-    private readonly Dictionary<(string Instance, string Option), int> _originals = new();
+    private readonly Dictionary<string, Dictionary<string, int>> _originals = new(StringComparer.Ordinal);
 
     /// <summary>True when legacy annotations were imported and must be removed from the CR.</summary>
     public bool ImportedLegacyAnnotations { get; private set; }
@@ -26,7 +27,7 @@ public sealed class ConfigurationLedger
         foreach (var entry in config.Status?.ManagedTraceFlags ?? [])
             ledger._traceFlags[entry.Instance] = new SortedSet<int>(entry.Flags);
         foreach (var entry in config.Status?.OriginalSettings ?? [])
-            ledger._originals[(entry.Instance, entry.Option)] = entry.Value;
+            ledger.OriginalsOf(entry.Instance)[entry.Option] = entry.Value;
 
         foreach (var (key, value) in config.Metadata.Annotations ?? new Dictionary<string, string>())
         {
@@ -43,9 +44,9 @@ public sealed class ConfigurationLedger
         return ledger;
     }
 
-    public IEnumerable<string> Instances => _traceFlags.Keys.Concat(_originals.Keys.Select(k => k.Instance)).Distinct(StringComparer.Ordinal);
+    public IEnumerable<string> Instances => _traceFlags.Keys.Union(_originals.Keys, StringComparer.Ordinal);
 
-    public bool IsEmpty => _traceFlags.Values.All(f => f.Count == 0) && _originals.Count == 0;
+    public bool IsEmpty => _traceFlags.Values.All(f => f.Count == 0) && _originals.Values.All(o => o.Count == 0);
 
     public SortedSet<int> TraceFlags(string instance)
     {
@@ -55,18 +56,28 @@ public sealed class ConfigurationLedger
     }
 
     /// <summary>Keeps the first value seen: the one in force before the operator touched the option.</summary>
-    public void RecordOriginal(string instance, string option, int value) => _originals.TryAdd((instance, option), value);
+    public void RecordOriginal(string instance, string option, int value) => OriginalsOf(instance).TryAdd(option, value);
 
     public IReadOnlyList<(string Option, int Value)> Originals(string instance)
-        => _originals.Where(kv => kv.Key.Instance == instance).Select(kv => (kv.Key.Option, kv.Value)).ToList();
+        => _originals.TryGetValue(instance, out var originals) ? originals.Select(o => (o.Key, o.Value)).ToList() : [];
 
-    public void ForgetOriginal(string instance, string option) => _originals.Remove((instance, option));
+    public void ForgetOriginal(string instance, string option)
+    {
+        if (_originals.TryGetValue(instance, out var originals) && originals.Remove(option) && originals.Count == 0)
+            _originals.Remove(instance);
+    }
 
     public void Forget(string instance)
     {
         _traceFlags.Remove(instance);
-        foreach (var key in _originals.Keys.Where(k => k.Instance == instance).ToList())
-            _originals.Remove(key);
+        _originals.Remove(instance);
+    }
+
+    private Dictionary<string, int> OriginalsOf(string instance)
+    {
+        if (!_originals.TryGetValue(instance, out var originals))
+            _originals[instance] = originals = new(StringComparer.OrdinalIgnoreCase);
+        return originals;
     }
 
     /// <summary>
@@ -98,9 +109,9 @@ public sealed class ConfigurationLedger
             .OrderBy(kv => kv.Key, StringComparer.Ordinal)
             .Select(kv => new ManagedTraceFlagsStatus { Instance = kv.Key, Flags = [.. kv.Value] })
             .ToList();
-        var originals = _originals
-            .OrderBy(kv => kv.Key.Instance, StringComparer.Ordinal).ThenBy(kv => kv.Key.Option, StringComparer.OrdinalIgnoreCase)
-            .Select(kv => new OriginalSettingStatus { Instance = kv.Key.Instance, Option = kv.Key.Option, Value = kv.Value })
+        var originals = _originals.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .SelectMany(kv => kv.Value.OrderBy(o => o.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(o => new OriginalSettingStatus { Instance = kv.Key, Option = o.Key, Value = o.Value }))
             .ToList();
         status.ManagedTraceFlags = flags.Count == 0 ? null : flags;
         status.OriginalSettings = originals.Count == 0 ? null : originals;
@@ -114,16 +125,19 @@ public sealed class ConfigurationLedger
     public async Task RevertAsync(ISqlServerManager sqlServerManager, SqlConnection connection, ConfigTarget target, CancellationToken ct)
     {
         var instance = target.Key;
-        var active = await sqlServerManager.GetActiveTraceFlagsAsync(connection, ct);
-        foreach (var flag in TraceFlags(instance).Intersect(active).ToList())
-            await sqlServerManager.DisableTraceFlagAsync(connection, flag, ct);
+        if (TraceFlags(instance).Count > 0)
+        {
+            var active = await sqlServerManager.GetActiveTraceFlagsAsync(connection, ct);
+            foreach (var flag in TraceFlags(instance).Intersect(active).ToList())
+                await sqlServerManager.DisableTraceFlagAsync(connection, flag, ct);
+        }
 
         var originals = Originals(instance).Where(o => !target.IsManagedByTheInstance(o.Option)).ToList();
         if (originals.Count > 0)
         {
-            var configured = await sqlServerManager.GetConfiguredValuesAsync(connection, ct);
+            var configured = await sqlServerManager.GetConfigAsync(connection, originals.Select(o => o.Option).ToList(), ct);
             var restore = originals
-                .Where(o => !configured.TryGetValue(o.Option, out var current) || current != o.Value)
+                .Where(o => !configured.TryGetValue(o.Option, out var current) || current.Value != o.Value)
                 .ToDictionary(o => o.Option, o => o.Value, StringComparer.OrdinalIgnoreCase);
             await sqlServerManager.ApplyConfigurationAsync(connection, restore, ct);
         }
@@ -157,6 +171,44 @@ public sealed record ConfigTarget(string Owner, string Instance, string Host, Se
     public static bool IsMemoryOption(string name)
         => name.Equals("max server memory (MB)", StringComparison.OrdinalIgnoreCase)
            || name.Equals("min server memory (MB)", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// <paramref name="action"/> on each of these servers of one owner, one after the other: they share a
+    /// ledger. Their connections are opened at once — a dead replica costs three seconds, not the retries
+    /// of the regular profile before the next one is tried. A server that cannot be reached, or where the
+    /// action fails, is returned with its error; the others are done.
+    /// </summary>
+    public static async Task<List<(ConfigTarget Server, Exception Error)>> ForEachAsync(IEnumerable<ConfigTarget> servers,
+        ISqlConnectionFactory connectionFactory, string saPassword, Func<ConfigTarget, SqlConnection, Task> action, CancellationToken ct)
+    {
+        var failed = new List<(ConfigTarget, Exception)>();
+        var opening = servers.Select(server => (Server: server, Connection: connectionFactory.OpenAsync(server.Host, SqlEndpoints.ContainerPort,
+            saPassword, server.OwnerKind == TargetKinds.AvailabilityGroup ? SqlProfile.DdlFanout : SqlProfile.Ddl, "master", ct))).ToList();
+        try
+        {
+            foreach (var (server, connection) in opening)
+            {
+                try
+                {
+                    await action(server, await connection);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    failed.Add((server, ex));
+                }
+            }
+        }
+        finally
+        {
+            foreach (var (_, connection) in opening)
+            {
+                await ((Task)connection).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (connection.IsCompletedSuccessfully)
+                    await (await connection).DisposeAsync();
+            }
+        }
+        return failed;
+    }
 
     public static List<ConfigTarget> Build(IEnumerable<SqlInstance> instances, IEnumerable<SqlAvailabilityGroup> ags, string ns)
     {

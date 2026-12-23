@@ -27,7 +27,9 @@ public sealed class OperatorOptions
     public string Identity { get; set; } = Environment.GetEnvironmentVariable("HOSTNAME") ?? Environment.MachineName;
 
     /// <summary>
-    /// Number of concurrent reconcile workers per entity type.
+    /// Number of concurrent reconcile workers per entity type. A kind of <see cref="WorkerCountPerKind"/>
+    /// has its own, and the two kinds of an availability group never have less than their default
+    /// (<see cref="WorkerCountFor"/>).
     ///
     /// Two was hard-coded and unreachable from a deployment. The detection of a dead primary is a
     /// polled reconcile, so the health cadence of the whole fleet is bounded by these workers: a
@@ -36,6 +38,35 @@ public sealed class OperatorOptions
     /// fleet, exactly when it must not. Bind it from the Helm chart (Operator__WorkerCount).
     /// </summary>
     public int WorkerCount { get; set; } = 2;
+
+    /// <summary>Per-kind override of <see cref="WorkerCount"/> (key = CRD Kind). Helm:
+    /// operator.workerCountPerKind (env Operator__WorkerCountPerKind__SqlAvailabilityGroup).</summary>
+    public Dictionary<string, int> WorkerCountPerKind { get; } = [];
+
+    /// <summary>
+    /// A pass of an availability group is spent waiting for its replicas, a fraction of a second when all is
+    /// well and many with one that does not answer: with two workers, two groups in trouble stopped the
+    /// health checks of all the others. A waiting worker costs next to nothing. The databases wait the same
+    /// way, on longer operations.
+    /// </summary>
+    private static readonly Dictionary<string, int> DefaultWorkersPerKind = new()
+    {
+        ["SqlAvailabilityGroup"] = 16,
+        ["SqlAvailabilityGroupDatabase"] = 8,
+    };
+
+    public int WorkerCountFor(string kind)
+        => Math.Max(1, WorkerCountPerKind.TryGetValue(kind, out var v)
+            ? v
+            : Math.Max(WorkerCount, DefaultWorkersPerKind.GetValueOrDefault(kind)));
+
+    /// <summary>
+    /// Longest wait before a failed pass is tried again. Two minutes, but for an availability group its
+    /// health check interval: one whose passes fail is the one to look at, and the next pass may be the one
+    /// that finds its primary dead.
+    /// </summary>
+    public static TimeSpan MaxBackoffFor(string kind)
+        => kind == "SqlAvailabilityGroup" ? TimeSpan.FromSeconds(10) : TimeSpan.FromMinutes(2);
 
     /// <summary>
     /// Upper bound on a single reconcile pass, per kind. Nothing bounded it: a full

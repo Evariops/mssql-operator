@@ -27,6 +27,14 @@ public interface IVolumeAutoGrower
         => ReconcileAsync(ag, replicas, saPassword, ct);
 
     /// <summary>
+    /// The same with the usage of the volumes of each replica, as the health check of the pass read it:
+    /// a replica it does not hold is asked.
+    /// </summary>
+    Task<string?> ReconcileAsync(SqlAvailabilityGroup ag, IEnumerable<string> replicas, string saPassword, bool alignWithPeers,
+        IReadOnlyDictionary<string, List<FileVolumeInfo>>? usage, CancellationToken ct)
+        => ReconcileAsync(ag, replicas, saPassword, alignWithPeers, ct);
+
+    /// <summary>
     /// Grows a replica's backup volume after a write to it failed: no database file lives
     /// there, so SQL Server cannot report its free space beforehand. Says what was done, or why not.
     /// </summary>
@@ -77,7 +85,11 @@ public class VolumeAutoGrower(
     public Task<string?> ReconcileAsync(SqlAvailabilityGroup ag, IEnumerable<string> replicas, string saPassword, CancellationToken ct)
         => ReconcileAsync(ag, replicas, saPassword, alignWithPeers: true, ct);
 
-    public async Task<string?> ReconcileAsync(SqlAvailabilityGroup ag, IEnumerable<string> replicas, string saPassword, bool alignWithPeers, CancellationToken ct)
+    public Task<string?> ReconcileAsync(SqlAvailabilityGroup ag, IEnumerable<string> replicas, string saPassword, bool alignWithPeers, CancellationToken ct)
+        => ReconcileAsync(ag, replicas, saPassword, alignWithPeers, usage: null, ct);
+
+    public async Task<string?> ReconcileAsync(SqlAvailabilityGroup ag, IEnumerable<string> replicas, string saPassword, bool alignWithPeers,
+        IReadOnlyDictionary<string, List<FileVolumeInfo>>? usage, CancellationToken ct)
     {
         var name = ag.Metadata.Name;
         var ns = ag.Metadata.NamespaceProperty;
@@ -101,17 +113,19 @@ public class VolumeAutoGrower(
         var volumes = Volumes(ag, policy);
         foreach (var replica in policy.Mode == "Auto" ? replicas : [])
         {
-            List<FileVolumeInfo> files;
-            try
+            if (usage?.GetValueOrDefault(replica) is not { } files)
             {
-                await using var conn = await connectionFactory.CreateProbeConnectionAsync(
-                    $"{replica}.{name}-headless.{ns}.svc.cluster.local", SqlEndpoints.ContainerPort, saPassword, "master", ct);
-                files = await agManager.GetFileVolumesAsync(conn, ct);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogDebug(ex, "AG {Ag}: could not read the volume usage of {Replica}", name, replica);
-                continue;
+                try
+                {
+                    await using var conn = await connectionFactory.CreateProbeConnectionAsync(
+                        $"{replica}.{name}-headless.{ns}.svc.cluster.local", SqlEndpoints.ContainerPort, saPassword, "master", ct);
+                    files = await agManager.GetFileVolumesAsync(conn, ct);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    logger.LogDebug(ex, "AG {Ag}: could not read the volume usage of {Replica}", name, replica);
+                    continue;
+                }
             }
 
             foreach (var volume in volumes)
@@ -157,13 +171,15 @@ public class VolumeAutoGrower(
     private async Task AlignWithPeersAsync(SqlAvailabilityGroup ag, List<string> grown, List<string> blocked, CancellationToken ct)
     {
         var ns = ag.Metadata.NamespaceProperty;
-        foreach (var template in new[] { "data", "log" })
+        string[] templates = ["data", "log"];
+        var snapshot = new StatefulSetSnapshot(kubernetesClient, ns, ag.Metadata.Name);
+        // Every claim at once: one after the other, they held the pass of a stable AG for 2 × R reads.
+        await snapshot.ClaimsAsync(templates.SelectMany(t => snapshot.ClaimNames(t, ag.Spec.Replicas.Count)), ct);
+        foreach (var template in templates)
         {
-            var pvcs = new List<V1PersistentVolumeClaim>();
-            for (var i = 0; i < ag.Spec.Replicas.Count; i++)
-                if (await kubernetesClient.GetAsync<V1PersistentVolumeClaim>($"{template}-{ag.Metadata.Name}-{i}", ns, ct) is
-                    { Metadata.DeletionTimestamp: null, Spec.Resources.Requests: { } requests } pvc && requests.ContainsKey("storage"))
-                    pvcs.Add(pvc);
+            var pvcs = (await snapshot.ClaimsAsync(snapshot.ClaimNames(template, ag.Spec.Replicas.Count), ct))
+                .Where(p => p is { Metadata.DeletionTimestamp: null, Spec.Resources.Requests: { } requests } && requests.ContainsKey("storage"))
+                .ToList();
             if (pvcs.Count < 2)
                 continue;
 

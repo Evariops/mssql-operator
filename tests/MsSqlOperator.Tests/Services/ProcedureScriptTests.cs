@@ -66,11 +66,22 @@ public class ProcedureScriptTests
         Assert.Equal(a.Hash, ProcedureScript.Parse("CREATE PROCEDURE dbo.p AS SELECT 1\r\n")[0].Hash);
     }
 
+    [Theory]
+    [InlineData("CREATE PROCEDURE dbo.usp_orders AS SELECT 1",
+        "sha256:ecab98e22cfc5b7fb61bce815ebb604b5d823f520fcf435dfb400a63b5134c7d")]
+    [InlineData("SET QUOTED_IDENTIFIER OFF\r\nGO\r\nSET ANSI_NULLS OFF\r\nGO\r\n\r\n-- entête\r\nCREATE OR ALTER PROC [sales].[usp_É]\r\nAS\r\n  SELECT N'été 😀'; \r\n\r\nGO\r\n",
+        "sha256:26362b075ac56dd416c54e28a51f6b90ba52355d6d685e7932c0f69d0f2cc9a5")]
+    public void Hash_NeverChangesForTheSameScript(string script, string hash)
+        // The markers of the deployed procedures hold these values: another computation would redeploy
+        // every procedure of every database.
+        => Assert.Equal(hash, Assert.Single(ProcedureScript.Parse(script)).Hash);
+
     [Fact]
     public void Marker_RoundTrips()
     {
         var marker = ProcedureMarker.Parse(ProcedureMarker.Prefix("ns/procs", "sha256:abc") + "DEADBEEF");
         Assert.NotNull(marker);
+        Assert.StartsWith(ProcedureMarker.OwnerPrefix("ns/procs"), ProcedureMarker.Prefix("ns/procs", "sha256:abc"));
         Assert.True(marker!.IsCurrent("ns/procs", "sha256:abc", "deadbeef"));
         Assert.False(marker.IsCurrent("ns/other", "sha256:abc", "deadbeef"));
         Assert.False(marker.IsCurrent("ns/procs", "sha256:abc", "CAFE"));

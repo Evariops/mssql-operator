@@ -1,0 +1,26 @@
+# A standalone instance: the full-text state is reported on SqlInstance only. Created by the full-text
+# scenario when the image has the Full-Text Search package.
+apiVersion: mssql-operator.evariops.com/v1alpha1
+kind: SqlInstance
+metadata:
+  name: ft
+  namespace: mssql-ha
+spec:
+  mode: SingleNode
+  version: "2022"
+  acceptEula: true
+  edition: Developer
+  saPasswordSecretRef:
+    name: ag-sa-password
+    key: password
+  nodeSelector:
+    kubernetes.io/arch: amd64
+  resources:
+    requests: { cpu: "250m", memory: 2Gi }
+    limits:   { memory: 4Gi }
+  storage:
+    data: { size: 4Gi }
+    log:  { size: 4Gi }
+  service:
+    type: ClusterIP
+    port: 1433

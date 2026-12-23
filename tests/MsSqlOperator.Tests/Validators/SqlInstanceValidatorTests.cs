@@ -37,13 +37,15 @@ public class SqlInstanceValidatorTests
             {
                 Mode = "Invalid",
                 Version = "2022",
-                Edition = "Developer"
+                Edition = "Developer",
+                Memory = new MemorySpec { Total = "4Gi" }
             }
         };
 
         var result = _validator.Create(entity, false);
 
         Assert.False(result.Valid);
+        Assert.Contains("Mode must be", result.Message);
     }
 
     [Fact]
@@ -55,13 +57,15 @@ public class SqlInstanceValidatorTests
             {
                 Mode = "SingleNode",
                 Version = "2022",
-                Edition = "InvalidEdition"
+                Edition = "InvalidEdition",
+                Memory = new MemorySpec { Total = "4Gi" }
             }
         };
 
         var result = _validator.Create(entity, false);
 
         Assert.False(result.Valid);
+        Assert.Contains("InvalidEdition", result.Message);
     }
 
     [Fact]
@@ -107,12 +111,13 @@ public class SqlInstanceValidatorTests
         };
         var newEntity = new SqlInstance
         {
-            Spec = new SqlInstanceSpec { Mode = "SingleNode", Version = "2022", Edition = "Standard" }
+            Spec = new SqlInstanceSpec { Mode = "SingleNode", Version = "2022", Edition = "Standard", Memory = new MemorySpec { Total = "4Gi" } }
         };
 
         var result = _validator.Update(oldEntity, newEntity, false);
 
         Assert.False(result.Valid);
+        Assert.Contains("Edition change is not supported", result.Message);
     }
 
     // ── Memory validation tests ─────────────────────────────
@@ -405,12 +410,14 @@ public class SqlInstanceValidatorTests
                 Mode = "SingleNode",
                 Version = "2022",
                 Edition = "Developer",
-                RuntimeClassName = "kata"
+                RuntimeClassName = "kata",
+                Memory = new MemorySpec { Total = "4Gi" }
             }
         };
 
         var result = _validator.Create(entity, false);
         Assert.False(result.Valid);
+        Assert.Contains("Kata runtime without CPU limits", result.Message);
     }
 
     [Fact]

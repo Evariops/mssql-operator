@@ -1,8 +1,9 @@
 using MsSqlOperator.Entities.Common;
+using MsSqlOperator.Operator.Abstractions;
 
 namespace MsSqlOperator.Entities.V1Alpha1;
 
-public class SqlDatabaseStatus
+public class SqlDatabaseStatus : IHasConditions
 {
     /// <summary>Pending | Creating | Joining | Ready | Conflict | Failed | Deleting.</summary>
     public string Phase { get; set; } = Phases.Pending;

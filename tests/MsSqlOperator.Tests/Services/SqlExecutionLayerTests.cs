@@ -30,7 +30,9 @@ public class SqlExecutionLayerTests
     [InlineData(1205, true)]
     [InlineData(4060, true)]
     [InlineData(10054, true)]
-    [InlineData(1222, false)] // a lock timeout is retried only by an idempotent operation (SqlExecution)
+    [InlineData(11001, true)]
+    [InlineData(0, false)] // a command cancelled by its caller
+    [InlineData(1222, false)] // a lock timeout is not a connection problem: opening again does not help
     [InlineData(18456, false)]
     public void TransientSqlErrors_KeepsItsFormerSet(int number, bool transient)
         => Assert.Equal(transient, TransientSqlErrors.IsTransient(SqlExceptions.WithNumbers(number)));
@@ -59,28 +61,77 @@ public class SqlExecutionLayerTests
     }
 
     [Fact]
-    public async Task RunAsync_SqlErrorAfterTheCallerCancelled_IsACancellation()
+    public void Probe_AlwaysTriesTheNetwork()
     {
-        // SqlClient reports a cancelled command as a SqlException; counted as a failure, it became a
-        // business error (event, condition) for what was a shutdown or a leadership loss.
-        using var cts = new CancellationTokenSource();
-        await cts.CancelAsync();
+        // SqlClient answers the opens that follow a failed one from its cache, for up to a minute.
+        var factory = new SqlConnectionFactory(Options.Create(new SqlConnectionOptions()));
+        var options = new SqlConnectionOptions();
 
-        await Assert.ThrowsAsync<OperationCanceledException>(() =>
-            SqlExecution.RunAsync(_ => Task.FromException(SqlExceptions.WithNumbers(0)), cts.Token));
+        foreach (var settings in (SqlProfileSettings[])[SqlProfileSettings.For(SqlProfile.Probe, options), SqlProfileSettings.ProbeThenAct])
+        {
+            var probe = new SqlConnectionStringBuilder(factory.ConnectionStringFor("h", 1433, "pw", settings));
+            Assert.Equal(PoolBlockingPeriod.NeverBlock, probe.PoolBlockingPeriod);
+            Assert.Equal((3, 0), (probe.ConnectTimeout, probe.ConnectRetryCount));
+        }
+
+        // The other profiles keep the circuit breaker: their timeouts are long.
+        var hadr = new SqlConnectionStringBuilder(factory.ConnectionStringFor("h", 1433, "pw", SqlProfileSettings.For(SqlProfile.Hadr, options)));
+        Assert.Equal(PoolBlockingPeriod.Auto, hadr.PoolBlockingPeriod);
     }
 
     [Fact]
-    public async Task RunAsync_LockTimeout_RetriedOnlyWhenIdempotent()
+    public void AFamilySharesOnePool_WhateverTheComponent()
     {
-        var calls = 0;
-        Task Op(CancellationToken _) => ++calls < 2 ? Task.FromException(SqlExceptions.WithNumbers(1222)) : Task.CompletedTask;
+        var factory = new SqlConnectionFactory(Options.Create(new SqlConnectionOptions()));
+        var ddl = SqlProfileSettings.For(SqlProfile.Ddl, new SqlConnectionOptions());
 
-        await SqlExecution.RunAsync(Op, CancellationToken.None, idempotent: true);
-        Assert.Equal(2, calls);
+        var first = factory.ConnectionStringFor("h", 1433, "pw", ddl);
 
-        calls = 0;
-        await Assert.ThrowsAsync<SqlException>(() => SqlExecution.RunAsync(Op, CancellationToken.None));
-        Assert.Equal(1, calls);
+        Assert.Same(first, factory.ConnectionStringFor("h", 1433, "pw", ddl));
+        Assert.Equal("mssql-operator/ddl", new SqlConnectionStringBuilder(first).ApplicationName);
+        Assert.NotEqual(first, factory.ConnectionStringFor("h", 1433, "rotated", ddl));
+        Assert.NotEqual(first, factory.ConnectionStringFor("h", 1433, "pw", ddl, user: "mssqlop_proc_deployer"));
+    }
+
+    [Fact]
+    public void FirstBatch_NamesTheComponentAndSetsTheSession()
+    {
+        var batch = SqlConnectionFactory.FirstBatch(SqlProfileSettings.For(SqlProfile.Ddl, new SqlConnectionOptions()), "SqlUserController");
+
+        Assert.StartsWith("SET CONTEXT_INFO 0x" + Convert.ToHexString("SqlUserController"u8) + "; ", batch, StringComparison.Ordinal);
+        Assert.EndsWith(SqlProfileSettings.DdlSession, batch, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Retries_AreForTheBlips_NotForASilentServer()
+    {
+        var options = new SqlConnectionOptions();
+        var factory = new SqlConnectionFactory(Options.Create(options));
+        var byDefault = SqlProfileSettings.For(SqlProfile.Default, options);
+
+        // Refused at once: the four retries.
+        Assert.NotNull(factory.RetryDelay(byDefault, 4, TimeSpan.FromSeconds(6)));
+        Assert.Null(factory.RetryDelay(byDefault, 5, TimeSpan.FromSeconds(6)));
+        // 30 s without an answer: a second attempt could not end within the budget.
+        Assert.Null(factory.RetryDelay(byDefault, 1, TimeSpan.FromSeconds(30)));
+        // The HADR profile keeps its one retry after a full timeout.
+        Assert.NotNull(factory.RetryDelay(SqlProfileSettings.For(SqlProfile.Hadr, options), 1, TimeSpan.FromSeconds(3)));
+    }
+
+    [Fact]
+    public async Task ACutConnection_IsTransient()
+    {
+        // On Linux it carries the number 0, unlike the Windows errors of the table.
+        using var server = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        server.Start();
+        var port = ((System.Net.IPEndPoint)server.LocalEndpoint).Port;
+        var accepting = Task.Run(async () => (await server.AcceptTcpClientAsync(TestContext.Current.CancellationToken)).Close(), TestContext.Current.CancellationToken);
+        var factory = new SqlConnectionFactory(Options.Create(new SqlConnectionOptions()));
+
+        var error = await Assert.ThrowsAsync<SqlException>(() =>
+            factory.OpenAsync("127.0.0.1", port, "pw", SqlProfile.Probe, ct: TestContext.Current.CancellationToken));
+        await accepting;
+
+        Assert.True(TransientSqlErrors.IsTransient(error));
     }
 }

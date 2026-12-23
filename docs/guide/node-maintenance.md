@@ -27,7 +27,7 @@ For an availability group or a `SqlInstance` whose pods carry a signal:
 - `status.maintenance` lists each pod with its node, the kinds of signals seen and when the operator first saw one, along with the mode in force;
 - the condition `NodeMaintenance` is `True`, with reason `SignalsObserved` in `Shadow`;
 - an event `MaintenanceSignal` is published for each new signal, and `MaintenanceEnded` once no pod carries a signal any more, when the condition goes back to `False` (`NoSignal`);
-- the gauge `mssqloperator_maintenance_in_progress` is 1.
+- the gauge `mssqloperator_maintenance_in_progress` is 1 (it is absent without a signal).
 
 For a pod whose eviction was requested, `status.maintenance` also gives `requestedAt`, `requestedBy`, `deadline`, and the verdict of the eviction webhook (`verdict`, `reason`); see below.
 
@@ -45,7 +45,7 @@ The annotation `mssql-operator.evariops.com/node-maintenance` on a resource lowe
 
 ## Eviction webhook
 
-The chart registers a validating webhook on `pods/eviction` while the mode is not `Off`. Every replica of the operator serves it. It is configured with `failurePolicy: Ignore` and a 3-second timeout, whatever `webhook.failurePolicy` says: when the operator is down, slow or unreachable, evictions go on at once. Every eviction of the cluster goes through it; `operator.nodeMaintenance.evictionWebhook.namespaceSelector` limits it to the namespaces of the SQL resources.
+The chart registers a validating webhook on `pods/eviction` while the mode is not `Off`. Every replica of the operator serves it. It is configured with `failurePolicy: Ignore` and a 3-second timeout, whatever `webhook.failurePolicy` says: when the operator is down, slow or unreachable, evictions go on at once. Every eviction of the cluster goes through it; `operator.nodeMaintenance.evictionWebhook.namespaceSelector` limits it to the namespaces of the SQL resources. It is worth setting on a large cluster that evicts a lot (autoscaler, descheduler), since each eviction costs a call and one API read. Label the namespaces first, new ones included: in a namespace the selector misses, evictions go on at once, with neither the delay nor the planned failover, and nothing reports it.
 
 For each eviction, the webhook reads the pod. A pod the operator does not manage is allowed at once. For a pod of an availability group or of a `SqlInstance`, the webhook records the request on the pod, except in a dry-run:
 

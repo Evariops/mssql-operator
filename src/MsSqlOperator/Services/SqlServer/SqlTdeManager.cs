@@ -53,7 +53,7 @@ public class SqlTdeManager : ISqlTdeManager
     {
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT COUNT(*) FROM master.sys.certificates WHERE name = @name";
-        cmd.Parameters.AddWithValue("@name", certName);
+        cmd.AddSysname("@name", certName);
         var result = await cmd.ExecuteScalarAsync(ct);
         return Convert.ToInt32(result) > 0;
     }
@@ -71,7 +71,7 @@ public class SqlTdeManager : ISqlTdeManager
     {
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT CONVERT(VARCHAR(512), thumbprint, 1) FROM master.sys.certificates WHERE name = @name";
-        cmd.Parameters.AddWithValue("@name", certName);
+        cmd.AddSysname("@name", certName);
         var result = await cmd.ExecuteScalarAsync(ct);
         return result as string;
     }
@@ -95,18 +95,25 @@ public class SqlTdeManager : ISqlTdeManager
     }
 
     public async Task<Dictionary<string, string>> GetDatabaseEncryptionStatesAsync(SqlConnection connection, CancellationToken ct = default)
+        => (await GetDatabaseEncryptionsAsync(connection, ct)).ToDictionary(e => e.Key, e => e.Value.State, StringComparer.OrdinalIgnoreCase);
+
+    public async Task<Dictionary<string, DatabaseEncryption>> GetDatabaseEncryptionsAsync(SqlConnection connection, CancellationToken ct = default)
     {
         // The DMV is server-wide — one read serves every database.
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = $"SELECT DB_NAME(database_id), {EncryptionStateCase} FROM sys.dm_database_encryption_keys WHERE DB_NAME(database_id) IS NOT NULL";
-        var states = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        cmd.CommandText = $"SELECT {EncryptionColumns}, DB_NAME(database_id) FROM sys.dm_database_encryption_keys WHERE DB_NAME(database_id) IS NOT NULL";
+        var encryptions = new Dictionary<string, DatabaseEncryption>(StringComparer.OrdinalIgnoreCase);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
-            states[reader.GetString(0)] = reader.GetString(1);
-        return states;
+            encryptions[reader.GetString(2)] = ReadEncryption(reader);
+        return encryptions;
     }
 
-    private const string EncryptionStateCase = """
+    private static DatabaseEncryption ReadEncryption(SqlDataReader reader)
+        => new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1));
+
+    /// <summary>The state of a database encryption key and the thumbprint of what protects it.</summary>
+    private const string EncryptionColumns = """
         CASE encryption_state
             WHEN 0 THEN 'NotEncrypted'
             WHEN 1 THEN 'Unencrypted'
@@ -116,16 +123,16 @@ public class SqlTdeManager : ISqlTdeManager
             WHEN 5 THEN 'DecryptionInProgress'
             WHEN 6 THEN 'ProtectionChangeInProgress'
             ELSE 'Unknown'
-        END
+        END, CONVERT(VARCHAR(512), encryptor_thumbprint, 1)
         """;
 
-    public async Task<string?> GetDatabaseEncryptionStateAsync(SqlConnection connection, string database, CancellationToken ct = default)
+    public async Task<DatabaseEncryption?> GetDatabaseEncryptionAsync(SqlConnection connection, string database, CancellationToken ct = default)
     {
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = $"SELECT {EncryptionStateCase} FROM sys.dm_database_encryption_keys WHERE database_id = DB_ID(@db)";
-        cmd.Parameters.AddWithValue("@db", database);
-        var result = await cmd.ExecuteScalarAsync(ct);
-        return result as string;
+        cmd.CommandText = $"SELECT {EncryptionColumns} FROM sys.dm_database_encryption_keys WHERE database_id = DB_ID(@db)";
+        cmd.AddSysname("@db", database);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct) ? ReadEncryption(reader) : null;
     }
 
     public async Task<List<string>> GetUserDatabaseNamesAsync(SqlConnection connection, CancellationToken ct = default)
@@ -137,19 +144,6 @@ public class SqlTdeManager : ISqlTdeManager
         while (await reader.ReadAsync(ct))
             names.Add(reader.GetString(0));
         return names;
-    }
-
-    public async Task<string?> GetDekProtectorThumbprintAsync(SqlConnection connection, string database, CancellationToken ct = default)
-    {
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = """
-            SELECT CONVERT(VARCHAR(512), dek.encryptor_thumbprint, 1)
-            FROM sys.dm_database_encryption_keys dek
-            WHERE dek.database_id = DB_ID(@db)
-            """;
-        cmd.Parameters.AddWithValue("@db", database);
-        var result = await cmd.ExecuteScalarAsync(ct);
-        return result as string;
     }
 
     public async Task ChangeDekProtectorAsync(SqlConnection connection, string database, string newCertName, CancellationToken ct = default)
@@ -185,8 +179,8 @@ public class SqlTdeManager : ISqlTdeManager
     {
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT CERTENCODED(CERT_ID(@name)), CERTPRIVATEKEY(CERT_ID(@name), @password)";
-        cmd.Parameters.Add(new SqlParameter("@name", System.Data.SqlDbType.NVarChar, 128) { Value = certName });
-        cmd.Parameters.Add(new SqlParameter("@password", System.Data.SqlDbType.NVarChar, 128) { Value = encryptionPassword });
+        cmd.AddSysname("@name", certName);
+        cmd.AddText("@password", encryptionPassword, 128);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct) || reader.IsDBNull(0))
             throw new InvalidOperationException($"Certificate '{certName}' does not exist: nothing to export.");
@@ -200,6 +194,27 @@ public class SqlTdeManager : ISqlTdeManager
 
     public async Task<bool> IsDekRegenerationDueAsync(SqlConnection connection, string database, CancellationToken ct = default)
         => await DatabaseProperties.ReadAsync(connection, database, DekRegenerationDueProperty, ct) is not null;
+
+    public async Task<HashSet<string>> GetDekRegenerationsDueAsync(SqlConnection connection, IReadOnlyList<string> databases, CancellationToken ct = default)
+    {
+        var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var chunk in databases.Chunk(DatabasesPerRead))
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = string.Join("\nUNION ALL\n", chunk.Select(db =>
+                $"SELECT {SqlQuoting.QuoteNStringLiteral(db)} WHERE EXISTS (SELECT 1 FROM {SqlQuoting.QuoteIdentifier(db)}.sys.extended_properties " +
+                "WHERE class = 0 AND name = @name)"));
+            cmd.AddSysname("@name", DekRegenerationDueProperty);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                due.Add(reader.GetString(0));
+        }
+        return due;
+    }
+
+    /// <summary>Databases read by one statement: enough to save the round trips, few enough for the
+    /// optimizer to compile it at once.</summary>
+    private const int DatabasesPerRead = 50;
 
     public Task SetDekRegenerationDueAsync(SqlConnection connection, string database, bool due, CancellationToken ct = default)
         => DatabaseProperties.WriteAsync(connection, database, DekRegenerationDueProperty,

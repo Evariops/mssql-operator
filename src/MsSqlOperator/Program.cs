@@ -25,7 +25,9 @@ if (args.Length > 0 && args[0] == "generate")
 if (args.Length > 0 && args[0] == "refresh-images")
     return await ImageCatalogRefresher.RunAsync(args);
 
-var builder = WebApplication.CreateBuilder(args);
+// The configuration comes from the environment, and the file system of the image is read-only: watching its
+// files for changes only takes an inotify instance, which a node may refuse, and the process did not start.
+var builder = WebApplication.CreateBuilder(["--hostBuilder:reloadConfigOnChange=false", .. args]);
 
 // Built-in console logging. Levels are driven by the `Logging` configuration section
 // (e.g. the env var Logging__LogLevel__Default the Helm chart sets), so verbosity changes without
@@ -76,12 +78,7 @@ var servingCertificate = string.IsNullOrEmpty(certificateDirectory)
     ? null
     : new ServingCertificate(certificateDirectory, TimeProvider.System);
 builder.WebHost.ConfigureKestrel(kestrel =>
-    kestrel.ConfigureHttpsDefaults(https =>
-    {
-        https.ClientCertificateValidation = (_, _, _) => true;
-        if (servingCertificate is not null)
-            https.ServerCertificateSelector = (_, _) => servingCertificate.Current;
-    }));
+    kestrel.ConfigureHttpsDefaults(https => ServingCertificate.ConfigureHttps(https, servingCertificate)));
 
 // Operator:Role (see OperatorOptions.Role) — the breakout controller can run in a dedicated
 // Deployment, with its own ServiceAccount, instead of inside the process that serves the webhook.
@@ -99,9 +96,9 @@ if (runsControllers)
         options.LeaderElection = true;
         options.Assemblies = [typeof(Program).Assembly];
 
-        // The worker count (and the per-pass timeout) must be tunable at deploy time — the
+        // The worker counts (and the per-pass timeout) must be tunable at deploy time — the
         // RTO of a failover degrades with fleet size, and 2 hard-coded workers per kind were the ceiling.
-        // Configure via the Operator section (Helm: env Operator__WorkerCount).
+        // Configure via the Operator section (Helm: env Operator__WorkerCount, Operator__WorkerCountPerKind__<kind>).
         builder.Configuration.GetSection("Operator").Bind(options);
     });
 }
@@ -122,6 +119,7 @@ builder.Services.AddSingleton(new EndpointHealth(
     Enum.TryParse<MsSqlOperator.Core.Safety.SwitchMode>(builder.Configuration["Operator:TargetCircuitBreakers"], out var breakers)
         ? breakers : MsSqlOperator.Core.Safety.SwitchMode.Shadow));
 builder.Services.AddSingleton<TargetLimiter>();
+builder.Services.AddSingleton<TargetProgress>();
 builder.Services.AddSingleton<ISqlConnectionFactory, SqlConnectionFactory>();
 builder.Services.AddSingleton<ISqlServerManager, SqlServerManager>();
 builder.Services.AddSingleton<ISqlUserManager, SqlUserManager>();
@@ -149,6 +147,7 @@ builder.Services.AddSingleton<IMachineKeyManager, MachineKeyManager>();
 builder.Services.AddSingleton<IAgPodManager, AgPodManager>();
 builder.Services.AddSingleton<ISaPasswordConverger, SaPasswordConverger>();
 builder.Services.AddSingleton<IRolloutBudget, RolloutBudget>();
+builder.Services.AddSingleton<SettledChecks>();
 builder.Services.AddSingleton<IVolumeAutoGrower, VolumeAutoGrower>();
 
 // Filters & Health
@@ -188,11 +187,11 @@ void ConfigureResilience(Microsoft.Extensions.Http.Resilience.HttpStandardResili
 
 // GitHub
 builder.Services.AddSingleton<GitHubContentCache>();
-builder.Services.AddHttpClient<IGitHubContentFetcher, GitHubContentFetcher>()
+builder.Services.AddHttpClient<IGitHubContentFetcher, GitHubContentFetcher>(client => client.MaxResponseContentBufferSize = GitHubContentFetcher.MaxBytes)
     .AddStandardResilienceHandler(ConfigureResilience);
 
 // S3 & Backup
-builder.Services.AddHttpClient<IS3Client, S3Client>()
+builder.Services.AddHttpClient<IS3Client, S3Client>(client => client.MaxResponseContentBufferSize = S3Client.MaxResponseBytes)
     // The endpoint comes from the CR — no loopback, link-local or metadata-service target.
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { ConnectCallback = S3EndpointGuard.ConnectAsync })
     .AddStandardResilienceHandler(ConfigureResilience);
@@ -314,14 +313,7 @@ if (breakoutHere)
 
 // OpenTelemetry Prometheus metrics
 builder.Services.AddOpenTelemetry()
-    .WithMetrics(metrics =>
-    {
-        metrics
-            .AddMeter(OperatorMetrics.MeterName)
-            .AddPrometheusExporter();
-        if (breakoutHere)
-            metrics.AddMeter(BreakoutMetrics.MeterName);
-    })
+    .WithMetrics(metrics => metrics.AddOperatorMetrics(breakoutHere))
     // One trace per operation (failover, fencing, re-seed, rotation, deployment), one span
     // per step, exported over OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is set.
     .WithTracing(tracing =>
@@ -332,6 +324,8 @@ builder.Services.AddOpenTelemetry()
     });
 
 // Readiness reflects real API-server connectivity; liveness stays a plain process probe.
+// One instance: the check remembers the last answer of the API server from one probe to the next.
+builder.Services.AddSingleton<MsSqlOperator.Services.Health.ApiServerHealthCheck>();
 var health = builder.Services.AddHealthChecks()
     .AddCheck<MsSqlOperator.Services.Health.ApiServerHealthCheck>("kubernetes-api", tags: ["ready"]);
 // A runtime with work waiting and nothing dequeued for too long fails liveness.

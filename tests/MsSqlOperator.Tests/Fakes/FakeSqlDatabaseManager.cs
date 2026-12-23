@@ -5,7 +5,7 @@ namespace MsSqlOperator.Tests.Fakes;
 
 /// <summary>In-memory <see cref="ISqlDatabaseManager"/>: one database per (server, name), the server
 /// being the connection's DataSource. Every write is recorded in <see cref="Calls"/>.</summary>
-public sealed class FakeSqlDatabaseManager : ISqlDatabaseManager
+public sealed class FakeSqlDatabaseManager : FakeBase, ISqlDatabaseManager
 {
     public sealed class Db
     {
@@ -43,105 +43,104 @@ public sealed class FakeSqlDatabaseManager : ISqlDatabaseManager
         => Find(Server(c), name) ?? throw new InvalidOperationException($"no database {name} on {Server(c)}");
 
     public Task<DatabaseInfo?> GetDatabaseAsync(SqlConnection connection, string database, CancellationToken ct = default)
-        => Task.FromResult(Find(Server(connection), database) is { } d
+        => Reply([connection, database], () => Find(Server(connection), database) is { } d
             ? new DatabaseInfo(database, d.Collation, d.RecoveryModel, d.CompatibilityLevel, d.Owner, d.State, d.InAvailabilityGroup)
-            : null);
+            : null, ct);
 
     public Task<bool> CollationExistsAsync(SqlConnection connection, string collation, CancellationToken ct = default)
-        => Task.FromResult(collation != "No_Such_Collation");
+        => Reply([connection, collation], () => collation != "No_Such_Collation", ct);
 
     public Task CreateDatabaseAsync(SqlConnection connection, string database, string? collation, CancellationToken ct = default)
-    {
-        Calls.Add($"create {Server(connection)} {database} {collation}");
-        Add(Server(connection), database, d => d.Collation = collation ?? d.Collation);
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, collation], () =>
+        {
+            Calls.Add($"create {Server(connection)} {database} {collation}");
+            Add(Server(connection), database, d => d.Collation = collation ?? d.Collation);
+        }, ct);
 
     public Task<string?> GetOwnerTagAsync(SqlConnection connection, string database, CancellationToken ct = default)
-        => Task.FromResult(Get(connection, database).OwnerTag);
+        => Reply([connection, database], () => Get(connection, database).OwnerTag, ct);
 
     public Task SetOwnerTagAsync(SqlConnection connection, string database, string owner, CancellationToken ct = default)
-    {
-        Calls.Add($"tag {Server(connection)} {database} {owner}");
-        Get(connection, database).OwnerTag = owner;
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, owner], () =>
+        {
+            Calls.Add($"tag {Server(connection)} {database} {owner}");
+            Get(connection, database).OwnerTag = owner;
+        }, ct);
 
     public Task<bool> HasUserObjectsAsync(SqlConnection connection, string database, CancellationToken ct = default)
-        => Task.FromResult(Get(connection, database).HasUserObjects);
+        => Reply([connection, database], () => Get(connection, database).HasUserObjects, ct);
 
     public Task SetRecoveryModelAsync(SqlConnection connection, string database, string recoveryModel, CancellationToken ct = default)
-    {
-        Calls.Add($"recovery {Server(connection)} {database} {recoveryModel}");
-        Get(connection, database).RecoveryModel = recoveryModel;
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, recoveryModel], () =>
+        {
+            Calls.Add($"recovery {Server(connection)} {database} {recoveryModel}");
+            Get(connection, database).RecoveryModel = recoveryModel;
+        }, ct);
 
     public Task SetCompatibilityLevelAsync(SqlConnection connection, string database, int level, CancellationToken ct = default)
-    {
-        Calls.Add($"compat {Server(connection)} {database} {level}");
-        Get(connection, database).CompatibilityLevel = level;
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, level], () =>
+        {
+            Calls.Add($"compat {Server(connection)} {database} {level}");
+            Get(connection, database).CompatibilityLevel = level;
+        }, ct);
 
     public Task<bool> LoginExistsAsync(SqlConnection connection, string login, CancellationToken ct = default)
-        => Task.FromResult(Logins.Contains(login));
+        => Reply([connection, login], () => Logins.Contains(login), ct);
 
     public Task SetOwnerAsync(SqlConnection connection, string database, string login, CancellationToken ct = default)
-    {
-        Calls.Add($"owner {Server(connection)} {database} {login}");
-        Get(connection, database).Owner = login;
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, login], () =>
+        {
+            Calls.Add($"owner {Server(connection)} {database} {login}");
+            Get(connection, database).Owner = login;
+        }, ct);
 
     public Task<List<DatabaseFileInfo>> GetFilesAsync(SqlConnection connection, string database, CancellationToken ct = default)
-    {
-        var d = Get(connection, database);
-        return Task.FromResult(new List<DatabaseFileInfo>
+        => Reply<List<DatabaseFileInfo>>([connection, database], () =>
         {
-            new(database, 0, d.DataSize, d.DataGrowth, false, -1, AvailableBytes),
-            new(database + "_log", 1, d.LogSize, d.LogGrowth, false, -1, AvailableBytes),
-        });
-    }
+            var d = Get(connection, database);
+            return new List<DatabaseFileInfo>
+            {
+                new(database, 0, d.DataSize, d.DataGrowth, false, -1, AvailableBytes),
+                new(database + "_log", 1, d.LogSize, d.LogGrowth, false, -1, AvailableBytes),
+            };
+        }, ct);
 
     public Task ModifyFileAsync(SqlConnection connection, string database, string logicalName, long? sizeBytes, long? growth,
         bool growthIsPercent, long? maxSizeBytes, CancellationToken ct = default)
-    {
-        Calls.Add($"file {Server(connection)} {database} {logicalName} size={sizeBytes} growth={growth}{(growthIsPercent ? "%" : "")} max={maxSizeBytes}");
-        if (FailNextGrowth && sizeBytes is not null)
+        => Reply([connection, database, logicalName, sizeBytes, growth, growthIsPercent, maxSizeBytes], () =>
         {
-            FailNextGrowth = false;
-            throw SqlExceptions.WithNumbers(5149);
-        }
-        var d = Get(connection, database);
-        var isLog = logicalName.EndsWith("_log", StringComparison.Ordinal);
-        if (sizeBytes is { } size)
-            if (isLog) d.LogSize = size; else d.DataSize = size;
-        if (growth is { } g && !growthIsPercent)
-            if (isLog) d.LogGrowth = g; else d.DataGrowth = g;
-        return Task.CompletedTask;
-    }
+            Calls.Add($"file {Server(connection)} {database} {logicalName} size={sizeBytes} growth={growth}{(growthIsPercent ? "%" : "")} max={maxSizeBytes}");
+            if (FailNextGrowth && sizeBytes is not null)
+            {
+                FailNextGrowth = false;
+                throw SqlExceptions.WithNumbers(5149);
+            }
+            var d = Get(connection, database);
+            var isLog = logicalName.EndsWith("_log", StringComparison.Ordinal);
+            if (sizeBytes is { } size)
+                if (isLog) d.LogSize = size; else d.DataSize = size;
+            if (growth is { } g && !growthIsPercent)
+                if (isLog) d.LogGrowth = g; else d.DataGrowth = g;
+        }, ct);
 
     public long AvailableBytes { get; set; } = 50L << 30;
     public bool FailNextGrowth { get; set; }
 
     public Task ReleaseFailedGrowthAsync(SqlConnection connection, string database, string logicalName, long sizeBytes, CancellationToken ct = default)
-    {
-        Calls.Add($"release {Server(connection)} {database} {logicalName} {sizeBytes}");
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database, logicalName, sizeBytes], () => Calls.Add($"release {Server(connection)} {database} {logicalName} {sizeBytes}"), ct);
 
     public Task<string> DropOrphanCopyAsync(SqlConnection connection, string database, string folder, string fileName, CancellationToken ct = default)
-    {
-        Calls.Add($"orphan {Server(connection)} {database} {folder}/{fileName}");
-        Databases.Remove((Server(connection), database));
-        return Task.FromResult($"{folder}/{fileName}");
-    }
+        => Reply<string>([connection, database, folder, fileName], () =>
+        {
+            Calls.Add($"orphan {Server(connection)} {database} {folder}/{fileName}");
+            Databases.Remove((Server(connection), database));
+            return $"{folder}/{fileName}";
+        }, ct);
 
     public Task DropDatabaseAsync(SqlConnection connection, string database, CancellationToken ct = default)
-    {
-        Calls.Add($"drop {Server(connection)} {database}");
-        Databases.Remove((Server(connection), database));
-        return Task.CompletedTask;
-    }
+        => Reply([connection, database], () =>
+        {
+            Calls.Add($"drop {Server(connection)} {database}");
+            Databases.Remove((Server(connection), database));
+        }, ct);
 }

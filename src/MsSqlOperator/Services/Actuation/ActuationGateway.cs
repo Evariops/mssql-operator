@@ -37,7 +37,9 @@ public sealed class ActuationGateway(ActuationPolicy policy, PlanStore plans, IK
                 {
                     logger?.LogWarning("Stale epoch {Epoch} on {Scope} (stamped {Stamped}) — Shadow: the command ran; raising the epoch",
                         epoch.Current, scope, stamped);
-                    await epoch.RaiseAboveAsync(stamped, ct);
+                    // Not waited for: a failover is confirming its promotion, and with the API server
+                    // away the retries of this write last 16 s.
+                    _ = RaiseEpochAsync(stamped, ct);
                 }
             }
             catch (SqlServer.StaleEpochException ex)
@@ -53,6 +55,37 @@ public sealed class ActuationGateway(ActuationPolicy policy, PlanStore plans, IK
                 await effect(ct);
             }
         };
+    }
+
+    private async Task RaiseEpochAsync(long stamped, CancellationToken ct)
+    {
+        try
+        {
+            await epoch!.RaiseAboveAsync(stamped, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger?.LogWarning(ex, "Could not raise the epoch above {Stamped}; the next stamped command tries again", stamped);
+        }
+    }
+
+    /// <summary>
+    /// Readies the epoch stamp of a server ahead of <see cref="Stamped"/>: its table is checked on the
+    /// first use of a server, which would otherwise happen while a failover has paused the writes. Best
+    /// effort, the stamp checks again.
+    /// </summary>
+    public async Task PrepareStampAsync(IKubernetesObject<V1ObjectMeta> owner, Microsoft.Data.SqlClient.SqlConnection connection, CancellationToken ct)
+    {
+        if (stamper is null || epoch is null || epochMode?.Invoke(owner) is null)
+            return;
+        try
+        {
+            await stamper.PrepareAsync(connection, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger?.LogDebug(ex, "The epoch table is not ready yet");
+        }
     }
 
     public const string ApproveAnnotation = "mssql-operator.evariops.com/approve";
@@ -141,7 +174,7 @@ public sealed class ActuationGateway(ActuationPolicy policy, PlanStore plans, IK
         var rest = approvals.Where(a => a != id).ToList();
         try
         {
-            await PatchAsync((dynamic)owner, rest, ct);
+            await PatchAsync(owner, new Dictionary<string, string?> { [ApproveAnnotation] = rest.Count == 0 ? null : string.Join(',', rest) }, ct);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -149,8 +182,21 @@ public sealed class ActuationGateway(ActuationPolicy policy, PlanStore plans, IK
         }
     }
 
-    private Task PatchAsync<T>(T owner, List<string> rest, CancellationToken ct) where T : class, IKubernetesObject<V1ObjectMeta>
-        => client!.PatchMetadataAsync(owner, new Dictionary<string, string?> { [ApproveAnnotation] = rest.Count == 0 ? null : string.Join(',', rest) }, ct);
+    /// <summary>The client finds the API path of an object in its static type. The kinds are those of
+    /// <see cref="AutomationOf"/>.</summary>
+    private Task PatchAsync(IKubernetesObject<V1ObjectMeta> owner, Dictionary<string, string?> annotations, CancellationToken ct) => owner switch
+    {
+        Entities.V1Alpha1.SqlAvailabilityGroup r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlAvailabilityGroupDatabase r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlInstance r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlUser r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlAgentJob r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlStoredProcedure r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlTdeCertificate r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlConfiguration r => client!.PatchMetadataAsync(r, annotations, ct),
+        Entities.V1Alpha1.SqlDatabase r => client!.PatchMetadataAsync(r, annotations, ct),
+        _ => throw new NotSupportedException($"{owner.GetType().Name} carries no approval"),
+    };
 
     /// <summary>spec.automation of an operator resource; null for anything else (a pod), which then
     /// runs under the operator's ceiling.</summary>

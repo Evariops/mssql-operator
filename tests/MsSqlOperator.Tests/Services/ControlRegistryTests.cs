@@ -122,6 +122,25 @@ public class ControlRegistryTests
     }
 
     [Fact]
+    public async Task Mirror_Shadow_WritesFollowEachOther_WithoutBeingWaitedFor()
+    {
+        var mirror = new ControlMirror(_registry, new OperatorOptions { SafetyLevelMax = 1 }, NullLogger<ControlMirror>.Instance);
+        var failover = new AgLastFailoverStatus { Timestamp = DateTime.UnixEpoch, From = "sales-0", To = "sales-1" };
+        var api = _k8s.Hold(nameof(FakeKubernetesClient.GetAsync));
+
+        var begun = mirror.BeginAsync(Ag(), failover, CancellationToken.None);
+        var completed = mirror.CompleteAsync(Ag(), failover, CancellationToken.None);
+        await api.WaitForAsync(1);
+        Assert.False(begun.IsCompleted);
+        Assert.Equal(1, api.Waiting); // the end does not overtake the beginning
+        api.Open();
+        await completed;
+
+        Assert.False(mirror.Enforces(Ag()));
+        Assert.Null((await _registry.GetAsync("ag-sales", "db", CancellationToken.None))!.Spec.Intent);
+    }
+
+    [Fact]
     public async Task Mirror_DataLossFailover_RecordsItsDivergenceInTheRegistry()
     {
         var mirror = new ControlMirror(_registry, new OperatorOptions { SafetyLevelMax = 1 }, NullLogger<ControlMirror>.Instance);
@@ -133,6 +152,26 @@ public class ControlRegistryTests
         var record = (await _registry.GetAsync("ag-sales", "db", CancellationToken.None))!;
         Assert.Null(record.Spec.Intent);
         Assert.Equal("dv-20261028080000-sales-1", Assert.Single(record.Spec.OpenDivergences!).Id);
+    }
+
+    [Fact]
+    public async Task Sweeper_AResourceTheWatchShows_IsNotRead()
+    {
+        var cache = new FakeResourceCache();
+        cache.Set(Ag());
+        var sweeper = new ControlRecordSweeper(_registry, _k8s, NullLogger<ControlRecordSweeper>.Instance, cache);
+        SqlControlRecord Record(string name) => new()
+        {
+            Metadata = new V1ObjectMeta { Name = $"ag-{name}", NamespaceProperty = "db" },
+            Spec = new SqlControlRecordSpec { Owner = new ControlOwner { Kind = "SqlAvailabilityGroup", Name = name } },
+        };
+
+        Assert.True(await sweeper.StillNeededAsync(Record("sales"), CancellationToken.None));
+        Assert.Empty(_k8s.GetCalls);
+
+        // One it does not show is looked for on the API server, never deleted on the word of a watch.
+        _k8s.SetGet("late", "db", Ag());
+        Assert.True(await sweeper.StillNeededAsync(Record("late"), CancellationToken.None));
     }
 
     [Theory]

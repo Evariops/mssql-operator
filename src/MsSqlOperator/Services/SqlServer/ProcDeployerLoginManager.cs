@@ -110,9 +110,10 @@ public class ProcDeployerLoginManager(
 
         var sid = await sqlUserManager.GetLoginSidAsync(saConnection, LoginName, ct);
         // The replicas opened at once, in the probe profile. One that is briefly unreachable
-        // is reconciled on the next deployment; the deploy itself targets the primary.
+        // is reconciled on the next deployment; the deploy itself targets the primary, done above.
         var failed = await TargetConnections.ForEveryServerAsync(target, connectionFactory, kubernetesClient,
-            (conn, replica) => EnsureLoginOnAsync(conn, password, sid, replica ?? target.Name, ct), ct);
+            (conn, replica) => EnsureLoginOnAsync(conn, password, sid, replica ?? target.Name, ct), ct,
+            exceptHost: saConnection.DataSource.Split(',')[0]);
         foreach (var (replica, error) in failed)
             logger.LogWarning("Could not ensure deployer login on AG replica {Replica}: {Error}", replica, error);
     }

@@ -189,7 +189,7 @@ public class CrdGeneratedSchemaMatchesCommittedTests(ITestOutputHelper output)
     private static string FindRepoRoot()
     {
         var dir = AppContext.BaseDirectory;
-        while (dir is not null && !Directory.Exists(Path.Combine(dir, ".git")))
+        while (dir is not null && !Path.Exists(Path.Combine(dir, ".git")))
             dir = Directory.GetParent(dir)?.FullName;
         return dir ?? throw new InvalidOperationException("Could not find repository root (.git directory).");
     }

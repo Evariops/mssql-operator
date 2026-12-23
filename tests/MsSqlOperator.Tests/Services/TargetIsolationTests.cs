@@ -1,5 +1,6 @@
 using k8s.Models;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 using MsSqlOperator.Core.Safety;
 using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
@@ -29,11 +30,25 @@ public class TargetIsolationTests
     }
 
     [Fact]
-    public void CircuitBreaker_Shadow_NeverRefuses()
+    public void CircuitBreaker_Shadow_SaysWhatItWouldRefuse_NeverRefuses()
     {
-        var health = new EndpointHealth(SwitchMode.Shadow);
+        var log = new RecordingLogger();
+        var health = new EndpointHealth(SwitchMode.Shadow, logger: log);
+
         health.MarkDown("ag-1", "unreachable");
-        health.Check("ag-1");
+        health.Check("ag-1"); // does not throw
+        health.Check("ag-2");
+
+        Assert.Contains("ag-1 would fail fast (unreachable)", Assert.Single(log.Messages));
+    }
+
+    private sealed class RecordingLogger : ILogger<EndpointHealth>
+    {
+        public readonly List<string> Messages = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            => Messages.Add(formatter(state, exception));
     }
 
     [Fact]
@@ -112,4 +127,58 @@ public class TargetIsolationTests
     }
 
     private sealed class SqlTimeoutStub() : TimeoutException("connect timeout");
+
+    [Fact]
+    public async Task Limiter_BusyTarget_AnswersNoAfterItsPatience_AndGivesTheSlotOnceFree()
+    {
+        var limiter = new TargetLimiter();
+        await using var one = await limiter.ForTargetAsync(TargetKinds.Instance, "db", "sql", CancellationToken.None);
+        await using var two = await limiter.TryForTargetAsync(TargetKinds.Instance, "db", "sql", CancellationToken.None);
+        Assert.NotNull(two);
+
+        Assert.Null(await limiter.TryForTargetAsync(TargetKinds.Instance, "db", "sql", CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+
+        await one.DisposeAsync();
+        await using var three = await limiter.TryForTargetAsync(TargetKinds.Instance, "db", "sql", CancellationToken.None);
+        Assert.NotNull(three);
+    }
+
+    [Fact]
+    public async Task Limiter_ForgottenTarget_DoesNotBreakThePassThatHoldsASlot()
+    {
+        var limiter = new TargetLimiter();
+        var held = await limiter.ForTargetAsync(TargetKinds.Instance, "db", "sql", CancellationToken.None);
+        limiter.ForgetTarget(TargetKinds.Instance, "db", "sql");
+        await held.DisposeAsync();
+    }
+
+    [Fact]
+    public void Progress_LeavesATargetAlone_OnlyAfterAnIncompletePass_ForTheSameWork_AndNotForLong()
+    {
+        var clock = new FakeTimeProvider();
+        var progress = new TargetProgress(clock);
+        progress.Converged("uid", "a", "spec-1");
+        Assert.False(progress.IsDone("uid", "a", "spec-1")); // the pass is not over
+
+        progress.EndPass("uid", complete: false);
+        Assert.True(progress.IsDone("uid", "a", "spec-1"));
+        Assert.False(progress.IsDone("uid", "a", "spec-2"));
+        Assert.False(progress.IsDone("uid", "b", "spec-1"));
+        Assert.False(progress.IsDone("other", "a", "spec-1"));
+
+        clock.Advance(TargetProgress.Fresh);
+        Assert.False(progress.IsDone("uid", "a", "spec-1"));
+
+        progress.Converged("uid", "a", "spec-1");
+        progress.EndPass("uid", complete: true);
+        Assert.False(progress.IsDone("uid", "a", "spec-1"));
+    }
+
+    [Fact]
+    public void Progress_Fingerprint_TellsTheParts()
+    {
+        Assert.NotEqual(TargetProgress.Fingerprint("ab", "c"), TargetProgress.Fingerprint("a", "bc"));
+        Assert.NotEqual(TargetProgress.Fingerprint("a", null), TargetProgress.Fingerprint("a", ""));
+    }
 }

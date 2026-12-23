@@ -1,11 +1,22 @@
+using System.Text.RegularExpressions;
 using MsSqlOperator.Operator.Webhooks;
 using MsSqlOperator.Entities.V1Alpha1;
 
 namespace MsSqlOperator.Validators;
 
 [ValidationWebhook(typeof(SqlTdeCertificate))]
-public class SqlTdeCertificateValidator : ValidationWebhook<SqlTdeCertificate>
+public partial class SqlTdeCertificateValidator : ValidationWebhook<SqlTdeCertificate>
 {
+    private static readonly string[] MissingPolicies = ["Ignore", "Warn", "Fail"];
+    // No TRIPLE_DES_3KEY (deprecated, 64-bit blocks).
+    private static readonly string[] Algorithms = ["AES_128", "AES_192", "AES_256"];
+    private static readonly string[] NonEncryptedPolicies = ["Encrypt", "Skip", "Warn", "Fail"];
+    private static readonly string[] Triggers = ["ManualOnly", "ManualOrInterval", "OnSourceCandidate"];
+    private static readonly string[] ApprovalModes = ["Manual", "AutomaticWhenSafe"];
+
+    [GeneratedRegex(@"^[a-z0-9]([-a-z0-9]*[a-z0-9])?\z")]
+    private static partial Regex DnsLabel();
+
     public override ValidationResult Create(SqlTdeCertificate entity, bool dryRun) => Validate(entity, null);
     public override ValidationResult Update(SqlTdeCertificate oldEntity, SqlTdeCertificate entity, bool dryRun)
     {
@@ -29,7 +40,7 @@ public class SqlTdeCertificateValidator : ValidationWebhook<SqlTdeCertificate>
 
         // logicalName is injected into Secret name templates — enforce DNS-1123 so
         // the generated Secret names are valid instead of failing at runtime.
-        if (!System.Text.RegularExpressions.Regex.IsMatch(cert.LogicalName, "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$") || cert.LogicalName.Length > 63)
+        if (!DnsLabel().IsMatch(cert.LogicalName) || cert.LogicalName.Length > 63)
             return Fail("certificate.logicalName must be a DNS-1123 label (lowercase alphanumerics and '-', max 63 chars): it becomes part of Secret names", 422);
 
         // SQL-side certificate names reach DDL — restrict them upfront.
@@ -117,21 +128,15 @@ public class SqlTdeCertificateValidator : ValidationWebhook<SqlTdeCertificate>
         if (!selector.AllUserDatabases && selector.Names is not { Count: > 0 } && selector.NamePatterns is not { Count: > 0 })
             return Fail("databases.selector must specify allUserDatabases, names, or namePatterns", 422);
 
-        //
-        var validMissingPolicies = new[] { "Ignore", "Warn", "Fail" };
-        if (!validMissingPolicies.Contains(selector.MissingDatabasePolicy))
-            return Fail($"databases.selector.missingDatabasePolicy must be one of: {string.Join(", ", validMissingPolicies)}", 422);
+        if (!MissingPolicies.Contains(selector.MissingDatabasePolicy))
+            return Fail($"databases.selector.missingDatabasePolicy must be one of: {string.Join(", ", MissingPolicies)}", 422);
 
         var policy = entity.Spec.Databases.Policy;
-        // No TRIPLE_DES_3KEY (deprecated, 64-bit blocks).
-        var validAlgorithms = new[] { "AES_128", "AES_192", "AES_256" };
-        if (!validAlgorithms.Contains(policy.EncryptionAlgorithm))
-            return Fail($"databases.policy.encryptionAlgorithm must be one of: {string.Join(", ", validAlgorithms)}", 422);
+        if (!Algorithms.Contains(policy.EncryptionAlgorithm))
+            return Fail($"databases.policy.encryptionAlgorithm must be one of: {string.Join(", ", Algorithms)}", 422);
 
-        //
-        var validNonEncPolicies = new[] { "Encrypt", "Skip", "Warn", "Fail" };
-        if (!validNonEncPolicies.Contains(policy.NonEncryptedDatabasePolicy))
-            return Fail($"databases.policy.nonEncryptedDatabasePolicy must be one of: {string.Join(", ", validNonEncPolicies)}", 422);
+        if (!NonEncryptedPolicies.Contains(policy.NonEncryptedDatabasePolicy))
+            return Fail($"databases.policy.nonEncryptedDatabasePolicy must be one of: {string.Join(", ", NonEncryptedPolicies)}", 422);
 
         // Rotation validation
         var rotation = entity.Spec.Rotation;
@@ -141,10 +146,8 @@ public class SqlTdeCertificateValidator : ValidationWebhook<SqlTdeCertificate>
             if (rotation.Mode != "ProtectorOnly" && rotation.Mode != "ProtectorAndDekRegenerate")
                 return Fail("rotation.mode must be 'ProtectorOnly' or 'ProtectorAndDekRegenerate'", 422);
 
-            //
-            var validTriggers = new[] { "ManualOnly", "ManualOrInterval", "OnSourceCandidate" };
-            if (!validTriggers.Contains(rotation.Trigger))
-                return Fail($"rotation.trigger must be one of: {string.Join(", ", validTriggers)}", 422);
+            if (!Triggers.Contains(rotation.Trigger))
+                return Fail($"rotation.trigger must be one of: {string.Join(", ", Triggers)}", 422);
 
             //
             if (rotation.MaxParallelTargets < 1)
@@ -162,10 +165,8 @@ public class SqlTdeCertificateValidator : ValidationWebhook<SqlTdeCertificate>
             if (rotation.DekRegeneration != null && rotation.DekRegeneration.MaxParallelDatabasesPerTarget < 1)
                 return Fail("rotation.dekRegeneration.maxParallelDatabasesPerTarget must be >= 1", 422);
 
-            //
-            var validApprovalModes = new[] { "Manual", "AutomaticWhenSafe" };
-            if (!validApprovalModes.Contains(rotation.Retirement.ApprovalMode))
-                return Fail($"rotation.retirement.approvalMode must be one of: {string.Join(", ", validApprovalModes)}", 422);
+            if (!ApprovalModes.Contains(rotation.Retirement.ApprovalMode))
+                return Fail($"rotation.retirement.approvalMode must be one of: {string.Join(", ", ApprovalModes)}", 422);
 
             // The operator never drops a superseded certificate (status condition
             // CertificateRetirement=NotImplemented) — the retirement knobs that promise otherwise are refused.

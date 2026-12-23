@@ -6,6 +6,7 @@ using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
 using MsSqlOperator.Finalizers;
 using MsSqlOperator.Services.Actuation;
+using MsSqlOperator.Services.ConnectionFactory;
 using MsSqlOperator.Tests.Fakes;
 
 namespace MsSqlOperator.Tests.Finalizers;
@@ -19,12 +20,14 @@ public class SqlDatabaseFinalizerTests
     private readonly FakeSqlDatabaseManager _dbs = new();
     private readonly FakeTargetResolver _resolver = new();
     private readonly FakeEventPublisher _events = new();
+    private readonly FakeSqlConnectionFactory _connections = new();
+    private readonly TargetLimiter _limiter = new();
     private readonly SqlDatabaseFinalizer _sut;
 
     public SqlDatabaseFinalizerTests()
     {
-        _sut = new SqlDatabaseFinalizer(NullLogger<SqlDatabaseFinalizer>.Instance, _k8s, new FakeSqlConnectionFactory(), _dbs,
-            _resolver, _events);
+        _sut = new SqlDatabaseFinalizer(NullLogger<SqlDatabaseFinalizer>.Instance, _k8s, _connections, _dbs,
+            _resolver, _events, targetLimiter: _limiter);
     }
 
     private static string Replica(int i) => $"orders-{i}.orders-headless.sql.svc.cluster.local";
@@ -180,5 +183,70 @@ public class SqlDatabaseFinalizerTests
         await Assert.ThrowsAsync<ActionWithheldException>(() => _sut.FinalizeAsync(entity, CancellationToken.None));
 
         Assert.NotNull(_dbs.Find(InstanceHost, "Data"));
+    }
+
+    [Fact]
+    public async Task ManagedResource_IsReadByItsName_AndNotAtAllOnAnInstance()
+    {
+        Ag();
+        var entity = Entity("Retain", onAg: true);
+        _k8s.SetGet("the-db", Ns, Managed(entity));
+        await _sut.FinalizeAsync(entity, CancellationToken.None);
+        Assert.Single(_k8s.PatchMetadataCalls);
+        _k8s.GetCalls.Clear();
+
+        await _sut.FinalizeAsync(Entity("Retain"), CancellationToken.None);
+
+        Assert.Empty(_k8s.ListCalls);
+        Assert.Empty(_k8s.GetCalls);
+    }
+
+    [Fact]
+    public async Task ResourceOfTheSameName_ManagedByAnother_IsNotReleased()
+    {
+        Ag();
+        var other = Entity("Retain", onAg: true);
+        other.Metadata.Uid = "uid-other";
+        _k8s.SetGet("the-db", Ns, Managed(other));
+        _k8s.SetList<SqlAvailabilityGroupDatabase>([Managed(other)]);
+
+        await _sut.FinalizeAsync(Entity("Retain", onAg: true), CancellationToken.None);
+
+        Assert.Empty(_k8s.PatchMetadataCalls);
+    }
+
+    [Fact]
+    public async Task Delete_OnAnAg_OpensTheSecondariesTogether_AndReportsTheUnreachableOne()
+    {
+        Ag();
+        var entity = Entity("Delete", onAg: true);
+        _dbs.Add(Replica(0), "Data", d => d.OwnerTag = SqlDatabaseController.OwnerTag(entity));
+        _dbs.Add(Replica(2), "Data", d => d.State = "RESTORING");
+        _connections.ConnectionForHost = h => h == Replica(1) ? throw new InvalidOperationException("down") : new($"Server={h}");
+        var opening = _connections.Hold("OpenAsync");
+
+        var pass = _sut.FinalizeAsync(entity, CancellationToken.None);
+        await opening.WaitForAsync(2);
+        opening.Open();
+        var result = await pass;
+
+        Assert.True(result.IsSuccess);
+        Assert.Empty(_dbs.Databases);
+        // The retries stay: nothing comes back later for a replica missed here.
+        Assert.All(_connections.ProfileCalls, c => Assert.Equal(SqlProfile.Ddl, c.Profile));
+        Assert.Contains("orders-1", Assert.Single(_events.Calls, e => e.Reason == "SqlArtifactsOrphaned").Message);
+    }
+
+    [Fact]
+    public async Task Delete_BusyTarget_WaitsWithoutTouchingIt()
+    {
+        Instance();
+        await using var one = await _limiter.ForTargetAsync(TargetKinds.Instance, Ns, "reporting", CancellationToken.None);
+        await using var two = await _limiter.ForTargetAsync(TargetKinds.Instance, Ns, "reporting", CancellationToken.None);
+
+        var result = await _sut.FinalizeAsync(Entity("Delete"), CancellationToken.None);
+
+        Assert.False(result.IsSuccess);
+        Assert.Empty(_connections.Calls);
     }
 }

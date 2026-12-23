@@ -14,6 +14,14 @@ public class BreakoutOptions
     public string PodSelectorAg { get; set; } = "mssql-operator.evariops.com/ag";
     public string FencingDriver { get; set; } = "volumeattachment";
     public int MaxConcurrentFencing { get; set; } = 3;
+
+    /// <summary>
+    /// Longest grace period given to the pod of an unreachable AG primary that a failover fences
+    /// (its own terminationGracePeriodSeconds when shorter). A frozen primary uses it in full, without
+    /// a writer; one that still answers stops within seconds. The kubelet confirms the stop whatever
+    /// the value: raise it to let a slow but live primary finish its preStop CHECKPOINT (up to 15 s).
+    /// </summary>
+    public int FencingGracePeriodSeconds { get; set; } = 10;
     public string BlacklistConfigMapName { get; set; } = "mssql-failover-blacklist";
     public string BlacklistConfigMapNamespace { get; set; } = "default";
 

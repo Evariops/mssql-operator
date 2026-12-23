@@ -51,6 +51,53 @@ public class SqlTdeManagerTests(SqlServerFixture fixture)
         }
     }
 
+    [Fact]
+    public async Task EncryptionAndRegenerationsOwed_AreReadForEveryDatabaseAtOnce()
+    {
+        await using var connection = await fixture.CreateConnectionAsync();
+        var manager = new SqlTdeManager();
+        if (!await manager.MasterKeyExistsAsync(connection))
+            await manager.CreateMasterKeyAsync(connection, "M@sterK3y!");
+        await manager.OpenMasterKeyAsync(connection, "M@sterK3y!");
+        var suffix = $"{Guid.NewGuid():N}"[..8];
+        var certificate = $"TdeAll_{suffix}";
+        await manager.CreateCertificateAsync(connection, certificate, "Batched reads", null);
+
+        // Names to quote, and a collation the other databases do not have.
+        string encrypted = $"it's]enc_{suffix}", owed = $"owed_{suffix}", plain = $"plain_{suffix}";
+        string[] databases = [encrypted, owed, plain];
+        foreach (var db in databases)
+            await ExecAsync(connection, $"CREATE DATABASE {SqlQuoting.QuoteIdentifier(db)}{(db == owed ? " COLLATE Latin1_General_BIN2" : "")}");
+        try
+        {
+            await manager.EnableDatabaseEncryptionAsync(connection, encrypted, certificate, "AES_256");
+            connection.ChangeDatabase("master");
+            await manager.SetDekRegenerationDueAsync(connection, owed, true);
+
+            var all = await manager.GetDatabaseEncryptionsAsync(connection);
+
+            var thumbprint = await manager.GetCertificateThumbprintAsync(connection, certificate);
+            Assert.Equal(thumbprint, all[encrypted].ProtectorThumbprint);
+            Assert.Contains(all[encrypted].State, new[] { "EncryptionInProgress", "Encrypted" });
+            Assert.DoesNotContain(plain, all.Keys);
+            Assert.Equal(thumbprint, (await manager.GetDatabaseEncryptionAsync(connection, encrypted))?.ProtectorThumbprint);
+            Assert.Null(await manager.GetDatabaseEncryptionAsync(connection, plain));
+
+            Assert.Equal([owed], await manager.GetDekRegenerationsDueAsync(connection, databases));
+
+            // One database that cannot be read fails the read of all: the caller then asks one by one.
+            await ExecAsync(connection, $"ALTER DATABASE {SqlQuoting.QuoteIdentifier(plain)} SET OFFLINE");
+            await Assert.ThrowsAsync<Microsoft.Data.SqlClient.SqlException>(() => manager.GetDekRegenerationsDueAsync(connection, databases));
+            Assert.True(await manager.IsDekRegenerationDueAsync(connection, owed));
+        }
+        finally
+        {
+            connection.ChangeDatabase("master");
+            foreach (var db in databases)
+                await ExecAsync(connection, $"DROP DATABASE {SqlQuoting.QuoteIdentifier(db)}");
+        }
+    }
+
     private static async Task ExecAsync(Microsoft.Data.SqlClient.SqlConnection connection, string sql)
     {
         await using var cmd = connection.CreateCommand();

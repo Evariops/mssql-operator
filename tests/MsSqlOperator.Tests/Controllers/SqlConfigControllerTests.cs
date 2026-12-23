@@ -4,6 +4,9 @@ using Microsoft.Extensions.Logging.Abstractions;
 using MsSqlOperator.Controllers;
 using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
+using MsSqlOperator.Operator.Abstractions;
+using MsSqlOperator.Services.ConnectionFactory;
+using MsSqlOperator.Services.Kubernetes;
 using MsSqlOperator.Services.Metrics;
 using MsSqlOperator.Services.SqlServer;
 using MsSqlOperator.Tests.Fakes;
@@ -19,13 +22,16 @@ public class SqlConfigControllerTests
     private readonly FakeKubernetesClient _k8s = new();
     private readonly FakeSqlConnectionFactory _connFactory = new();
     private readonly FakeSqlServerManager _sqlServer = new();
+    private readonly FakeDatabaseMailManager _mail = new();
+    private readonly FakeEventPublisher _events = new();
+    private readonly FakeTimeProvider _clock = new();
+    private readonly TargetLimiter _limiter = new();
     private readonly SqlConfigController _controller;
 
     public SqlConfigControllerTests()
     {
-        // The Database Mail manager is only used when spec.databaseMail is set (never here).
         _controller = new SqlConfigController(NullLogger<SqlConfigController>.Instance, _k8s, _connFactory, _sqlServer,
-            null!, new OperatorMetrics(), new FakeEventPublisher());
+            _mail, new OperatorMetrics(), _events, _clock, targetLimiter: _limiter, progress: new TargetProgress(_clock));
         _k8s.SetGet("sa", "default", new V1Secret { Data = new Dictionary<string, byte[]> { ["password"] = Encoding.UTF8.GetBytes("pw") } });
     }
 
@@ -217,5 +223,277 @@ public class SqlConfigControllerTests
 
         Assert.Equal(["sales/sales-0", "solo"], ledger.Instances.Order().ToList());
         Assert.Equal([1222], ledger.TraceFlags("sales/sales-0"));
+    }
+
+    // ── What a pass costs ───────────────────────────────────────
+
+    private static SqlAvailabilityGroup Ag(string name, Action<SqlAvailabilityGroupSpec>? configure = null)
+    {
+        var spec = new SqlAvailabilityGroupSpec
+        {
+            Replicas = new AgReplicaTopologySpec { Count = 3 },
+            SaPasswordSecretRef = Sa,
+            InstanceTemplate = new AgInstanceTemplateSpec { ConfigurationRef = new ResourceReference { Name = "cfg" } },
+        };
+        configure?.Invoke(spec);
+        return new SqlAvailabilityGroup { Metadata = new V1ObjectMeta { Name = name, NamespaceProperty = "default" }, Spec = spec };
+    }
+
+    private static string InstanceHost(string name) => $"{name}-0.{name}.default.svc.cluster.local";
+
+    private static string? ConditionOf(SqlConfiguration config, string type) => config.Status!.Conditions?.SingleOrDefault(c => c.Type == type)?.Status;
+
+    private async Task<ReconciliationResult<SqlConfiguration>> PassAsync(SqlConfiguration config)
+    {
+        config.Metadata.Uid = "uid-1";
+        return await _controller.ReconcileAsync(config, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task PassThatChangesNothing_ReadsTheOptionsOnce_AndWritesNothing()
+    {
+        _k8s.SetList<SqlInstance>([Instance("sql", selected: true)]);
+        _sqlServer.Configured[MaxDop] = 0;
+        _sqlServer.Configured[SpConfigure.DatabaseMail] = 0;
+        var config = Config(new SpConfigureSpec { MaxDegreeOfParallelism = 4 });
+        config.Spec.DatabaseMail = new DatabaseMailSpec { Enabled = true };
+        await PassAsync(config);
+        // One RECONFIGURE for everything the server needs.
+        Assert.Equal([(MaxDop, 4), (SpConfigure.DatabaseMail, 1)], _sqlServer.SpConfigureCalls);
+        Assert.Equal(1, _sqlServer.Count("ApplyConfigurationAsync"));
+        Assert.Equal("ConfigurationApplied", Assert.Single(_events.Reasons));
+        _sqlServer.Journal.Clear();
+        _connFactory.Journal.Clear();
+        _events.Calls.Clear();
+
+        await PassAsync(config);
+
+        Assert.Equal(1, _connFactory.Count("OpenAsync"));
+        Assert.Equal(["SqlServerManager.GetConfigAsync"], _sqlServer.Journal.Names);
+        Assert.Empty(_events.Calls);
+    }
+
+    [Fact]
+    public async Task ValueArmedByADba_DoesNotStopTheRest_WhenDatabaseMailIsAlreadyOn()
+    {
+        _k8s.SetList<SqlInstance>([Instance("sql", selected: true)]);
+        _sqlServer.Configured[SpConfigure.DatabaseMail] = 1;
+        _sqlServer.PendingByOthers = [MaxDop];
+        var config = Config(new SpConfigureSpec());
+        config.Spec.DatabaseMail = new DatabaseMailSpec { Enabled = true };
+
+        await PassAsync(config);
+
+        Assert.Equal("Applied", config.Status!.Phase);
+        Assert.Equal(1, _mail.Count("ConfigureAsync"));
+    }
+
+    [Fact]
+    public async Task OptionThatNeedsARestart_IsSetOnce_AndSaidUntilTheRestart()
+    {
+        const string fillFactor = "fill factor (%)";
+        _k8s.SetList<SqlInstance>([Instance("sql", selected: true)]);
+        _sqlServer.StaticOptions.Add(fillFactor);
+        _sqlServer.Configured[fillFactor] = 0;
+        var config = Config(new SpConfigureSpec { Advanced = [new AdvancedConfigParam { Name = fillFactor, Value = 90 }] });
+
+        await PassAsync(config);
+        await PassAsync(config);
+
+        Assert.Equal([(fillFactor, 90)], _sqlServer.SpConfigureCalls);
+        Assert.Single(_events.Reasons, "RestartRequired");
+        Assert.Equal("Option(s) waiting for a restart: fill factor (%) on sql", config.Status!.Conditions!.Single(c => c.Type == "PendingRestart").Message);
+
+        _sqlServer.Configured[fillFactor] = 90; // restarted
+        await PassAsync(config);
+
+        Assert.Equal("False", ConditionOf(config, "PendingRestart"));
+        Assert.Single(_sqlServer.SpConfigureCalls);
+    }
+
+    [Fact]
+    public async Task ReplicasAreOpenedAtOnce_WithTheShortProfile()
+    {
+        _k8s.SetList<SqlAvailabilityGroup>([Ag("sales")]);
+        _sqlServer.Configured[MaxDop] = 0;
+        var opening = _connFactory.Hold("OpenAsync");
+
+        var pass = PassAsync(Config(new SpConfigureSpec { MaxDegreeOfParallelism = 4 }));
+        await opening.WaitForAsync(3);
+        opening.Open();
+        await pass;
+
+        Assert.All(_connFactory.ProfileCalls, c => Assert.Equal(SqlProfile.DdlFanout, c.Profile));
+        Assert.Equal(3, _sqlServer.SpConfigureCalls.Count);
+    }
+
+    [Fact]
+    public async Task DeadTarget_IsRetriedAlone_AndVisitedLast()
+    {
+        // "a" comes first by name; it no longer delays the healthy ones once it failed.
+        _k8s.SetList<SqlInstance>([Instance("a", selected: true), Instance("b", selected: true)]);
+        _sqlServer.Configured[MaxDop] = 0;
+        _connFactory.ConnectionForHost = h => h == InstanceHost("a") ? throw new InvalidOperationException("down") : new($"Server={h}");
+        var config = Config(new SpConfigureSpec { MaxDegreeOfParallelism = 4 });
+
+        await PassAsync(config);
+        Assert.Equal("PartiallyApplied", config.Status!.Phase);
+        Assert.Equal([InstanceHost("a"), InstanceHost("b")], _connFactory.ProfileCalls.Select(c => c.Host));
+        _connFactory.ProfileCalls.Clear();
+
+        await PassAsync(config); // 30 s later
+        Assert.Equal([InstanceHost("a")], _connFactory.ProfileCalls.Select(c => c.Host));
+        Assert.Equal(1, config.Status.AppliedInstances);
+        _connFactory.ProfileCalls.Clear();
+
+        _clock.Advance(TargetProgress.Fresh); // the healthy one is due again: a drift there is repaired
+        await PassAsync(config);
+        Assert.Equal([InstanceHost("b"), InstanceHost("a")], _connFactory.ProfileCalls.Select(c => c.Host));
+        _connFactory.ProfileCalls.Clear();
+
+        config.Metadata.Generation = 2;
+        await PassAsync(config);
+        Assert.Equal([InstanceHost("b"), InstanceHost("a")], _connFactory.ProfileCalls.Select(c => c.Host));
+    }
+
+    [Fact]
+    public async Task BusyTarget_IsLeftForALaterPass_AndTheStatusStands()
+    {
+        _k8s.SetList<SqlInstance>([Instance("sql", selected: true)]);
+        _sqlServer.Configured[MaxDop] = 0;
+        var config = Config(new SpConfigureSpec { MaxDegreeOfParallelism = 4 });
+        await PassAsync(config);
+        await using var one = await _limiter.ForTargetAsync(TargetKinds.Instance, "default", "sql", CancellationToken.None);
+        await using var two = await _limiter.ForTargetAsync(TargetKinds.Instance, "default", "sql", CancellationToken.None);
+        _connFactory.Calls.Clear();
+
+        var result = await PassAsync(config);
+
+        Assert.Empty(_connFactory.Calls);
+        Assert.InRange(result.RequeueAfter!.Value, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(7));
+        Assert.Equal("Applied", config.Status!.Phase);
+        Assert.Equal("True", ConditionOf(config, "Applied"));
+        Assert.Equal(1, config.Status.AppliedInstances);
+    }
+
+    [Fact]
+    public async Task TempDb_TakesFreeNames_InOneStatement()
+    {
+        // The image creates tempdev, tempdev2, tempdev3 and tempdev4: the first file added was named
+        // tempdev4, and the configuration never converged.
+        _k8s.SetList<SqlInstance>([Instance("sql", selected: true)]);
+        _sqlServer.TempDbFiles.AddRange([new("tempdev", "/var/opt/mssql/data/tempdb.mdf", true), new("templog", "/var/opt/mssql/data/templog.ldf", false),
+            new("tempdev2", "/var/opt/mssql/data/tempdb2.ndf", true), new("tempdev4", "/var/opt/mssql/data/tempdb4.ndf", true)]);
+        var config = Config(new SpConfigureSpec());
+        config.Spec.TempDb = new TempDbSpec { DataFiles = 6, InitialSizeMb = 64, AutoGrowthMb = 32 };
+
+        await PassAsync(config);
+        await PassAsync(config);
+
+        var added = Assert.Single(_sqlServer.ArgsFor("AddTempDbFilesAsync"));
+        Assert.Equal(["tempdev3", "tempdev5", "tempdev6"], (IEnumerable<string>)added[1]!);
+        Assert.Equal([64, 32, "/var/opt/mssql/data"], added[2..]);
+    }
+
+    [Fact]
+    public async Task SmtpSecret_IsReadOncePerPass_AndAMissingOneIsNotAnEmptyPassword()
+    {
+        _k8s.SetList<SqlAvailabilityGroup>([Ag("sales")]);
+        _sqlServer.Configured[SpConfigure.DatabaseMail] = 1;
+        _k8s.SetGet("smtp", "default", new V1Secret { Data = new Dictionary<string, byte[]> { ["password"] = "s3cret"u8.ToArray() } });
+        MailAccountSpec Account(string name, string? secret) => new()
+        {
+            Name = name,
+            Smtp = new SmtpSpec { Username = "relay", CredentialsSecretRef = secret is null ? null : new SecretReference { Name = secret, Key = "password" } },
+        };
+        var config = Config(new SpConfigureSpec());
+        config.Spec.DatabaseMail = new DatabaseMailSpec { Enabled = true, Accounts = [Account("one", "smtp"), Account("two", "smtp"), Account("lost", "gone"), Account("open", null)] };
+
+        await PassAsync(config);
+
+        Assert.Single(_k8s.GetCalls, c => c.Name == "smtp");
+        Assert.Single(_k8s.GetCalls, c => c.Name == "sa");
+        Assert.Equal(3, _mail.Count("ConfigureAsync"));
+        var passwords = (IReadOnlyDictionary<string, string?>)_mail.ArgsFor("ConfigureAsync").First()[3]!;
+        Assert.Equal(new Dictionary<string, string?> { ["one"] = "s3cret", ["two"] = "s3cret", ["open"] = null }, passwords.ToDictionary());
+    }
+
+    [Fact]
+    public async Task ConflictingConfiguration_IsRefused_OnlyWhenItSharesATarget()
+    {
+        _k8s.SetList<SqlInstance>([Instance("sql", selected: true)]);
+        _sqlServer.Configured[MaxDop] = 0;
+        var other = new SqlConfiguration
+        {
+            Metadata = new V1ObjectMeta { Name = "other", NamespaceProperty = "default" },
+            Spec = new SqlConfigurationSpec { SpConfigure = new SpConfigureSpec { MaxDegreeOfParallelism = 8 } },
+        };
+        _k8s.SetList<SqlConfiguration>([other]);
+        var config = Config(new SpConfigureSpec { MaxDegreeOfParallelism = 4 });
+
+        await PassAsync(config);
+        Assert.Equal("Applied", config.Status!.Phase);
+
+        var shared = Instance("sql", selected: true);
+        shared.Metadata.Labels = new Dictionary<string, string> { ["tier"] = "gold" };
+        _k8s.SetList<SqlInstance>([shared]);
+        other.Spec.TargetMatchLabels = new() { ["tier"] = "gold" };
+        await PassAsync(config);
+        Assert.Equal(Phases.Conflict, config.Status.Phase);
+
+        // The two agree: nothing to refuse.
+        other.Spec.SpConfigure.MaxDegreeOfParallelism = 4;
+        await PassAsync(config);
+        Assert.Equal("Applied", config.Status.Phase);
+    }
+
+    // ── Finalizer ───────────────────────────────────────────────
+
+    [Fact]
+    public async Task DeletedConfiguration_RestoresTheServersThatAnswer_AndComesBackForTheOthers()
+    {
+        _k8s.SetList<SqlAvailabilityGroup>([Ag("sales")]);
+        _sqlServer.Configured[MaxDop] = 4;
+        var down = true;
+        _connFactory.ConnectionForHost = h => down && h.StartsWith("sales-0.", StringComparison.Ordinal) ? throw new InvalidOperationException("down") : new($"Server={h}");
+        var config = Config(new SpConfigureSpec(), [.. Enumerable.Range(0, 3).Select(i => new OriginalSettingStatus { Instance = $"sales/sales-{i}", Option = MaxDop, Value = 0 })]);
+        var finalizer = new MsSqlOperator.Finalizers.SqlConfigurationFinalizer(
+            NullLogger<MsSqlOperator.Finalizers.SqlConfigurationFinalizer>.Instance, _k8s, _connFactory, _sqlServer, _events, targetLimiter: _limiter);
+
+        var result = await finalizer.FinalizeAsync(config, CancellationToken.None);
+
+        Assert.False(result.IsSuccess);
+        Assert.Contains("sales/sales-0: down", result.ErrorMessage);
+        Assert.Equal(2, _sqlServer.SpConfigureCalls.Count);
+        Assert.All(_connFactory.ProfileCalls, c => Assert.Equal(SqlProfile.DdlFanout, c.Profile));
+        Assert.Single(_k8s.GetCalls, c => c.Name == "sa");
+        Assert.Equal(["sales/sales-0"], config.Status!.OriginalSettings!.Select(o => o.Instance));
+
+        down = false;
+        _connFactory.ProfileCalls.Clear();
+        result = await finalizer.FinalizeAsync(config, CancellationToken.None);
+
+        Assert.True(result.IsSuccess);
+        Assert.StartsWith("sales-0.", Assert.Single(_connFactory.ProfileCalls).Host);
+        Assert.Equal(3, _sqlServer.SpConfigureCalls.Count);
+    }
+
+    [Fact]
+    public async Task DeletedConfiguration_BusyTarget_WaitsWithoutTouchingIt()
+    {
+        _k8s.SetList<SqlInstance>([Instance("sql", selected: true)]);
+        _sqlServer.Configured[MaxDop] = 4;
+        await using var one = await _limiter.ForTargetAsync(TargetKinds.Instance, "default", "sql", CancellationToken.None);
+        await using var two = await _limiter.ForTargetAsync(TargetKinds.Instance, "default", "sql", CancellationToken.None);
+        var config = Config(new SpConfigureSpec(), new OriginalSettingStatus { Instance = "sql", Option = MaxDop, Value = 0 });
+        config.Metadata.Annotations = new Dictionary<string, string> { ["mssql-operator.evariops.com/force-finalize"] = "true" };
+        var finalizer = new MsSqlOperator.Finalizers.SqlConfigurationFinalizer(
+            NullLogger<MsSqlOperator.Finalizers.SqlConfigurationFinalizer>.Instance, _k8s, _connFactory, _sqlServer, _events, targetLimiter: _limiter);
+
+        var result = await finalizer.FinalizeAsync(config, CancellationToken.None);
+
+        Assert.False(result.IsSuccess);
+        Assert.Empty(_connFactory.Calls);
+        Assert.Single(config.Status!.OriginalSettings!);
     }
 }

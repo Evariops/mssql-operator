@@ -56,8 +56,8 @@ public class ReplicaFencerTests
     }
 
     [Theory]
-    [InlineData(180, 30)] // A frozen primary only stopped at the SIGKILL ending its 180-s grace
-    [InlineData(10, 10)]  // a shorter grace period of its own is kept
+    [InlineData(180, 10)] // A frozen primary only stopped at the SIGKILL ending its 180-s grace
+    [InlineData(5, 5)]    // a shorter grace period of its own is kept
     public async Task FenceAsync_PodOnReadyNode_DeletesItWithABoundedGracePeriod(long podGrace, int expectedGrace)
     {
         SeedPodOnReadyNode(podGrace);
@@ -68,6 +68,87 @@ public class ReplicaFencerTests
         Assert.Single(_k8s.DeletePodCalls, c => c.Name == "ag-0" && c.Ns == "default" && c.GracePeriodSeconds == expectedGrace);
         Assert.Equal(ReplicaFencer.GracefulDeletionStage, state.Stage);
         Assert.Equal("uid-0", state.PodUid);
+    }
+
+    [Theory]
+    [InlineData(25, 25)]
+    [InlineData(0, 1)] // 0 would be a forced deletion: no kubelet confirms the stop
+    public async Task FenceAsync_GracePeriod_IsTheConfiguredOne_NeverZero(int configured, int expected)
+    {
+        SeedPodOnReadyNode(180);
+        var fencer = new ReplicaFencer(NullLogger<ReplicaFencer>.Instance, _k8s, new FakeFencingDriver(), _clock,
+            breakoutOptions: Microsoft.Extensions.Options.Options.Create(new BreakoutOptions { FencingGracePeriodSeconds = configured }));
+
+        await fencer.FenceAsync("ag-0", "default", new AgFencingStatus(), TimeSpan.FromMinutes(2), CancellationToken.None);
+
+        Assert.Equal(expected, Assert.Single(_k8s.DeletePodCalls).GracePeriodSeconds);
+    }
+
+    [Theory]
+    [InlineData("False")] // NotReady since the deletion was sent
+    [InlineData(null)]    // the node object is gone
+    public async Task FenceAsync_NodeLostDuringTheGracePeriod_TheStorageIsFencedWithoutWaitingForTheDeadline(string? ready)
+    {
+        // Its kubelet will never confirm the stop: 40 s were waited for nothing.
+        SeedPodOnReadyNode(180);
+        SeedAttachedStorage();
+        var fencer = CreateFencer();
+        var state = new AgFencingStatus();
+        await fencer.FenceAsync("ag-0", "default", state, TimeSpan.FromMinutes(1), CancellationToken.None);
+        _k8s.SetGet<V1Node>("node-1", null, ready is null ? null : new V1Node
+        {
+            Metadata = new V1ObjectMeta { Name = "node-1" },
+            Status = new V1NodeStatus { Conditions = [new V1NodeCondition { Type = "Ready", Status = ready }] },
+        });
+
+        _clock.Advance(ReplicaFencer.NodeCheckInterval - TimeSpan.FromSeconds(1));
+        await fencer.FenceAsync("ag-0", "default", state, TimeSpan.FromMinutes(1), CancellationToken.None);
+        Assert.Equal(ReplicaFencer.GracefulDeletionStage, state.Stage); // read every 5 s, not at every turn
+
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        var result = await fencer.FenceAsync("ag-0", "default", state, TimeSpan.FromMinutes(1), CancellationToken.None);
+
+        Assert.True(result.InProgress);
+        Assert.Equal(ReplicaFencer.StorageDetachStage, state.Stage);
+        Assert.Single(_k8s.Deleted<V1VolumeAttachment>(), a => a.Metadata.Name == "va-0");
+    }
+
+    [Fact]
+    public async Task FenceAsync_WaitingForTheDetachment_ReadsItsAttachments_AndListsTheClusterOnlyToProveIt()
+    {
+        SeedAttachedStorage();
+        var attachment = new V1VolumeAttachment { Metadata = new V1ObjectMeta { Name = "va-0" } };
+        _k8s.SetGet<V1VolumeAttachment>("va-0", null, attachment);
+        var fencer = CreateFencer();
+        var state = new AgFencingStatus();
+        await fencer.FenceAsync("ag-0", "default", state, TimeSpan.FromMinutes(1), CancellationToken.None);
+        _k8s.Journal.Clear();
+
+        for (var turn = 0; turn < 3; turn++)
+            Assert.True((await fencer.FenceAsync("ag-0", "default", state, TimeSpan.FromMinutes(1), CancellationToken.None)).InProgress);
+        Assert.Equal(0, _k8s.Count("ListAsync"));
+
+        // Gone by name, but another attachment of the volume is there: nothing is proven.
+        _k8s.SetGet<V1VolumeAttachment>("va-0", null, null);
+        Assert.False((await fencer.FenceAsync("ag-0", "default", state, TimeSpan.FromMinutes(1), CancellationToken.None)).Confirmed);
+        Assert.Equal(1, _k8s.Count("ListAsync"));
+
+        _k8s.SetList<V1VolumeAttachment>([]);
+        Assert.Equal(FenceMethod.VolumeDetached,
+            (await fencer.FenceAsync("ag-0", "default", state, TimeSpan.FromMinutes(1), CancellationToken.None)).Method);
+    }
+
+    [Fact]
+    public async Task FenceAsync_AfterARestartOfTheOperator_TheDetachmentGoesOnFromThePersistedState()
+    {
+        SeedAttachedStorage();
+        var state = new AgFencingStatus();
+        await CreateFencer().FenceAsync("ag-0", "default", state, TimeSpan.FromMinutes(1), CancellationToken.None);
+        _k8s.SetList<V1VolumeAttachment>([]);
+
+        var result = await CreateFencer().FenceAsync("ag-0", "default", state, TimeSpan.FromMinutes(1), CancellationToken.None);
+
+        Assert.Equal(FenceMethod.VolumeDetached, result.Method);
     }
 
     [Fact]

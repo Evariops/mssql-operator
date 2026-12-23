@@ -51,6 +51,10 @@ public static class AgTransitions
         }
         if (previous is null)
             return [new(TransitionKind.ReadRecovered, current.Ag, null, current.Primary)];
+        // Nearly every read: the state reads are ordered, so nothing changed when the rows are the same.
+        if (previous.Primary == current.Primary && SameInOrder(previous.Replicas, current.Replicas)
+            && SameInOrder(previous.Databases, current.Databases))
+            return transitions;
 
         if (previous.Primary != current.Primary)
             transitions.Add(new(TransitionKind.PrimaryChanged, current.Ag, previous.Primary, current.Primary));
@@ -71,17 +75,30 @@ public static class AgTransitions
                 transitions.Add(new(TransitionKind.SynchronizationHealthChanged, name, b.SynchronizationHealth, a.SynchronizationHealth));
         }
 
-        var dbBefore = previous.Databases.ToDictionary(d => $"{d.Database}@{d.Replica}", StringComparer.Ordinal);
-        foreach (var d in current.Databases.OrderBy(d => $"{d.Database}@{d.Replica}", StringComparer.Ordinal))
+        var dbBefore = previous.Databases.ToDictionary(d => (d.Database, d.Replica));
+        var changed = current.Databases
+            .Where(d => dbBefore.TryGetValue((d.Database, d.Replica), out var b)
+                        && (b.Suspended != d.Suspended || b.SynchronizationState != d.SynchronizationState))
+            .Select(d => (Key: $"{d.Database}@{d.Replica}", Now: d))
+            .OrderBy(c => c.Key, StringComparer.Ordinal);
+        foreach (var (key, d) in changed)
         {
-            var key = $"{d.Database}@{d.Replica}";
-            if (!dbBefore.TryGetValue(key, out var b))
-                continue;
+            var b = dbBefore[(d.Database, d.Replica)];
             if (b.Suspended != d.Suspended)
                 transitions.Add(new(d.Suspended ? TransitionKind.DatabaseSuspended : TransitionKind.DatabaseResumed, key, null, null));
             if (b.SynchronizationState != d.SynchronizationState)
                 transitions.Add(new(TransitionKind.DatabaseSynchronizationChanged, key, b.SynchronizationState, d.SynchronizationState));
         }
         return transitions;
+    }
+
+    private static bool SameInOrder<T>(IReadOnlyList<T> before, IReadOnlyList<T> after) where T : IEquatable<T>
+    {
+        if (before.Count != after.Count)
+            return false;
+        for (var i = 0; i < before.Count; i++)
+            if (!before[i].Equals(after[i]))
+                return false;
+        return true;
     }
 }

@@ -31,6 +31,10 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
+      {{- if eq (include "mssql-operator.preStopSleep" .) "true" }}
+      # The default 30 s, plus the preStop sleep.
+      terminationGracePeriodSeconds: 35
+      {{- end }}
       containers:
         - name: operator
           image: {{ include "mssql-operator.image" . | quote }}
@@ -45,6 +49,7 @@ spec:
               protocol: TCP
             {{- end }}
           env:
+            {{- include "mssql-operator.dotnetEnv" . | nindent 12 }}
             {{- if .Values.webhook.enabled }}
             # ASPNETCORE_URLS would override Kestrel:Endpoints, so configure both listeners via
             # Kestrel config when the HTTPS webhook endpoint is needed alongside HTTP health/metrics.
@@ -82,6 +87,10 @@ spec:
             {{- with .Values.operator }}
             - name: Operator__WorkerCount
               value: {{ .workerCount | quote }}
+            {{- range $kind, $count := .workerCountPerKind }}
+            - name: Operator__WorkerCountPerKind__{{ $kind }}
+              value: {{ $count | quote }}
+            {{- end }}
             - name: Operator__MaxConcurrentRestarts
               value: {{ .maxConcurrentRestarts | quote }}
             - name: Operator__EngineUpgradePolicy
@@ -121,6 +130,8 @@ spec:
             # CSI drivers: when the list is set, a detachment proves the isolation only for them.
             - name: FailoverBreakout__FencingDriver
               value: {{ .Values.breakout.fencingDriver | quote }}
+            - name: FailoverBreakout__FencingGracePeriodSeconds
+              value: {{ .Values.breakout.fencingGracePeriodSeconds | quote }}
             {{- range $i, $driver := .Values.breakout.trustedFencingCsiDrivers }}
             - name: FailoverBreakout__TrustedFencingCsiDrivers__{{ $i }}
               value: {{ $driver | quote }}
@@ -143,10 +154,6 @@ spec:
               value: {{ .Values.breakout.maxConcurrentFencing | quote }}
             - name: FailoverBreakout__RelocationDelaySeconds
               value: {{ .Values.breakout.relocationDelaySeconds | quote }}
-            {{- range $i, $driver := .Values.breakout.trustedFencingCsiDrivers }}
-            - name: FailoverBreakout__TrustedFencingCsiDrivers__{{ $i }}
-              value: {{ $driver | quote }}
-            {{- end }}
             {{- end }}
             {{- with .Values.sqlConnection }}
             # Operator -> SQL TLS. Defaults: encrypted but server cert not validated.
@@ -169,18 +176,16 @@ spec:
               value: /etc/mssql-operator/sql-ca
             {{- end }}
             {{- end }}
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
-            initialDelaySeconds: 15
-            periodSeconds: 20
-          readinessProbe:
-            httpGet:
-              path: /readyz
-              port: http
-            initialDelaySeconds: 5
-            periodSeconds: 10
+          {{- if eq (include "mssql-operator.preStopSleep" .) "true" }}
+          # The pod leaves the endpoints and receives SIGTERM at the same time, and the API server keeps
+          # calling it until it sees the change: those admission calls failed with EOF. The pod goes on
+          # serving, and leading, for the time of the sleep, so nothing is left without a leader longer.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          {{- end }}
+          {{- include "mssql-operator.probes" . | nindent 10 }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

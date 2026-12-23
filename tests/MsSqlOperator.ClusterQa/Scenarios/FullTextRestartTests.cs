@@ -17,10 +17,11 @@ namespace MsSqlOperator.ClusterQa.Scenarios;
 /// Before the remediation, T-ready lied: the readiness probe answered `SELECT 1` on master while the
 /// engine was resuming the interrupted population on a cold cache, so the pod was put back into the
 /// Service minutes before it could serve anything. These tests assert (a) that the operator SEES the
-/// population (status.fullText, condition FullTextPopulationActive) and (b) that the rolling update
-/// refuses to interrupt one.
+/// population of an instance (status.fullText, condition FullTextPopulationActive) and (b) that the pod
+/// of an AG does not report Ready long before it is usable.
 ///
-/// Skipped unless a live cluster is configured (see ClusterFactAttribute).
+/// Skipped unless a live cluster is configured (see ClusterFactAttribute), and where the image has no
+/// Full-Text Search package, as the default MCR image.
 /// </summary>
 [Collection(AgQaCollection.Name)]
 public sealed class FullTextRestartTests(AgQaEnvironment env)
@@ -29,41 +30,40 @@ public sealed class FullTextRestartTests(AgQaEnvironment env)
     /// small enough that the lab stays a lab.</summary>
     private const int RowCount = 200_000;
 
+    // assets/fulltext-instance.yaml
+    private const string InstanceName = "ft";
+    private const string InstancePod = $"{InstanceName}-0";
+    private const string InstanceDatabase = "FtDb";
+
     [ClusterFact]
     public async Task Operator_Reports_FullText_State_And_Running_Populations()
     {
-        var primary = await env.PrimaryAsync();
-        if (!await FullTextInstalledAsync(primary))
-            return; // the default MCR image has no FTS package: nothing to assert, and nothing at risk
+        await SkipWithoutFullTextAsync(await env.PrimaryAsync()); // the same image as the instance below
 
-        await SeedFullTextCatalogAsync(primary);
-        await StartFullPopulationAsync(primary);
+        await env.Kubectl.ApplyAsync(env.Asset("fulltext-instance.yaml"));
+        var installed = await WaitForInstanceAsync("{.status.fullText.installed}", "true", TimeSpan.FromMinutes(10));
+        Assert.True(installed, "status.fullText.installed must say that the package is there");
 
-        // The operator must SEE it: this is the diagnostic that did not exist.
-        var deadline = DateTime.UtcNow + TimeSpan.FromMinutes(2);
-        var reported = false;
-        while (DateTime.UtcNow < deadline && !reported)
-        {
-            var conditions = await env.Kubectl.RunAsync(default,
-                "-n", env.Namespace, "get", "sqlavailabilitygroup", AgQaEnvironment.AgName,
-                "-o", "jsonpath={.status.replicas[*].name}");
-            var populations = await env.ScalarAsync(primary, "SELECT COUNT(*) FROM sys.dm_fts_index_population;");
-            reported = int.TryParse(populations, out var n) && n > 0 && !string.IsNullOrEmpty(conditions);
-            if (!reported) await Task.Delay(TimeSpan.FromSeconds(5));
-        }
+        await env.ScalarAsync(InstancePod, $"IF DB_ID('{InstanceDatabase}') IS NULL CREATE DATABASE {InstanceDatabase};", "master");
+        await SeedFullTextCatalogAsync(InstancePod, InstanceDatabase);
 
-        Assert.True(reported, "a running full-text population must be observable while it runs");
+        // The operator must SEE it: this is the diagnostic that did not exist. It looks at each pass, so
+        // a population runs until it did.
+        var reported = await WaitForInstanceAsync(
+            "{.status.conditions[?(@.type=='FullTextPopulationActive')].status}", "True", TimeSpan.FromMinutes(12),
+            () => StartFullPopulationAsync(InstancePod, InstanceDatabase));
+        Assert.True(reported, "a running full-text population must be reported by the operator");
+        Assert.NotEqual("0", await env.Kubectl.GetJsonPathAsync("sqlinstance", InstanceName, "{.status.fullText.activePopulations}"));
     }
 
     [ClusterFact]
     public async Task Restart_During_Population_Reports_Usable_Only_When_It_Really_Is()
     {
         var primary = await env.PrimaryAsync();
-        if (!await FullTextInstalledAsync(primary))
-            return;
+        await SkipWithoutFullTextAsync(primary);
 
-        await SeedFullTextCatalogAsync(primary);
-        await StartFullPopulationAsync(primary);
+        await SeedFullTextCatalogAsync(primary, AgQaEnvironment.Database);
+        await StartFullPopulationAsync(primary, AgQaEnvironment.Database);
 
         // Kill the pod mid-population — the exact abuse that makes the NEXT boot pathological.
         await env.Kubectl.RunAsync(default, "-n", env.Namespace, "delete", "pod", primary, "--wait=false");
@@ -88,19 +88,33 @@ public sealed class FullTextRestartTests(AgQaEnvironment env)
 
     // ── helpers ───────────────────────────────────────────────
 
-    private async Task<bool> FullTextInstalledAsync(string pod)
+    private async Task SkipWithoutFullTextAsync(string pod)
     {
         var installed = await env.ScalarAsync(pod,
             "SELECT CAST(ISNULL(FULLTEXTSERVICEPROPERTY('IsFullTextInstalled'), 0) AS INT);");
-        return installed.Trim() == "1";
+        Assert.SkipUnless(installed == "1", "Full-Text Search is not installed in the image: nothing to assert, and nothing at risk");
     }
 
-    private async Task SeedFullTextCatalogAsync(string pod)
+    private async Task<bool> WaitForInstanceAsync(string jsonpath, string expected, TimeSpan timeout, Func<Task>? eachTime = null)
     {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (eachTime is not null)
+                await eachTime();
+            if (await env.Kubectl.GetJsonPathAsync("sqlinstance", InstanceName, jsonpath) == expected) return true;
+            await Task.Delay(TimeSpan.FromSeconds(5));
+        }
+        return false;
+    }
+
+    private async Task SeedFullTextCatalogAsync(string pod, string database)
+    {
+        // The primary key is named: a full-text index names the unique index it is built on.
         await env.ScalarAsync(pod, $"""
             IF OBJECT_ID('dbo.FtDocs') IS NULL
             BEGIN
-                CREATE TABLE dbo.FtDocs (Id INT IDENTITY PRIMARY KEY, Body NVARCHAR(MAX) NOT NULL);
+                CREATE TABLE dbo.FtDocs (Id INT IDENTITY CONSTRAINT PK_FtDocs PRIMARY KEY, Body NVARCHAR(MAX) NOT NULL);
                 INSERT dbo.FtDocs(Body)
                 SELECT TOP ({RowCount}) CONCAT(N'lorem ipsum ', CAST(NEWID() AS NVARCHAR(64)), N' dolor sit amet')
                 FROM sys.all_objects a CROSS JOIN sys.all_objects b;
@@ -109,12 +123,16 @@ public sealed class FullTextRestartTests(AgQaEnvironment env)
                 CREATE FULLTEXT CATALOG qa_ft;
             IF NOT EXISTS (SELECT 1 FROM sys.fulltext_indexes WHERE object_id = OBJECT_ID('dbo.FtDocs'))
                 CREATE FULLTEXT INDEX ON dbo.FtDocs(Body)
-                    KEY INDEX PK__FtDocs__ ON qa_ft WITH (CHANGE_TRACKING = AUTO, STOPLIST = SYSTEM);
-            """, AgQaEnvironment.Database);
+                    KEY INDEX PK_FtDocs ON qa_ft WITH (CHANGE_TRACKING = AUTO, STOPLIST = SYSTEM);
+            """, database);
     }
 
-    private Task StartFullPopulationAsync(string pod)
-        => env.ScalarAsync(pod, "ALTER FULLTEXT INDEX ON dbo.FtDocs START FULL POPULATION;", AgQaEnvironment.Database);
+    /// <summary>Starts a full population unless one runs: that would be refused.</summary>
+    private Task StartFullPopulationAsync(string pod, string database)
+        => env.ScalarAsync(pod, """
+            IF NOT EXISTS (SELECT 1 FROM sys.dm_fts_index_population WHERE database_id = DB_ID() AND table_id = OBJECT_ID('dbo.FtDocs'))
+                ALTER FULLTEXT INDEX ON dbo.FtDocs START FULL POPULATION;
+            """, database);
 
     private async Task WaitPodReadyAsync(string pod, TimeSpan timeout)
     {

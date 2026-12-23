@@ -39,13 +39,22 @@ public sealed class TerminatingPodTracker
 
     private void Update(string selector, string eventType, JsonElement item, bool signal)
     {
-        var pod = KubernetesJson.Deserialize<V1Pod>(item.GetRawText());
-        if (pod?.Metadata?.Uid is not { Length: > 0 } uid)
+        // Every event of every SQL pod comes through here, and hardly any is about a pod in
+        // Terminating: only those are worth a whole pod.
+        if (!item.TryGetProperty("metadata", out var metadata)
+            || !metadata.TryGetProperty("uid", out var id) || id.GetString() is not { Length: > 0 } uid)
             return;
         var key = (selector, uid);
-        var changed = eventType == "DELETED" || !pod.Metadata.DeletionTimestamp.HasValue
-            ? _terminating.TryRemove(key, out _)
-            : _terminating.AddOrUpdate(key, pod, (_, _) => pod) is not null;
+        var terminating = eventType != "DELETED"
+            && metadata.TryGetProperty("deletionTimestamp", out var deletion) && deletion.ValueKind == JsonValueKind.String;
+        bool changed;
+        if (terminating)
+        {
+            _terminating[key] = KubernetesJson.Deserialize<V1Pod>(item.GetRawText());
+            changed = true;
+        }
+        else
+            changed = _terminating.TryRemove(key, out _);
         if (signal && changed)
             Signal();
     }

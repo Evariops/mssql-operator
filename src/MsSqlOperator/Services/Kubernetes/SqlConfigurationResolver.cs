@@ -1,6 +1,7 @@
 using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
 using MsSqlOperator.Operator.Client;
+using MsSqlOperator.Operator.Runtime;
 
 namespace MsSqlOperator.Services.Kubernetes;
 
@@ -15,12 +16,13 @@ namespace MsSqlOperator.Services.Kubernetes;
 public static class SqlConfigurationResolver
 {
     public static async Task<(SqlConfiguration? Configuration, string? Ambiguity)> ResolveAsync(
-        IKubernetesClient client, string ns, ResourceReference? configurationRef, IDictionary<string, string>? labels, CancellationToken ct)
+        IKubernetesClient client, string ns, ResourceReference? configurationRef, IDictionary<string, string>? labels, CancellationToken ct,
+        IResourceCache? cache = null)
     {
         if (configurationRef is not null)
-            return (await client.GetAsync<SqlConfiguration>(configurationRef.Name, ns, ct), null);
+            return (await cache.GetOrReadAsync<SqlConfiguration>(client, ns, configurationRef.Name, ct), null);
 
-        var matching = (await client.ListAsync<SqlConfiguration>(ns, null, ct))
+        var matching = (await cache.ListOrReadAsync<SqlConfiguration>(client, ns, ct))
             .Where(c => c.Metadata.DeletionTimestamp is null && SelectorMatches(c, labels))
             .ToList();
         return matching.Count switch

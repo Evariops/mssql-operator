@@ -84,7 +84,7 @@ public sealed class Table
 {
     public string Kind => "Table";
     public string ApiVersion => "meta.k8s.io/v1";
-    public ListMeta Metadata { get; set; } = new();
+    public ListMeta Metadata { get; init; } = new();
     public List<TableColumnDefinition> ColumnDefinitions { get; init; } = [];
     public List<TableRow> Rows { get; init; } = [];
 }

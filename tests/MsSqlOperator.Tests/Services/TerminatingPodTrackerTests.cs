@@ -36,4 +36,16 @@ public class TerminatingPodTrackerTests
 
         Assert.Equal("b", Assert.Single(tracker.Snapshot()).Metadata.Uid);
     }
+
+    [Fact]
+    public void APodBackFromTerminating_OrWithoutMetadata_IsNotKept()
+    {
+        var tracker = new TerminatingPodTracker(1);
+        tracker.Relist("instance", [Pod("a", true), JsonDocument.Parse("{}").RootElement]);
+        Assert.Single(tracker.Snapshot());
+
+        tracker.Update("instance", "MODIFIED", Pod("a", false));
+
+        Assert.Empty(tracker.Snapshot());
+    }
 }

@@ -56,6 +56,30 @@ public class FailoverBreakoutServiceTests
             _timeProvider);
     }
 
+    /// <summary>One pass over this only pod; true when it fenced a node not counted yet.</summary>
+    private async Task<bool> ProcessPodAsync(V1Pod pod)
+    {
+        ArrangeTerminating(pod);
+        var fenced = _blacklistManager.AddNodeCalls.Count;
+        await ProcessTerminatingPodsAsync();
+        return _blacklistManager.AddNodeCalls.Count > fenced;
+    }
+
+    /// <summary>The pods are in the API as they were seen in Terminating.</summary>
+    private void ArrangeTerminating(params List<V1Pod> pods)
+    {
+        _k8sClient.SetList(pods, InstanceSelector);
+        _k8sClient.SetList(new List<V1Pod>(), AgSelector);
+        foreach (var pod in pods)
+            _k8sClient.SetGet(pod.Metadata.Name, "default", pod);
+    }
+
+    private async Task ProcessTerminatingPodsAsync()
+        => await _service.ProcessTerminatingPodsAsync(await _service.StartPassAsync(CancellationToken.None), CancellationToken.None);
+
+    private async Task ProcessUnfencingAsync()
+        => await _service.ProcessUnfencingAsync(await _service.StartPassAsync(CancellationToken.None), CancellationToken.None);
+
     private V1Pod CreateTerminatingPod(string name = "mssql-0", string node = "node-1", int terminatingSeconds = 60) => new()
     {
         Metadata = new V1ObjectMeta
@@ -111,7 +135,7 @@ public class FailoverBreakoutServiceTests
         _k8sClient.SetList(new List<V1VolumeAttachment>());
         _k8sClient.SetGet("data-mssql-0", "default", new V1PersistentVolumeClaim { Spec = new V1PersistentVolumeClaimSpec { VolumeName = "pv-data-0" } });
 
-        var result = await _service.ProcessPodAsync(pod, CancellationToken.None);
+        var result = await ProcessPodAsync(pod);
 
         Assert.True(result);
         Assert.Single(_blacklistManager.AddNodeCalls, n => n == "node-1");
@@ -123,7 +147,7 @@ public class FailoverBreakoutServiceTests
     {
         var pod = CreateTerminatingPod(terminatingSeconds: 10); // Below 30s threshold
 
-        var result = await _service.ProcessPodAsync(pod, CancellationToken.None);
+        var result = await ProcessPodAsync(pod);
 
         Assert.False(result);
         Assert.Empty(_fencingDriver.ForceDeleteCalls);
@@ -135,7 +159,7 @@ public class FailoverBreakoutServiceTests
         var pod = CreateTerminatingPod();
         _k8sClient.SetGet("node-1", null, CreateReadyNode());
 
-        var result = await _service.ProcessPodAsync(pod, CancellationToken.None);
+        var result = await ProcessPodAsync(pod);
 
         Assert.False(result);
         Assert.Empty(_fencingDriver.ForceDeleteCalls);
@@ -147,7 +171,7 @@ public class FailoverBreakoutServiceTests
         var pod = CreateTerminatingPod();
         pod.Metadata.OwnerReferences = [new V1OwnerReference { Kind = "Deployment", Name = "app" }];
 
-        var result = await _service.ProcessPodAsync(pod, CancellationToken.None);
+        var result = await ProcessPodAsync(pod);
 
         Assert.False(result);
         Assert.Empty(_fencingDriver.ForceDeleteCalls);
@@ -159,7 +183,7 @@ public class FailoverBreakoutServiceTests
         var pod = CreateTerminatingPod();
         pod.Spec.NodeName = null;
 
-        var result = await _service.ProcessPodAsync(pod, CancellationToken.None);
+        var result = await ProcessPodAsync(pod);
 
         Assert.False(result);
     }
@@ -169,11 +193,11 @@ public class FailoverBreakoutServiceTests
     {
         var pod = CreateTerminatingPod();
         _k8sClient.SetGet("node-1", null, CreateNotReadyNode());
-        _blacklistManager.IsBlacklisted = n => n == "node-1";
+        _blacklistManager.BlacklistedNodes = new Dictionary<string, DateTime> { ["node-1"] = _timeProvider.GetUtcNow().UtcDateTime };
         _k8sClient.SetList(new List<V1VolumeAttachment>());
         _k8sClient.SetGet("data-mssql-0", "default", new V1PersistentVolumeClaim { Spec = new V1PersistentVolumeClaimSpec { VolumeName = "pv-data-0" } });
 
-        var result = await _service.ProcessPodAsync(pod, CancellationToken.None);
+        var result = await ProcessPodAsync(pod);
 
         Assert.False(result); // Not counted as new fence
         Assert.Empty(_blacklistManager.AddNodeCalls);
@@ -206,7 +230,7 @@ public class FailoverBreakoutServiceTests
             return callCount == 1 ? [va] : [];
         });
 
-        var result = await _service.ProcessPodAsync(pod, CancellationToken.None);
+        var result = await ProcessPodAsync(pod);
 
         Assert.True(result);
         Assert.Single(_fencingDriver.DetachCalls, c => c.Pod == pod && c.Attachments.Count == 1);
@@ -221,9 +245,9 @@ public class FailoverBreakoutServiceTests
         // Already 1 node fenced
         _blacklistManager.BlacklistedNodes = new Dictionary<string, DateTime> { ["node-0"] = DateTime.UtcNow };
 
-        _k8sClient.SetList(new List<V1Pod> { CreateTerminatingPod() }, InstanceSelector);
+        ArrangeTerminating(CreateTerminatingPod());
 
-        await _service.ProcessTerminatingPodsAsync(CancellationToken.None);
+        await ProcessTerminatingPodsAsync();
 
         Assert.Empty(_fencingDriver.ForceDeleteCalls);
     }
@@ -235,7 +259,7 @@ public class FailoverBreakoutServiceTests
         _blacklistManager.BlacklistedNodes = new Dictionary<string, DateTime> { [nodeName] = _timeProvider.GetUtcNow().AddMinutes(-5).UtcDateTime };
         _k8sClient.SetGet(nodeName, null, CreateReadyNode(nodeName, readyForSeconds: 120));
 
-        await _service.ProcessUnfencingAsync(CancellationToken.None);
+        await ProcessUnfencingAsync();
 
         Assert.Single(_blacklistManager.RemoveNodeCalls, n => n == nodeName);
     }
@@ -247,7 +271,7 @@ public class FailoverBreakoutServiceTests
         _blacklistManager.BlacklistedNodes = new Dictionary<string, DateTime> { [nodeName] = _timeProvider.GetUtcNow().AddMinutes(-1).UtcDateTime };
         _k8sClient.SetGet(nodeName, null, CreateReadyNode(nodeName, readyForSeconds: 30)); // Only 30s, need 60s
 
-        await _service.ProcessUnfencingAsync(CancellationToken.None);
+        await ProcessUnfencingAsync();
 
         Assert.Empty(_blacklistManager.RemoveNodeCalls);
     }
@@ -259,7 +283,7 @@ public class FailoverBreakoutServiceTests
         _blacklistManager.BlacklistedNodes = new Dictionary<string, DateTime> { [nodeName] = _timeProvider.GetUtcNow().AddMinutes(-5).UtcDateTime };
         _k8sClient.SetGet(nodeName, null, CreateNotReadyNode(nodeName));
 
-        await _service.ProcessUnfencingAsync(CancellationToken.None);
+        await ProcessUnfencingAsync();
 
         Assert.Empty(_blacklistManager.RemoveNodeCalls);
     }
@@ -271,7 +295,7 @@ public class FailoverBreakoutServiceTests
         _blacklistManager.BlacklistedNodes = new Dictionary<string, DateTime> { [nodeName] = _timeProvider.GetUtcNow().AddMinutes(-5).UtcDateTime };
         _k8sClient.SetGet<V1Node>(nodeName, null, null);
 
-        await _service.ProcessUnfencingAsync(CancellationToken.None);
+        await ProcessUnfencingAsync();
 
         Assert.Single(_blacklistManager.RemoveNodeCalls, n => n == nodeName);
     }
@@ -310,60 +334,194 @@ public class FailoverBreakoutServiceTests
         Assert.False(FailoverBreakoutService.IsOwnedByStatefulSet(pod));
     }
 
-    [Fact]
-    public async Task FindVolumeAttachments_MatchesByPvNameAndNode()
+    private static V1VolumeAttachment Attachment(string name, string node = "node-1", string volume = "pv-data-0") => new()
     {
-        var pod = CreateTerminatingPod();
-        var pvc = new V1PersistentVolumeClaim { Spec = new V1PersistentVolumeClaimSpec { VolumeName = "pv-data-0" } };
-        var matchingVa = new V1VolumeAttachment
+        Metadata = new V1ObjectMeta { Name = name, Uid = $"uid-{name}" },
+        Spec = new V1VolumeAttachmentSpec
         {
-            Metadata = new V1ObjectMeta { Name = "va-match" },
-            Spec = new V1VolumeAttachmentSpec
-            {
-                NodeName = "node-1",
-                Attacher = "csi.driver",
-                Source = new V1VolumeAttachmentSource { PersistentVolumeName = "pv-data-0" }
-            }
-        };
-        var otherNodeVa = new V1VolumeAttachment
+            NodeName = node,
+            Attacher = "csi.driver",
+            Source = new V1VolumeAttachmentSource { PersistentVolumeName = volume }
+        }
+    };
+
+    [Fact]
+    public async Task Detach_OnlyTheAttachmentsOfThePodVolumesToItsNode()
+    {
+        ArrangeFenceablePod();
+        _k8sClient.SetList(new List<V1VolumeAttachment>
         {
-            Metadata = new V1ObjectMeta { Name = "va-other-node" },
-            Spec = new V1VolumeAttachmentSpec
-            {
-                NodeName = "node-2",
-                Attacher = "csi.driver",
-                Source = new V1VolumeAttachmentSource { PersistentVolumeName = "pv-data-0" }
-            }
-        };
-        var otherPvVa = new V1VolumeAttachment
+            Attachment("va-match"), Attachment("va-other-node", node: "node-2"), Attachment("va-other-pv", volume: "pv-other"),
+        });
+
+        await ProcessPodAsync(CreateTerminatingPod());
+
+        Assert.Equal("va-match", Assert.Single(Assert.Single(_fencingDriver.DetachCalls).Attachments).Metadata.Name);
+    }
+
+    // ── What a pass reads, and what it must read again ───────────────
+
+    /// <summary>A lost node with <paramref name="count"/> pods, each on its own attached volume.</summary>
+    private List<V1VolumeAttachment> ArrangeLostNode(int count)
+    {
+        ArrangeFenceablePod();
+        var pods = new List<V1Pod>();
+        var attachments = new List<V1VolumeAttachment>();
+        for (var i = 0; i < count; i++)
         {
-            Metadata = new V1ObjectMeta { Name = "va-other-pv" },
-            Spec = new V1VolumeAttachmentSpec
+            var pod = CreateTerminatingPod($"mssql-{i}");
+            pod.Metadata.Uid = $"pod-uid-{i}";
+            pod.Metadata.Labels = new Dictionary<string, string> { [InstanceSelector] = $"mssql-{i}" };
+            pod.Spec.Volumes = [new V1Volume { Name = "data", PersistentVolumeClaim = new V1PersistentVolumeClaimVolumeSource { ClaimName = $"claim-{i}" } }];
+            pods.Add(pod);
+            attachments.Add(Attachment($"va-{i}", volume: $"pv-{i}"));
+            _k8sClient.SetGet($"claim-{i}", "default", new V1PersistentVolumeClaim { Spec = new V1PersistentVolumeClaimSpec { VolumeName = $"pv-{i}" } });
+            _k8sClient.SetGet($"pv-{i}", null, new V1PersistentVolume
             {
-                NodeName = "node-1",
-                Attacher = "csi.driver",
-                Source = new V1VolumeAttachmentSource { PersistentVolumeName = "pv-other" }
-            }
-        };
+                Spec = new V1PersistentVolumeSpec { Csi = new V1CSIPersistentVolumeSource { Driver = "csi.driver", VolumeHandle = "h" } },
+            });
+        }
+        ArrangeTerminating(pods);
+        return attachments;
+    }
 
-        _k8sClient.SetGet("data-mssql-0", "default", pvc);
-        _k8sClient.SetList(new List<V1VolumeAttachment> { matchingVa, otherNodeVa, otherPvVa });
+    [Fact]
+    public async Task LostNode_WithManyPods_ReadsWhatTheyShareOnce()
+    {
+        var attachments = ArrangeLostNode(10);
+        // What the driver detached is gone from the next LIST.
+        _k8sClient.SetListFunc<V1VolumeAttachment>(() => attachments
+            .Where(va => !_fencingDriver.DetachCalls.Any(c => c.Attachments.Contains(va))).ToList());
 
-        var result = await _service.FindVolumeAttachmentsForPodAsync(pod, CancellationToken.None);
+        await _service.RunLoopAsync(CancellationToken.None);
 
-        Assert.Single(result);
-        Assert.Equal("va-match", result[0].Metadata.Name);
+        Assert.Equal(10, _fencingDriver.ForceDeleteCalls.Count);
+        Assert.Single(_k8sClient.GetCalls, c => c.Type == nameof(V1Node));
+        Assert.Single(_k8sClient.GetCalls, c => c.Type == nameof(V1Lease));
+        Assert.Equal(1, _blacklistManager.GetBlacklistedNodesCallCount);
+        // One to know what to detach, one after the detaches: whatever the number of pods.
+        Assert.Equal(2, _k8sClient.ListCalls.Count(c => c.Type == nameof(V1VolumeAttachment)));
+    }
+
+    [Fact]
+    public async Task PodIsDeleted_OnAReadSentAfterItsDetach()
+    {
+        var attachments = ArrangeLostNode(2);
+        var detachesSeen = new List<int>();
+        _k8sClient.SetListFunc<V1VolumeAttachment>(() =>
+        {
+            detachesSeen.Add(_fencingDriver.DetachCalls.Count);
+            // The attachment of the second pod is never released.
+            return _fencingDriver.DetachCalls.Count == 0 ? attachments : [attachments[1]];
+        });
+
+        await ProcessTerminatingPodsAsync();
+
+        Assert.Equal([0, 2], detachesSeen);
+        Assert.Equal("mssql-0", Assert.Single(_fencingDriver.ForceDeleteCalls).Metadata.Name);
+    }
+
+    [Fact]
+    public async Task PodRecreatedSinceItWasSeen_KeepsItsVolumes()
+    {
+        // Same name, same node, same volume: the attachment has the same name too.
+        ArrangeFenceablePod();
+        _k8sClient.SetList(new List<V1VolumeAttachment> { Attachment("va-1") });
+        ArrangeTerminating(CreateTerminatingPod());
+        var successor = CreateTerminatingPod();
+        successor.Metadata.Uid = "pod-uid-2";
+        successor.Metadata.DeletionTimestamp = null;
+        _k8sClient.SetGet("mssql-0", "default", successor);
+
+        await ProcessTerminatingPodsAsync();
+
+        Assert.Empty(_fencingDriver.DetachCalls);
+        Assert.Empty(_fencingDriver.ForceDeleteCalls);
+    }
+
+    [Fact]
+    public async Task DetachNeverConfirmed_IsAskedOnce_ThenForgottenWithItsPod()
+    {
+        ArrangeFenceablePod();
+        _k8sClient.SetList(new List<V1VolumeAttachment> { Attachment("va-1") });
+
+        await ProcessPodAsync(CreateTerminatingPod());
+        await ProcessPodAsync(CreateTerminatingPod());
+
+        Assert.Single(_fencingDriver.DetachCalls);
+        Assert.Empty(_fencingDriver.ForceDeleteCalls);
+
+        ArrangeTerminating(); // the pod has left
+        await ProcessTerminatingPodsAsync();
+        await ProcessPodAsync(CreateTerminatingPod());
+
+        Assert.Equal(2, _fencingDriver.DetachCalls.Count);
+    }
+
+    [Fact]
+    public async Task PausedOwner_IsReadBeforeAnythingIsDone_AndOnlyOnceThePodIsDue()
+    {
+        ArrangeFenceablePod();
+        _k8sClient.SetList(new List<V1VolumeAttachment> { Attachment("va-1") });
+        _k8sClient.SetGet("mssql", "default", new MsSqlOperator.Entities.V1Alpha1.SqlInstance
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "mssql",
+                NamespaceProperty = "default",
+                Annotations = new Dictionary<string, string> { [MsSqlOperator.Operator.OperatorLabels.PausedAnnotation] = "true" },
+            },
+        });
+        V1Pod Pod(int terminatingSeconds)
+        {
+            var pod = CreateTerminatingPod(terminatingSeconds: terminatingSeconds);
+            pod.Metadata.Labels = new Dictionary<string, string> { [InstanceSelector] = "mssql" };
+            return pod;
+        }
+
+        await ProcessPodAsync(Pod(terminatingSeconds: 10));
+        Assert.DoesNotContain(_k8sClient.GetCalls, c => c.Type == "SqlInstance");
+
+        Assert.False(await ProcessPodAsync(Pod(terminatingSeconds: 60)));
+
+        Assert.Single(_k8sClient.GetCalls, c => c.Type == "SqlInstance");
+        Assert.Empty(_fencingDriver.DetachCalls);
+        Assert.Empty(_fencingDriver.ForceDeleteCalls);
+        Assert.Empty(_eventPublisher.Reasons);
+    }
+
+    [Fact]
+    public async Task LeaseWatch_SurvivesAPassWithoutThePod_ButNotAReadyNode()
+    {
+        ArrangeFenceablePod();
+        _options.RelocationDelaySeconds = 600;
+        async Task PassWithoutPodAsync()
+        {
+            ArrangeTerminating();
+            await _service.RunLoopAsync(CancellationToken.None);
+        }
+
+        Assert.False(await ProcessPodAsync(CreateTerminatingPod()));
+        await PassWithoutPodAsync(); // still NotReady: the watch goes on
+        _timeProvider.Advance(TimeSpan.FromSeconds(601));
+        Assert.True(await ProcessPodAsync(CreateTerminatingPod()));
+
+        _k8sClient.SetGet("node-1", null, CreateReadyNode());
+        await PassWithoutPodAsync(); // back: the watch ends
+        _k8sClient.SetGet("node-1", null, CreateNotReadyNode());
+        Assert.False(await ProcessPodAsync(CreateTerminatingPod()));
     }
 
     [Fact]
     public async Task RunLoop_ExecutesBothProcessingAndUnfencing()
     {
         _k8sClient.SetList(new List<V1Pod>(), InstanceSelector);
+        _k8sClient.SetList(new List<V1Pod>(), AgSelector);
 
         await _service.RunLoopAsync(CancellationToken.None);
 
         Assert.Single(_k8sClient.ListCalls, c => c.Type == "V1Pod" && c.LabelSelector == InstanceSelector);
-        Assert.True(_blacklistManager.GetBlacklistedNodesCallCount >= 1);
+        Assert.Equal(1, _blacklistManager.GetBlacklistedNodesCallCount);
     }
 
     // ── Fail closed, bounded pass ─────────────────────────────────
@@ -379,7 +537,7 @@ public class FailoverBreakoutServiceTests
         _k8sClient.SetList(new List<V1Pod> { pod }, InstanceSelector);
         _k8sClient.SetGetFailure<MsSqlOperator.Entities.V1Alpha1.SqlInstance>("mssql", "default", new HttpRequestException("timeout"));
 
-        await _service.ProcessTerminatingPodsAsync(CancellationToken.None);
+        await ProcessTerminatingPodsAsync();
 
         Assert.Empty(_fencingDriver.ForceDeleteCalls);
         Assert.Empty(_fencingDriver.DetachCalls);
@@ -392,10 +550,12 @@ public class FailoverBreakoutServiceTests
         _options.PassDeadlineSeconds = 1;
         _fencingDriver.Hang = true;
 
-        var completed = await _service.RunPassAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
-
-        Assert.False(completed);
+        var pass = _service.RunPassAsync(CancellationToken.None);
         Assert.Single(_fencingDriver.ForceDeleteCalls);
+        Assert.False(pass.IsCompleted);
+        _timeProvider.Advance(TimeSpan.FromSeconds(1));
+
+        Assert.False(await pass.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
     // ── Relocation, not fencing ────────────────────────────────
@@ -407,13 +567,13 @@ public class FailoverBreakoutServiceTests
         _options.RelocationDelaySeconds = 600;
         var pod = CreateTerminatingPod();
 
-        Assert.False(await _service.ProcessPodAsync(pod, CancellationToken.None));
+        Assert.False(await ProcessPodAsync(pod));
         _timeProvider.Advance(TimeSpan.FromSeconds(300));
-        Assert.False(await _service.ProcessPodAsync(pod, CancellationToken.None));
+        Assert.False(await ProcessPodAsync(pod));
         Assert.Empty(_fencingDriver.ForceDeleteCalls);
 
         _timeProvider.Advance(TimeSpan.FromSeconds(301)); // the Lease never moved: 601 s
-        Assert.True(await _service.ProcessPodAsync(pod, CancellationToken.None));
+        Assert.True(await ProcessPodAsync(pod));
         Assert.Single(_fencingDriver.ForceDeleteCalls);
     }
 
@@ -423,7 +583,7 @@ public class FailoverBreakoutServiceTests
         ArrangeFenceablePod();
         _options.TrustedFencingCsiDrivers = ["other.driver"];
 
-        Assert.False(await _service.ProcessPodAsync(CreateTerminatingPod(), CancellationToken.None));
+        Assert.False(await ProcessPodAsync(CreateTerminatingPod()));
 
         Assert.Empty(_fencingDriver.ForceDeleteCalls);
         Assert.Empty(_fencingDriver.DetachCalls);
@@ -435,7 +595,7 @@ public class FailoverBreakoutServiceTests
     {
         ArrangeFenceablePod();
 
-        await _service.ProcessPodAsync(CreateTerminatingPod(), CancellationToken.None);
+        await ProcessPodAsync(CreateTerminatingPod());
 
         Assert.Single(_fencingDriver.ForceDeleteCalls);
         Assert.DoesNotContain(_k8sClient.PatchCalls, c => c.Entity is V1Node);
@@ -462,7 +622,7 @@ public class FailoverBreakoutServiceTests
         // Node fenced 10 min ago → outside the 5-min window → must not count toward the limit.
         _blacklistManager.BlacklistedNodes = new Dictionary<string, DateTime> { ["dead-node"] = _timeProvider.GetUtcNow().AddMinutes(-10).UtcDateTime };
 
-        await _service.ProcessTerminatingPodsAsync(CancellationToken.None);
+        await ProcessTerminatingPodsAsync();
 
         Assert.Single(_blacklistManager.AddNodeCalls, n => n == "node-1");
     }
@@ -476,8 +636,24 @@ public class FailoverBreakoutServiceTests
         // Node fenced 1 min ago → inside the window → limit of 1 already reached.
         _blacklistManager.BlacklistedNodes = new Dictionary<string, DateTime> { ["recent-node"] = _timeProvider.GetUtcNow().AddSeconds(-60).UtcDateTime };
 
-        await _service.ProcessTerminatingPodsAsync(CancellationToken.None);
+        await ProcessTerminatingPodsAsync();
 
         Assert.Empty(_blacklistManager.AddNodeCalls);
+    }
+
+    [Fact]
+    public async Task ProcessTerminating_RecentFencingAtLimit_TheOtherPodsOfAFencedNodeAreStillRelocated()
+    {
+        _options.MaxConcurrentFencing = 1;
+        _options.FencingRateWindowSeconds = 300;
+        ArrangeFenceablePod();
+        // The node of this pod is the one that was fenced: relocating the pod fences nothing more. Three
+        // nodes lost together used to leave the rest of their pods there for the whole window.
+        _blacklistManager.BlacklistedNodes = new Dictionary<string, DateTime> { ["node-1"] = _timeProvider.GetUtcNow().AddSeconds(-60).UtcDateTime };
+
+        await ProcessTerminatingPodsAsync();
+
+        Assert.Single(_fencingDriver.ForceDeleteCalls);
+        Assert.Contains("PodRelocated", _eventPublisher.Reasons);
     }
 }

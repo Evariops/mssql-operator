@@ -2,7 +2,7 @@ using Microsoft.Data.SqlClient;
 
 namespace MsSqlOperator.Services.SqlServer;
 
-public class SqlAgManager : ISqlAgManager
+public partial class SqlAgManager : ISqlAgManager
 {
     // ── Infrastructure cryptographique ────────────────────
 
@@ -281,23 +281,6 @@ public class SqlAgManager : ISqlAgManager
         return result as string;
     }
 
-    /// <summary>
-    /// Establishes the log chain a database needs before ADD DATABASE.
-    /// The engine's own signal is used, not an msdb heuristic: <c>last_log_backup_lsn</c> is
-    /// non-NULL exactly when a log chain is established under FULL recovery, which is the real
-    /// ADD DATABASE prerequisite. The previous check ("any type='D' backupset in the last 24h")
-    /// accepted fulls taken under SIMPLE, copy-only fulls of a same-named dropped database, and
-    /// externally-taken fulls — then ADD DATABASE failed in a loop for 24h.
-    ///
-    /// The backup used to be COPY_ONLY, which does NOT start a log chain —
-    /// last_log_backup_lsn stayed NULL, so every pass took another full backup of the primary and
-    /// ADD DATABASE failed with 1475 (changes minimally logged while the database had no chain).
-    /// Without a chain there is nothing to break, except the differential base of a backup plan
-    /// that ran before a SIMPLE→FULL switch: a differential backup then starts the chain and keeps
-    /// that base; otherwise a full backup does. A log backup follows, which is what ADD DATABASE
-    /// requires after minimally logged changes — the two files open the log chain.
-    /// Returns true when backups were actually taken.
-    /// </summary>
     public async Task<List<BackupChainEntry>> GetBackupChainAsync(SqlConnection connection, string database, int limit, CancellationToken ct = default)
     {
         await using var cmd = connection.CreateCommand();
@@ -361,6 +344,23 @@ public class SqlAgManager : ISqlAgManager
         return Convert.ToInt32(await check.ExecuteScalarAsync(ct)) > 0;
     }
 
+    /// <summary>
+    /// Establishes the log chain a database needs before ADD DATABASE.
+    /// The engine's own signal is used, not an msdb heuristic: <c>last_log_backup_lsn</c> is
+    /// non-NULL exactly when a log chain is established under FULL recovery, which is the real
+    /// ADD DATABASE prerequisite. The previous check ("any type='D' backupset in the last 24h")
+    /// accepted fulls taken under SIMPLE, copy-only fulls of a same-named dropped database, and
+    /// externally-taken fulls — then ADD DATABASE failed in a loop for 24h.
+    ///
+    /// The backup used to be COPY_ONLY, which does NOT start a log chain —
+    /// last_log_backup_lsn stayed NULL, so every pass took another full backup of the primary and
+    /// ADD DATABASE failed with 1475 (changes minimally logged while the database had no chain).
+    /// Without a chain there is nothing to break, except the differential base of a backup plan
+    /// that ran before a SIMPLE→FULL switch: a differential backup then starts the chain and keeps
+    /// that base; otherwise a full backup does. A log backup follows, which is what ADD DATABASE
+    /// requires after minimally logged changes — the two files open the log chain.
+    /// Returns true when backups were actually taken.
+    /// </summary>
     public async Task<bool> PrepareDatabaseForAgAsync(SqlConnection connection, string database, string backupPath, CancellationToken ct = default)
     {
         // Set FULL recovery model
@@ -671,34 +671,48 @@ public class SqlAgManager : ISqlAgManager
         return TimeSpan.FromMilliseconds(Convert.ToInt64(await cmd.ExecuteScalarAsync(ct), System.Globalization.CultureInfo.InvariantCulture));
     }
 
+    /// <summary>One row per replica of an AG (<c>ar</c>, <c>ag</c>, <c>ars</c>), read by <see cref="ReadReplicaStatesAsync"/>.</summary>
+    private const string ReplicaStatesQuery = """
+        SELECT
+            ar.replica_server_name,
+            ISNULL(ars.role_desc, 'UNKNOWN'),
+            ISNULL(ars.synchronization_health_desc, 'UNKNOWN'),
+            ISNULL(ars.connected_state_desc, 'UNKNOWN'),
+            ISNULL(ars.operational_state_desc, 'UNKNOWN'),
+            ISNULL(drs.is_failover_ready, 0),
+            ISNULL(ar.secondary_role_allow_connections_desc, 'UNKNOWN'),
+            ISNULL(ar.availability_mode_desc, 'UNKNOWN')
+        FROM sys.availability_replicas ar
+        JOIN sys.availability_groups ag ON ar.group_id = ag.group_id
+        LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
+        LEFT JOIN (
+            -- is_failover_ready lives in dm_hadr_database_replica_CLUSTER_states, NOT
+            -- dm_hadr_database_replica_states (the latter has no such column → Msg 207).
+            SELECT replica_id, MIN(CAST(is_failover_ready AS INT)) AS is_failover_ready
+            FROM sys.dm_hadr_database_replica_cluster_states
+            GROUP BY replica_id
+        ) drs ON drs.replica_id = ar.replica_id
+        WHERE ag.name = @name
+        """;
+
+    /// <summary>The same order on every read: two reads compare row by row, and a status built from
+    /// them does not change because the engine returned its rows in another order.</summary>
+    private const string ReplicaStatesOrder = " ORDER BY ar.replica_server_name";
+
+    private const string DatabaseStatesOrder = " ORDER BY d.name, ar.replica_server_name";
+
     public async Task<List<AgReplicaStateInfo>> GetReplicaStatesAsync(SqlConnection connection, string agName, CancellationToken ct = default)
     {
-        var replicas = new List<AgReplicaStateInfo>();
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = """
-            SELECT
-                ar.replica_server_name,
-                ISNULL(ars.role_desc, 'UNKNOWN'),
-                ISNULL(ars.synchronization_health_desc, 'UNKNOWN'),
-                ISNULL(ars.connected_state_desc, 'UNKNOWN'),
-                ISNULL(ars.operational_state_desc, 'UNKNOWN'),
-                ISNULL(drs.is_failover_ready, 0),
-                ISNULL(ar.secondary_role_allow_connections_desc, 'UNKNOWN'),
-                ISNULL(ar.availability_mode_desc, 'UNKNOWN')
-            FROM sys.availability_replicas ar
-            JOIN sys.availability_groups ag ON ar.group_id = ag.group_id
-            LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
-            LEFT JOIN (
-                -- is_failover_ready lives in dm_hadr_database_replica_CLUSTER_states, NOT
-                -- dm_hadr_database_replica_states (the latter has no such column → Msg 207).
-                SELECT replica_id, MIN(CAST(is_failover_ready AS INT)) AS is_failover_ready
-                FROM sys.dm_hadr_database_replica_cluster_states
-                GROUP BY replica_id
-            ) drs ON drs.replica_id = ar.replica_id
-            WHERE ag.name = @name
-            """;
+        cmd.CommandText = ReplicaStatesQuery + ReplicaStatesOrder;
         cmd.Parameters.AddWithValue("@name", agName);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await ReadReplicaStatesAsync(reader, ct);
+    }
+
+    private static async Task<List<AgReplicaStateInfo>> ReadReplicaStatesAsync(SqlDataReader reader, CancellationToken ct)
+    {
+        var replicas = new List<AgReplicaStateInfo>();
         while (await reader.ReadAsync(ct))
         {
             replicas.Add(new AgReplicaStateInfo(
@@ -857,7 +871,8 @@ public class SqlAgManager : ISqlAgManager
         return files;
     }
 
-    public async Task<string> BackupLogAsync(SqlConnection connection, string database, string folder, DateTime utcNow, CancellationToken ct = default)
+    public async Task<string> BackupLogAsync(SqlConnection connection, string database, string folder, DateTime utcNow, CancellationToken ct = default,
+        TimeSpan? timeout = null)
     {
         var file = $"{folder.TrimEnd('/')}/{database}_{utcNow:yyyyMMdd'T'HHmmssfff}Z.trn";
         await using var cmd = connection.CreateCommand();
@@ -865,8 +880,8 @@ public class SqlAgManager : ISqlAgManager
         cmd.CommandText = $"EXEC master.dbo.xp_create_subdir @folder; BACKUP LOG {SqlQuoting.QuoteIdentifier(database)} TO DISK = @file WITH COMPRESSION;";
         cmd.Parameters.AddWithValue("@folder", folder);
         cmd.Parameters.AddWithValue("@file", file);
-        // Within the reconcile budget: a log too large to back up in time is reported, not hung on.
-        cmd.CommandTimeout = 100;
+        // By default within the reconcile budget: a log too large to back up in time is reported, not hung on.
+        cmd.CommandTimeout = (int)(timeout ?? TimeSpan.FromSeconds(100)).TotalSeconds;
         try
         {
             await cmd.ExecuteNonQueryAsync(ct);
@@ -889,37 +904,42 @@ public class SqlAgManager : ISqlAgManager
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    /// <summary>
+    /// How full the log of each database is: name, percent of its size, what holds it, percent of what
+    /// it can reach. sys.dm_db_log_space_usage only describes the current database; the performance
+    /// counter answers for any database from master. The capacity is what the log can reach: its size
+    /// when it does not grow, else its max size or its size plus the free space of its volume,
+    /// whichever is smaller.
+    /// </summary>
+    private const string LogUsageQuery = """
+        SELECT d.name, CAST(ISNULL(pc.cntr_value, 0) AS int), d.log_reuse_wait_desc,
+               CAST(CASE WHEN cap.capacity_kb > 0 THEN used.cntr_value * 100 / cap.capacity_kb END AS int)
+        FROM sys.databases d
+        LEFT JOIN sys.dm_os_performance_counters pc
+            ON pc.counter_name LIKE 'Percent Log Used%' AND pc.instance_name = d.name
+        LEFT JOIN sys.dm_os_performance_counters used
+            ON used.counter_name LIKE 'Log File(s) Used Size (KB)%' AND used.instance_name = d.name
+        OUTER APPLY (
+            SELECT SUM(CASE WHEN mf.growth = 0 THEN CAST(mf.size AS bigint) * 8
+                            WHEN mf.max_size IN (-1, 268435456) THEN CAST(mf.size AS bigint) * 8 + vs.available_bytes / 1024
+                            WHEN CAST(mf.max_size AS bigint) * 8 < CAST(mf.size AS bigint) * 8 + vs.available_bytes / 1024
+                                THEN CAST(mf.max_size AS bigint) * 8
+                            ELSE CAST(mf.size AS bigint) * 8 + vs.available_bytes / 1024 END) AS capacity_kb
+            FROM sys.master_files mf
+            CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) vs
+            WHERE mf.database_id = d.database_id AND mf.type = 1) cap
+        """;
+
+    private static LogUsageInfo ReadLogUsage(SqlDataReader reader)
+        => new(reader.GetInt32(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetInt32(3));
+
     public async Task<LogUsageInfo?> GetLogUsageAsync(SqlConnection connection, string database, CancellationToken ct = default)
     {
         await using var cmd = connection.CreateCommand();
-        // sys.dm_db_log_space_usage only describes the current database; the performance counter
-        // answers for any database from master.
-        // The capacity is what the log can reach: its size when it does not grow, else its max size
-        // or its size plus the free space of its volume, whichever is smaller.
-        cmd.CommandText = """
-            SELECT CAST(ISNULL(pc.cntr_value, 0) AS int), d.log_reuse_wait_desc,
-                   CAST(CASE WHEN cap.capacity_kb > 0 THEN used.cntr_value * 100 / cap.capacity_kb END AS int)
-            FROM sys.databases d
-            LEFT JOIN sys.dm_os_performance_counters pc
-                ON pc.counter_name LIKE 'Percent Log Used%' AND pc.instance_name = d.name
-            LEFT JOIN sys.dm_os_performance_counters used
-                ON used.counter_name LIKE 'Log File(s) Used Size (KB)%' AND used.instance_name = d.name
-            OUTER APPLY (
-                SELECT SUM(CASE WHEN mf.growth = 0 THEN CAST(mf.size AS bigint) * 8
-                                WHEN mf.max_size IN (-1, 268435456) THEN CAST(mf.size AS bigint) * 8 + vs.available_bytes / 1024
-                                WHEN CAST(mf.max_size AS bigint) * 8 < CAST(mf.size AS bigint) * 8 + vs.available_bytes / 1024
-                                    THEN CAST(mf.max_size AS bigint) * 8
-                                ELSE CAST(mf.size AS bigint) * 8 + vs.available_bytes / 1024 END) AS capacity_kb
-                FROM sys.master_files mf
-                CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) vs
-                WHERE mf.database_id = d.database_id AND mf.type = 1) cap
-            WHERE d.name = @db
-            """;
+        cmd.CommandText = LogUsageQuery + " WHERE d.name = @db";
         cmd.Parameters.AddWithValue("@db", database);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
-        return await reader.ReadAsync(ct)
-            ? new LogUsageInfo(reader.GetInt32(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetInt32(2))
-            : null;
+        return await reader.ReadAsync(ct) ? ReadLogUsage(reader) : null;
     }
 
     public Task<List<AgDatabaseStateInfo>> GetDatabaseStatesAsync(SqlConnection connection, string agName, CancellationToken ct = default)
@@ -928,37 +948,64 @@ public class SqlAgManager : ISqlAgManager
     public Task<List<AgDatabaseStateInfo>> GetDatabaseStatesAsync(SqlConnection connection, string agName, string database, CancellationToken ct = default)
         => ReadDatabaseStatesAsync(connection, agName, database, ct);
 
+    public async Task<List<AgDatabaseStateInfo>> GetLocalLogPositionsAsync(SqlConnection connection, string agName, CancellationToken ct = default)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT d.name, ar.replica_server_name, drs.last_hardened_lsn
+            FROM sys.dm_hadr_database_replica_states drs
+            JOIN sys.databases d ON d.database_id = drs.database_id
+            JOIN sys.availability_groups ag ON ag.group_id = drs.group_id
+            JOIN sys.availability_replicas ar ON ar.replica_id = drs.replica_id
+            WHERE ag.name = @name AND drs.is_local = 1
+            """;
+        cmd.Parameters.Add("@name", System.Data.SqlDbType.NVarChar, 128).Value = agName;
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        var positions = new List<AgDatabaseStateInfo>();
+        while (await reader.ReadAsync(ct))
+            positions.Add(new AgDatabaseStateInfo(reader.GetString(0), reader.GetString(1), "UNKNOWN", "UNKNOWN", false, 0, 0,
+                LastHardenedLsn: reader.IsDBNull(2) ? null : reader.GetDecimal(2)));
+        return positions;
+    }
+
+    /// <summary>One row per database and replica of an AG, read by <see cref="ReadDatabaseStatesAsync(SqlDataReader, CancellationToken)"/>.</summary>
+    private const string DatabaseStatesQuery = """
+        SELECT
+            d.name,
+            ar.replica_server_name,
+            ISNULL(ars.role_desc, 'UNKNOWN'),
+            ISNULL(drs.synchronization_state_desc, 'UNKNOWN'),
+            ISNULL(dcs.is_failover_ready, 0),
+            ISNULL(drs.log_send_queue_size, 0),
+            ISNULL(drs.redo_queue_size, 0),
+            ISNULL(drs.is_suspended, 0),
+            drs.last_hardened_lsn,
+            ISNULL(drs.redo_rate, 0)
+        FROM sys.dm_hadr_database_replica_states drs
+        JOIN sys.databases d ON drs.database_id = d.database_id
+        JOIN sys.availability_groups ag ON drs.group_id = ag.group_id
+        JOIN sys.availability_replicas ar ON drs.replica_id = ar.replica_id
+        LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
+        -- is_failover_ready is per-database in dm_hadr_database_replica_CLUSTER_states.
+        LEFT JOIN sys.dm_hadr_database_replica_cluster_states dcs
+            ON dcs.replica_id = drs.replica_id AND dcs.group_database_id = drs.group_database_id
+        WHERE ag.name = @name
+        """;
+
     private static async Task<List<AgDatabaseStateInfo>> ReadDatabaseStatesAsync(SqlConnection connection, string agName, string? database,
         CancellationToken ct)
     {
-        var databases = new List<AgDatabaseStateInfo>();
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = """
-            SELECT
-                d.name,
-                ar.replica_server_name,
-                ISNULL(ars.role_desc, 'UNKNOWN'),
-                ISNULL(drs.synchronization_state_desc, 'UNKNOWN'),
-                ISNULL(dcs.is_failover_ready, 0),
-                ISNULL(drs.log_send_queue_size, 0),
-                ISNULL(drs.redo_queue_size, 0),
-                ISNULL(drs.is_suspended, 0),
-                drs.suspend_reason_desc,
-                drs.last_hardened_lsn,
-                ISNULL(drs.redo_rate, 0)
-            FROM sys.dm_hadr_database_replica_states drs
-            JOIN sys.databases d ON drs.database_id = d.database_id
-            JOIN sys.availability_groups ag ON drs.group_id = ag.group_id
-            JOIN sys.availability_replicas ar ON drs.replica_id = ar.replica_id
-            LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
-            -- is_failover_ready is per-database in dm_hadr_database_replica_CLUSTER_states.
-            LEFT JOIN sys.dm_hadr_database_replica_cluster_states dcs
-                ON dcs.replica_id = drs.replica_id AND dcs.group_database_id = drs.group_database_id
-            WHERE ag.name = @name AND (@db IS NULL OR d.name = @db)
-            """;
+        cmd.CommandText = DatabaseStatesQuery + " AND (@db IS NULL OR d.name = @db)" + DatabaseStatesOrder;
         cmd.Parameters.AddWithValue("@name", agName);
         cmd.Parameters.Add("@db", System.Data.SqlDbType.NVarChar, 128).Value = (object?)database ?? DBNull.Value;
         await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await ReadDatabaseStatesAsync(reader, ct);
+    }
+
+    private static async Task<List<AgDatabaseStateInfo>> ReadDatabaseStatesAsync(SqlDataReader reader, CancellationToken ct)
+    {
+        var databases = new List<AgDatabaseStateInfo>();
         while (await reader.ReadAsync(ct))
         {
             databases.Add(new AgDatabaseStateInfo(
@@ -970,9 +1017,8 @@ public class SqlAgManager : ISqlAgManager
                 LogSendQueueSize: reader.GetInt64(5),
                 RedoQueueSize: reader.GetInt64(6),
                 IsSuspended: reader.GetBoolean(7),
-                SuspendReason: reader.IsDBNull(8) ? null : reader.GetString(8),
-                LastHardenedLsn: reader.IsDBNull(9) ? null : reader.GetDecimal(9),
-                RedoRate: reader.GetInt64(10)
+                LastHardenedLsn: reader.IsDBNull(8) ? null : reader.GetDecimal(8),
+                RedoRate: reader.GetInt64(9)
             ));
         }
         return databases;

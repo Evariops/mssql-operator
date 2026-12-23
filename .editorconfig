@@ -14,3 +14,19 @@ dotnet_diagnostic.CA5350.severity = none
 [*.cs]
 # XML docs are generated for CRD descriptions; undocumented members are fine.
 dotnet_diagnostic.CS1591.severity = none
+
+[*.cs]
+# Interprocedural taint analyses for web applications (SQL, file path, process, redirect, XPath,
+# XML, XAML, DLL and regex injection from an HTTP request). They took 99 % of the analysis time of a
+# build — 9 minutes instead of 20 seconds — and the operator builds none of these from a request.
+# The guard for SQL is SqlQuoting, CA2100 above and the governance tests. Every other security rule
+# stays on (AnalysisModeSecurity=All).
+dotnet_diagnostic.CA3001.severity = none
+dotnet_diagnostic.CA3003.severity = none
+dotnet_diagnostic.CA3006.severity = none
+dotnet_diagnostic.CA3007.severity = none
+dotnet_diagnostic.CA3008.severity = none
+dotnet_diagnostic.CA3009.severity = none
+dotnet_diagnostic.CA3010.severity = none
+dotnet_diagnostic.CA3011.severity = none
+dotnet_diagnostic.CA3012.severity = none

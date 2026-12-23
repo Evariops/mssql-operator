@@ -4,8 +4,10 @@ namespace MsSqlOperator.ClusterQa.Infrastructure;
 
 /// <summary>
 /// Brings up the full HA fixture on the target cluster once per scenario collection: namespace,
-/// secrets, a 2-replica synchronous Always On AG (co-located via amd64 nodeSelector, no anti-
-/// affinity), a real seeded database joined to the AG, and the in-cluster continuous-writer probe.
+/// secrets, a 3-replica synchronous Always On AG (co-located via amd64 nodeSelector, no anti-
+/// affinity), a real seeded database joined to the AG, the in-cluster continuous-writer probe, and a
+/// write load the failover scenarios switch on. Three replicas, as in the measurements the thresholds
+/// come from: with two, the writes wait for the lost replica to come back even after the failover.
 /// Scenarios then exercise failovers against it. Torn down on dispose unless <c>QA_KEEP=1</c>.
 ///
 /// Assets (manifests + seed SQL) live in <c>assets/</c> and are the single source of truth shared
@@ -18,9 +20,15 @@ public sealed class AgQaEnvironment : IAsyncLifetime
     public const string SaPassword = "Str0ng#HA#Sa#2026";
     public const string AgName = "ha";
     public const string Database = "ShopDB";
+    public const int Replicas = 3;
+
+    /// <summary>How long the load runs before a failure: enough log for the redo and the recovery to
+    /// have something to do.</summary>
+    private static readonly TimeSpan LoadWarmUp = TimeSpan.FromSeconds(30);
 
     public Kubectl Kubectl { get; }
     public string Namespace { get; }
+    public WriteProbe Probe { get; }
 
     private readonly string _assetsDir = Path.Combine(AppContext.BaseDirectory, "assets");
 
@@ -28,6 +36,7 @@ public sealed class AgQaEnvironment : IAsyncLifetime
     {
         Namespace = QaConfig.Namespace;
         Kubectl = new Kubectl(QaConfig.KubeContext, Namespace);
+        Probe = new WriteProbe(this);
     }
 
     public async ValueTask InitializeAsync()
@@ -35,14 +44,15 @@ public sealed class AgQaEnvironment : IAsyncLifetime
         if (!QaConfig.Enabled) return; // collection fixtures run even when all facts skip; do nothing.
 
         await Kubectl.ApplyAsync(Asset("ag.yaml"));
-        await WaitForAgPhaseAsync("Running", TimeSpan.FromMinutes(8));
+        await WaitForAgPhaseAsync("Running", TimeSpan.FromMinutes(10));
 
         // Seed real data on the current primary, then join the DB to the AG and wait for sync.
         var primary = await PrimaryAsync();
         await Kubectl.ExecSqlScriptAsync(primary, SaPassword, Asset("seed.sql"));
         await Kubectl.ApplyAsync(Asset("agdb.yaml"));
-        await WaitForSagdbAsync("Synchronized", TimeSpan.FromMinutes(5));
+        await WaitForSagdbAsync("Synchronized", TimeSpan.FromMinutes(10));
 
+        await Kubectl.ApplyAsync(Asset("load.yaml"));
         await Kubectl.ApplyAsync(Asset("probe.yaml"));
         await Kubectl.RunAsync(default, "-n", Namespace, "rollout", "status", "deploy/ha-probe", "--timeout=120s");
     }
@@ -67,6 +77,46 @@ public sealed class AgQaEnvironment : IAsyncLifetime
 
     public Task<string> ProbeLogsAsync(int tail = 4000, CancellationToken ct = default)
         => Kubectl.LogsAsync("app=ha-probe", tail, bySelector: true, ct);
+
+    /// <summary>The replicas other than <paramref name="pod"/>.</summary>
+    public static IEnumerable<string> OtherReplicas(string pod)
+        => Enumerable.Range(0, Replicas).Select(i => $"{AgName}-{i}").Where(name => name != pod);
+
+    /// <summary>Rewrites the ballast table through the listener until the result is disposed.</summary>
+    public async Task<IAsyncDisposable> StartLoadAsync()
+    {
+        await ScaleLoadAsync(1);
+        await Kubectl.RunAsync(default, "-n", Namespace, "rollout", "status", "deploy/ha-load", "--timeout=120s");
+        await Task.Delay(LoadWarmUp);
+        return new Load(this);
+    }
+
+    private Task ScaleLoadAsync(int replicas)
+        => Kubectl.RunAsync(default, "-n", Namespace, "scale", "deploy/ha-load", $"--replicas={replicas}");
+
+    private sealed class Load(AgQaEnvironment env) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync() => await env.ScaleLoadAsync(0);
+    }
+
+    /// <summary>Waits until every replica is Ready and healthy, for three looks in a row: right after a
+    /// failure, the status still says what the operator saw before it.</summary>
+    public async Task WaitForHealthyAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        var expectedHealth = string.Join(' ', Enumerable.Repeat("HEALTHY", Replicas));
+        var expectedReady = string.Join(' ', Enumerable.Repeat("True", Replicas));
+        var deadline = DateTime.UtcNow + timeout;
+        string health = "", ready = "";
+        for (var looks = 0; DateTime.UtcNow < deadline; await Task.Delay(TimeSpan.FromSeconds(5), ct))
+        {
+            health = await Kubectl.GetJsonPathAsync("sqlavailabilitygroup", AgName, "{.status.replicas[*].synchronizationState}", ct);
+            ready = (await Kubectl.RunAsync(ct, "-n", Namespace, "get", "pods", "-l", $"mssql-operator.evariops.com/ag={AgName}",
+                "-o", "jsonpath={.items[*].status.conditions[?(@.type=='Ready')].status}")).Trim();
+            looks = health == expectedHealth && ready == expectedReady ? looks + 1 : 0;
+            if (looks == 3) return;
+        }
+        throw new TimeoutException($"AG {AgName} not healthy within {timeout}: replicas {health}; pods Ready {ready}");
+    }
 
     public Task FailoverToAsync(int ordinal, CancellationToken ct = default)
         => Kubectl.AnnotateAsync("sqlavailabilitygroup", AgName,
@@ -94,7 +144,7 @@ public sealed class AgQaEnvironment : IAsyncLifetime
         throw new TimeoutException($"Database membership did not reach {phase} within {timeout}");
     }
 
-    private string Asset(string file)
+    public string Asset(string file)
     {
         var raw = File.ReadAllText(Path.Combine(_assetsDir, file));
         // Substitute the namespace token everywhere (manifest metadata + the probe's listener FQDN).
@@ -104,7 +154,9 @@ public sealed class AgQaEnvironment : IAsyncLifetime
         var antiAffinity = QaConfig.AntiAffinity
             ? "  antiAffinity:\n    requiredSelfAntiAffinity:\n      topologyKey: kubernetes.io/hostname"
             : "";
-        raw = raw.Replace("# __ANTIAFFINITY__", antiAffinity);
+        raw = raw.Replace("# __ANTIAFFINITY__", antiAffinity)
+            .Replace("__SEED_MB__", QaConfig.SeedMegabytes.ToString())
+            .Replace("__LOAD_MB_S__", QaConfig.LoadMegabytesPerSecond.ToString());
         // Without a default StorageClass on the cluster, every volume names one.
         if (QaConfig.StorageClass is { Length: > 0 } storageClass)
             raw = Regex.Replace(raw, @"(\b(?:data|log|backup):\s*\{\s*size:\s*[^,}\s]+)\s*\}", $"$1, storageClassName: {storageClass} }}");

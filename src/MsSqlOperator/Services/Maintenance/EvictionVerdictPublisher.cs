@@ -110,6 +110,13 @@ public sealed class EvictionVerdictPublisher(
         var key = ns is null ? ag.Metadata.Name : $"{ns}/{ag.Metadata.Name}";
         var signalsByPod = signals.For("SqlAvailabilityGroup", key)
             .ToDictionary(p => p.Pod, p => p.Signals, StringComparer.Ordinal);
+        // Nothing announces a stop, nothing asks for one: the usual pass has no verdict to work out.
+        if (requests.Count == 0 && signalsByPod.Count == 0)
+        {
+            await ClearReleaseAsync(ag, ct);
+            return false;
+        }
+
         var replicas = health is null ? [] : ReplicasOf(ag, health);
         var preferred = ag.Spec.Failover?.PreferredTargets?.Select(p => $"{ag.Metadata.Name}-{p.Ordinal}").ToList();
         var plannedFailover = health is not null && FailoverAvailable(ag, health.PrimaryReplica);

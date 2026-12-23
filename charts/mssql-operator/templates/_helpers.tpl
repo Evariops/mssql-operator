@@ -123,3 +123,77 @@ The operator image: repository@digest when image.digest is set, repository:tag o
 {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
 {{- end -}}
 {{- end -}}
+
+{{/*
+The .NET settings that must not follow the CPU of the node or a CPU limit the user sets (operator and
+breakout containers). gcServer=0: one heap, because the server GC keeps one per core inside the same
+memory limit. ForceMinWorkerThreads (hexadecimal: 16 threads): the pool starts with one thread
+per core, a single one under a limit of 1 CPU, and then a connection that blocks its thread delays every
+other continuation, the renewal of the Lease included, until the pool injects another.
+*/}}
+{{- define "mssql-operator.dotnetEnv" -}}
+- name: DOTNET_gcServer
+  value: "0"
+- name: DOTNET_ThreadPool_ForceMinWorkerThreads
+  value: "0x10"
+{{- end }}
+
+{{/*
+The probes of the operator and breakout containers. The default timeout of one second turned a slow
+API server, or a busy process, into NotReady pods and restarts. The startup probe replaces the fixed
+initial delays: the pod is Ready as soon as the process is, and a slow start has a minute.
+*/}}
+{{- define "mssql-operator.probes" -}}
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 2
+  timeoutSeconds: 5
+  failureThreshold: 30
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 20
+  timeoutSeconds: 5
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  periodSeconds: 10
+  timeoutSeconds: 5
+{{- end }}
+
+{{/*
+"true" when the operator pods sleep before they stop: they serve the webhook, and the cluster knows the
+sleep action (enabled by default since Kubernetes 1.30; an older API server refuses the Deployment).
+The breakout serves nothing and never needs it.
+*/}}
+{{- define "mssql-operator.preStopSleep" -}}
+{{- and .Values.webhook.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+{{- end }}
+
+{{/*
+Name of the dedicated breakout Deployment, and of its ServiceAccount and roles.
+*/}}
+{{- define "mssql-operator.breakoutName" -}}
+{{- printf "%s-breakout" (include "mssql-operator.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
+The identities API Priority and Fairness applies to: the operator, and the dedicated breakout, which
+fences the pods of a lost node on its own.
+*/}}
+{{- define "mssql-operator.apfSubjects" -}}
+- kind: ServiceAccount
+  serviceAccount:
+    name: {{ include "mssql-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if and .Values.breakout.enabled .Values.breakout.dedicated }}
+- kind: ServiceAccount
+  serviceAccount:
+    name: {{ include "mssql-operator.breakoutName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}

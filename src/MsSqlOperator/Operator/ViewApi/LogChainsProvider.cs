@@ -45,42 +45,39 @@ public sealed class LogChainsProvider(
         new() { Name = "LastLSN", Type = "string", Priority = 1 },
     ];
 
-    public async Task<List<Dictionary<string, object?>>> ListAsync(string? @namespace, string? name, CancellationToken ct)
+    public async Task<ViewListing> ListAsync(string? @namespace, CancellationToken ct)
     {
-        var items = new List<Dictionary<string, object?>>();
-        var agds = await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(@namespace, null, ct);
-        foreach (var group in agds.GroupBy(d => (d.Metadata.NamespaceProperty, d.Spec.AvailabilityGroupRef.Name)))
+        var groups = (await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(@namespace, null, ct))
+            .GroupBy(d => (Namespace: d.Metadata.NamespaceProperty, d.Spec.AvailabilityGroupRef.Name)).ToList();
+        return await ViewTargets.ReadGroupsAsync(groups, g => g.Key, logger, async (group, unread) =>
         {
             var (ns, agName) = group.Key;
-            try
+            var items = new List<Dictionary<string, object?>>();
+            var ag = await kubernetesClient.GetAsync<SqlAvailabilityGroup>(agName, ns, ct);
+            if (ag is null)
+                return items;
+            if (await SecretValues.TryGetAsync(kubernetesClient, ag.Spec.SaPasswordSecretRef, ns, ct) is not { } saPassword)
             {
-                var ag = await kubernetesClient.GetAsync<SqlAvailabilityGroup>(agName, ns, ct);
-                if (ag is null)
-                    continue;
-                if (await SecretValues.TryGetAsync(kubernetesClient, ag.Spec.SaPasswordSecretRef, ns, ct) is not { } saPassword)
-                {
-                    logger.LogWarning("view: SA password not resolvable for AG {Ag}", agName);
-                    continue;
-                }
-
-                var target = new ResolvedTarget(TargetKinds.AvailabilityGroup, agName, ns, string.Empty, SqlEndpoints.ContainerPort,
-                    saPassword, ag.Spec.Replicas.Count);
-                var unreachable = await TargetConnections.ForEveryServerAsync(target, connectionFactory, kubernetesClient, async (conn, replica) =>
-                {
-                    foreach (var agd in group)
-                        foreach (var entry in await agManager.GetBackupChainAsync(conn, agd.Spec.DatabaseName, PerReplica, ct))
-                            items.Add(Item(agd, replica ?? agName, entry));
-                }, ct);
-                foreach (var (replica, error) in unreachable)
-                    logger.LogWarning("view: backup chain of AG {Ag} not read on {Replica}: {Error}", agName, replica, error);
+                logger.LogWarning("view: SA password not resolvable for AG {Ag}", agName);
+                unread(ViewTargets.Name(TargetKinds.AvailabilityGroup, ns, agName));
+                return items;
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
+
+            var target = new ResolvedTarget(TargetKinds.AvailabilityGroup, agName, ns, string.Empty, SqlEndpoints.ContainerPort,
+                saPassword, ag.Spec.Replicas.Count);
+            var unreachable = await TargetConnections.ForEveryServerAsync(target, connectionFactory, kubernetesClient, async (conn, replica) =>
             {
-                logger.LogWarning(ex, "view: backup chains for AG {Ag}", agName);
+                foreach (var agd in group)
+                    foreach (var entry in await agManager.GetBackupChainAsync(conn, agd.Spec.DatabaseName, PerReplica, ct))
+                        items.Add(Item(agd, replica ?? agName, entry));
+            }, ct);
+            foreach (var (replica, error) in unreachable)
+            {
+                logger.LogWarning("view: backup chain of AG {Ag} not read on {Replica}: {Error}", agName, replica, error);
+                unread($"replica {ns}/{replica}");
             }
-        }
-
-        return name is null ? items : items.Where(i => ViewItems.Name(i) == name).ToList();
+            return items;
+        }, ct);
     }
 
     private static Dictionary<string, object?> Item(SqlAvailabilityGroupDatabase agd, string replica, BackupChainEntry entry) => new()

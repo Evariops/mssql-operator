@@ -8,6 +8,10 @@ namespace MsSqlOperator.Services.S3;
 
 public class S3Client(HttpClient httpClient, TimeProvider? timeProvider = null) : IS3Client
 {
+    /// <summary>The most a response may hold: a bundle is a few kilobytes, and the endpoint comes from
+    /// the CR — an object of any size must not exhaust the memory of the operator.</summary>
+    public const int MaxResponseBytes = 1 << 20;
+
     // The clock is injected (TimeProvider.System by default) — time-dependent logic is testable.
     private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
 

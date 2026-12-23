@@ -66,6 +66,7 @@ public class SqlUserOwnershipTests
         // one still tell what to revoke.
         Owned("app-user", "uid-old", new ServerGrants(["dbcreator"], []).ToJson());
         _users.LoginExists = _ => true;
+        _users.ServerRoleMemberships = _ => ["dbcreator"];
 
         await Controller().ReconcileAsync(User("app-user", "uid-new"), CancellationToken.None);
 
@@ -89,6 +90,7 @@ public class SqlUserOwnershipTests
         // At the database level: the record on the database user outlives the CR status.
         var servers = new FakeSqlServerManager { DatabaseNames = ["Sales"] };
         _users.DatabaseUserExists = (db, _) => db == "Sales";
+        _users.DatabaseRoleMemberships = (_, _) => ["db_datareader"];
         _users.UserGrants[("Sales", "app")] = ("uid-old", new DatabaseGrants(false, ["db_datareader"], []).ToJson());
         _resolver.Primary = ("sql", new Microsoft.Data.SqlClient.SqlConnection("Server=sql.db.svc"));
         var controller = new SqlUserController(NullLogger<SqlUserController>.Instance, _k8s, _connections, _users,

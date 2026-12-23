@@ -1,0 +1,46 @@
+# Rewrites the ballast table through the listener, __LOAD_MB_S__ MB of pages per second, so that a
+# failover has log to send, to redo and to recover. Stopped (0 replicas) outside the failover scenarios:
+# nothing backs the log up.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ha-load
+  namespace: mssql-ha
+  labels: { app: ha-load }
+spec:
+  replicas: 0
+  selector: { matchLabels: { app: ha-load } }
+  template:
+    metadata: { labels: { app: ha-load } }
+    spec:
+      nodeSelector: { kubernetes.io/arch: amd64 }
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: load
+          image: mcr.microsoft.com/mssql/server:2022-CU25-ubuntu-22.04
+          env:
+            - name: SQLCMDPASSWORD
+              valueFrom: { secretKeyRef: { name: ag-sa-password, key: password } }
+            - name: LISTENER
+              value: ha-listener.mssql-ha.svc.cluster.local
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              # 20 seconds per connection, bounded: a session on a frozen primary never ends by itself,
+              # and a new one follows the listener.
+              while true; do
+                timeout 40 /opt/mssql-tools18/bin/sqlcmd -S "$LISTENER" -d ShopDB -U sa -C -b -l 5 -Q "
+                  SET NOCOUNT ON;
+                  DECLARE @rows INT = __LOAD_MB_S__ * 128 / 4, @max INT = (SELECT MAX(Id) FROM dbo.Ballast), @i INT = 0, @from INT;
+                  WHILE @i < 80
+                  BEGIN
+                      SET @from = ABS(CHECKSUM(NEWID())) % IIF(@max > @rows, @max - @rows, 1);
+                      UPDATE dbo.Ballast SET Payload = REPLICATE(CHAR(65 + ABS(CHECKSUM(NEWID())) % 26), 8000)
+                      WHERE Id > @from AND Id <= @from + @rows;
+                      SET @i += 1;
+                      WAITFOR DELAY '00:00:00.250';
+                  END" </dev/null || { echo "$(date -u +%H:%M:%SZ) interrupted"; sleep 1; }
+              done
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }

@@ -45,72 +45,47 @@ public sealed class SqlUserTargetsProvider(
         new() { Name = "Roles", Type = "string" },
     ];
 
-    public async Task<List<Dictionary<string, object?>>> ListAsync(string? @namespace, string? name, CancellationToken ct)
+    public async Task<ViewListing> ListAsync(string? @namespace, CancellationToken ct)
     {
-        var items = new List<Dictionary<string, object?>>();
-        var users = await kubernetesClient.ListAsync<SqlUser>(@namespace, null, ct);
-
-        foreach (var user in users)
+        var users = (await kubernetesClient.ListAsync<SqlUser>(@namespace, null, ct))
+            .Where(u => !string.IsNullOrWhiteSpace(u.Spec.Login?.Name)).ToList();
+        return await ViewTargets.ReadAsync(users, u => u.Spec.Target, targetResolver, connectionFactory, logger, target =>
         {
-            var login = user.Spec.Login;
-            if (login is null || string.IsNullOrWhiteSpace(login.Name)) continue;
-            var userNs = user.Metadata.NamespaceProperty;
-
-            List<ResolvedTarget> targets;
-            try { targets = await targetResolver.ResolveAsync(user.Spec.Target, userNs, ct); }
-            catch (Exception ex) { logger.LogWarning(ex, "view: resolve targets for {User}", user.Metadata.Name); continue; }
-
-            foreach (var target in targets)
+            List<string>? databases = null; // of the server, whoever the user is
+            return async (conn, user) =>
             {
-                try
+                var ns = user.Metadata.NamespaceProperty;
+                var login = user.Spec.Login!.Name;
+                var items = new List<Dictionary<string, object?>>();
+
+                var loginEnabled = await userManager.IsLoginEnabledAsync(conn, login, ct);
+                var loginExists = loginEnabled is not null;
+                var serverRoles = loginExists ? await userManager.GetServerRoleMembershipsAsync(conn, login, ct) : [];
+                items.Add(Item(user.Metadata.Name, ns, login, target.Name,
+                    scope: "Login", database: null, exists: loginExists, enabled: loginEnabled,
+                    roles: serverRoles, key: $"{user.Metadata.Name}.{target.Name}.login"));
+
+                // Per-database user detail, honoring per-target overrides like the controller does.
+                var dbPermissions = MatchOverride(user.Spec.Overrides, target)?.DatabasePermissions ?? user.Spec.DatabasePermissions;
+                if (dbPermissions is not { Count: > 0 })
+                    return items;
+
+                databases ??= await sqlServerManager.GetDatabaseNamesAsync(conn, ct);
+                var selected = dbPermissions.SelectMany(p => databaseFilter.Apply(databases, p.Databases, p.DatabaseFilter))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+                // One round-trip for every database of the target.
+                var dbUsers = await userManager.GetDatabaseUserRolesAsync(conn, selected, login, ct);
+                foreach (var db in selected)
                 {
-                    await using var conn = await ViewTargets.OpenAsync(target, connectionFactory, targetResolver, ct);
-                    if (conn is null)
-                    {
-                        logger.LogWarning("view: no reachable primary for {User}/{Target}", user.Metadata.Name, target.Name);
-                        continue;
-                    }
-
-                    var loginEnabled = await userManager.IsLoginEnabledAsync(conn, login.Name, ct);
-                    var loginExists = loginEnabled is not null;
-                    var serverRoles = loginExists ? await userManager.GetServerRoleMembershipsAsync(conn, login.Name, ct) : [];
-
-                    items.Add(Item(user.Metadata.Name, userNs, login.Name, target.Name,
-                        scope: "Login", database: null, exists: loginExists, enabled: loginEnabled,
-                        roles: serverRoles, key: $"{user.Metadata.Name}.{target.Name}.login"));
-
-                    // Per-database user detail, honoring per-target overrides like the controller does.
-                    var ov = MatchOverride(user.Spec.Overrides, target);
-                    var dbPermissions = ov?.DatabasePermissions ?? user.Spec.DatabasePermissions;
-                    if (dbPermissions is { Count: > 0 })
-                    {
-                        var allDbs = await sqlServerManager.GetDatabaseNamesAsync(conn, ct);
-                        var selected = new List<string>();
-                        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                        foreach (var perm in dbPermissions)
-                            foreach (var db in databaseFilter.Apply(allDbs, perm.Databases, perm.DatabaseFilter))
-                                if (seen.Add(db))
-                                    selected.Add(db);
-
-                        // One round-trip for every database of the target.
-                        var dbUsers = await userManager.GetDatabaseUserRolesAsync(conn, selected, login.Name, ct);
-                        foreach (var db in selected)
-                        {
-                            var dbUserExists = dbUsers.TryGetValue(db, out var found);
-                            items.Add(Item(user.Metadata.Name, userNs, login.Name, target.Name,
-                                scope: "DatabaseUser", database: db, exists: dbUserExists, enabled: null,
-                                roles: found ?? [], key: $"{user.Metadata.Name}.{target.Name}.{db}"));
-                        }
-                    }
+                    var dbUserExists = dbUsers.TryGetValue(db, out var found);
+                    items.Add(Item(user.Metadata.Name, ns, login, target.Name,
+                        scope: "DatabaseUser", database: db, exists: dbUserExists, enabled: null,
+                        roles: found ?? [], key: $"{user.Metadata.Name}.{target.Name}.{db}"));
                 }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "view: user state for {User}/{Target}", user.Metadata.Name, target.Name);
-                }
-            }
-        }
-
-        return name is null ? items : items.Where(i => ViewItems.Name(i) == name).ToList();
+                return items;
+            };
+        }, ct);
     }
 
     private static TargetOverride? MatchOverride(List<TargetOverride>? overrides, ResolvedTarget target)

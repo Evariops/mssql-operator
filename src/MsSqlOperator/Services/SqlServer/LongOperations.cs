@@ -16,6 +16,8 @@ public sealed record LongOperationState(bool Running, object? Result, Exception?
 public sealed class LongOperations(ILogger<LongOperations>? logger = null, int maxConcurrent = 4, TimeSpan? shortWait = null)
 {
     private readonly SemaphoreSlim _pool = new(Math.Max(1, maxConcurrent), Math.Max(1, maxConcurrent));
+    private readonly SemaphoreSlim _urgentPool = new(Math.Max(1, maxConcurrent), Math.Max(1, maxConcurrent));
+    private readonly Lock _starting = new();
     private readonly TimeSpan _shortWait = shortWait ?? TimeSpan.FromSeconds(5);
     private readonly ConcurrentDictionary<string, Entry> _operations = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _stopping = new();
@@ -27,22 +29,23 @@ public sealed class LongOperations(ILogger<LongOperations>? logger = null, int m
     }
 
     /// <summary>Starts <paramref name="work"/> under <paramref name="key"/> unless one already runs or
-    /// waits there; false then.</summary>
-    public bool TryStart<T>(string key, Func<CancellationToken, Task<T>> work)
+    /// waits there; false then. An <paramref name="urgent"/> one has slots of its own: the backup of a
+    /// log about to fill must not wait behind initialization backups that last hours.</summary>
+    public bool TryStart<T>(string key, Func<CancellationToken, Task<T>> work, bool urgent = false)
     {
-        var started = false;
-        _operations.GetOrAdd(key, _ =>
+        lock (_starting)
         {
-            started = true;
-            return new Entry(RunAsync(key, work), DateTimeOffset.UtcNow);
-        });
-        return started;
+            if (_operations.ContainsKey(key))
+                return false;
+            _operations[key] = new Entry(RunAsync(key, work, urgent ? _urgentPool : _pool), DateTimeOffset.UtcNow);
+            return true;
+        }
     }
 
-    private async Task<object?> RunAsync<T>(string key, Func<CancellationToken, Task<T>> work)
+    private async Task<object?> RunAsync<T>(string key, Func<CancellationToken, Task<T>> work, SemaphoreSlim pool)
     {
         await Task.Yield();
-        await _pool.WaitAsync(_stopping.Token).ConfigureAwait(false);
+        await pool.WaitAsync(_stopping.Token).ConfigureAwait(false);
         try
         {
             logger?.LogInformation("Long operation {Key} started", key);
@@ -57,7 +60,7 @@ public sealed class LongOperations(ILogger<LongOperations>? logger = null, int m
         }
         finally
         {
-            _pool.Release();
+            pool.Release();
         }
     }
 

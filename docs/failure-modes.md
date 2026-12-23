@@ -55,9 +55,9 @@ After `kill -9`, an access violation or an OOM kill, the container restarts, run
 
 A frozen process (`SIGSTOP`, a blocked kernel call, a node swapping heavily) keeps its TCP connections open but answers nothing. Each health probe is bounded: a connection must answer a `SELECT 1` within 5 seconds, and a probe that exceeds its deadline is abandoned and the replica counted unreachable. Before this bound existed, the health pass waited seven and a half minutes on a pooled connection whose first command ignored its cancellation.
 
-After three passes and at least 20 seconds, with the secondaries reporting that they are disconnected, the operator fences the primary. It deletes the pod with a grace period capped at 30 seconds, since a frozen process answers neither the `preStop` hook nor `SIGTERM`, waits for the kubelet to confirm that the containers are stopped, and promotes the most advanced secondary. The old primary is demoted when its pod comes back.
+After three passes and at least 20 seconds, with the secondaries reporting that they are disconnected, the operator fences the primary. It deletes the pod with a grace period capped at 10 seconds, since a frozen process answers neither the `preStop` hook nor `SIGTERM`, waits for the kubelet to confirm that the containers are stopped, and promotes the most advanced secondary. The old primary is demoted when its pod comes back.
 
-The events are `PrimaryUnreachable` (with the pass count), `AutoFailoverStarted`, `FencingInProgress`, `ReplicaFenced`, `FailoverCompleted`, then `ResurrectedPrimaryDemoted`. Writes stopped for 96.8 to 104.3 seconds, with no data loss, and all replicas were synchronized again about 45 seconds after the promotion.
+The events are `PrimaryUnreachable` (with the pass count), `AutoFailoverStarted`, `FencingInProgress`, `ReplicaFenced`, `FailoverCompleted`, then `ResurrectedPrimaryDemoted`. On a bench of three containers, writes stopped for 50 to 59 seconds, with no data loss, and all replicas were synchronized again about 45 seconds after the promotion.
 
 ### Primary isolated from everything
 
@@ -287,7 +287,7 @@ A healthy AG keeps serving without the operator. Without it, failovers and repai
 
 ### Leader lost during a failover
 
-The failover intent and the fencing stage are persisted before their first effect. The next leader, elected about 15 seconds later, reads them and completes the operation. In the campaign, the primary was frozen and the operator leader deleted during the fencing: there was exactly one promotion and no data loss, with 117.7 seconds without writes.
+The failover intent and the fencing stage are persisted before their first effect. The next leader, elected about 2 seconds later when the former one stopped cleanly and released the Lease, and after the Lease expires (30 seconds) when it did not, reads them and completes the operation. In the campaign, the primary was frozen and the operator leader deleted during the fencing: there was exactly one promotion and no data loss, with 117.7 seconds without writes.
 
 ### Operator absent when the primary fails
 
@@ -295,11 +295,11 @@ No other component promotes a replica, so nothing fails over while the operator 
 
 ### Repeated operator restarts
 
-Each restart elects a new leader that re-reads the whole state, and no action is taken from cached data. Five deletions of the leader, 20 seconds apart, under load, caused no failover and no failed write.
+Each restart elects a new leader that re-reads the whole state, and its first pass on each resource starts from the API server. Five deletions of the leader, 20 seconds apart, under load, caused no failover and no failed write.
 
 ### Operator cut off from the API server
 
-The leader cannot renew its Lease, so it exits within seconds (`Lost leadership … another writer may be active`), since another pod may already be leading. Kubernetes restarts it and it rejoins the election. Writes were not affected, and the Lease was taken again within 3 seconds once the API server was reachable.
+A short cut has no consequence: the leader retries every 2 seconds and goes on as soon as one renewal succeeds. If none has succeeded 22 seconds after the last one, it exits (`Lost leadership … another writer may be active`), since another pod can take the Lease 30 seconds after that renewal. Kubernetes restarts it and it rejoins the election. The standby pod does not exit: it waits for the API server, and takes the Lease once it has expired. Writes to SQL Server are not affected.
 
 ### Operator cut off from every SQL Server, or from DNS
 

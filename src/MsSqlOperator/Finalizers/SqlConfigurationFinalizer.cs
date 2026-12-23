@@ -21,7 +21,8 @@ public class SqlConfigurationFinalizer(
     ISqlConnectionFactory connectionFactory,
     ISqlServerManager sqlServerManager,
     IEventPublisher eventPublisher,
-    ISqlOwnershipRegistry? ownership = null) : IEntityFinalizer<SqlConfiguration>
+    ISqlOwnershipRegistry? ownership = null,
+    TargetLimiter? targetLimiter = null) : IEntityFinalizer<SqlConfiguration>
 {
     public string Identifier => "mssql-operator.evariops.com/sqlconfiguration-finalizer";
 
@@ -38,44 +39,73 @@ public class SqlConfigurationFinalizer(
         ledger.AdoptReplicaKeys(everyTarget);
         var index = everyTarget.ToDictionary(t => t.Key, StringComparer.Ordinal);
 
-        foreach (var instance in ledger.Instances.ToList())
+        // An instance that is gone took its settings with it.
+        var changed = ledger.Instances.Where(index.ContainsKey).Select(i => index[i]).ToList();
+        var failed = new List<(string Instance, string Error)>();
+        var restored = new List<string>();
+        var busy = new List<string>();
+        foreach (var group in changed.GroupBy(t => (Kind: t.OwnerKind, Name: t.Owner)))
         {
-            if (!index.TryGetValue(instance, out var target))
-                continue; // the instance is gone, and its settings with it
-
-            try
+            await using var slot = await targetLimiter.TryForTargetAsync(group.Key.Kind, ns, group.Key.Name, ct);
+            if (slot is null)
             {
-                var saPassword = await SecretValues.TryGetAsync(kubernetesClient, target.SaPasswordRef, ns, ct)
-                    ?? throw new InvalidOperationException($"SA password of {target.Owner} not found");
-                await using var connection = await connectionFactory.CreateConnectionAsync(target.Host, SqlEndpoints.ContainerPort, saPassword, "master", ct);
+                busy.Add(group.Key.Name);
+                continue;
+            }
+            if (await SecretValues.TryGetAsync(kubernetesClient, group.First().SaPasswordRef, ns, ct) is not { } saPassword)
+            {
+                failed.AddRange(group.Select(t => (t.Key, $"SA password of {group.Key.Name} not found")));
+                continue;
+            }
+            var failures = await ConfigTarget.ForEachAsync(group, connectionFactory, saPassword, async (target, connection) =>
+            {
                 await ledger.RevertAsync(sqlServerManager, connection, target, ct);
                 if (ownership is not null && entity.Metadata.Uid is { Length: > 0 } uid)
                 {
                     var owner = new ResourceOwner("SqlConfiguration", ns, entity.Metadata.Name, uid);
-                    foreach (var setting in await ownership.GetOwnedSettingsAsync(connection, owner, ct))
-                        await ownership.ForgetSettingAsync(connection, setting.Setting, owner, ct);
-                    foreach (var flag in await ownership.GetOwnedTraceFlagsAsync(connection, owner, ct))
-                        await ownership.ForgetTraceFlagAsync(connection, flag, owner, ct);
+                    await ownership.ForgetOwnedChangesAsync(connection, owner, ct);
                 }
+                restored.Add(target.Key);
                 logger.LogInformation("SqlConfiguration {Name}: restored the settings it changed on {Instance}", entity.Metadata.Name, target.Instance);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogWarning(ex, "SqlConfiguration {Name}: could not restore the settings it changed on {Instance}", entity.Metadata.Name, instance);
-                var forceFinalize = entity.Metadata.Annotations?.TryGetValue("mssql-operator.evariops.com/force-finalize", out var force) == true
-                                    && force == "true";
-                if (forceFinalize)
-                {
-                    await eventPublisher.PublishAsync(entity, "SqlArtifactsOrphaned",
-                        $"Settings changed on {instance} were not restored (force-finalize): {ex.Message}", "Warning", ct);
-                    continue;
-                }
-
-                return ReconciliationResult<SqlConfiguration>.Failure(entity,
-                    $"Could not restore the settings changed on {instance}: {ex.Message}. Set the force-finalize annotation to give up.");
-            }
+            }, ct);
+            failed.AddRange(failures.Select(f => (f.Server.Key, f.Error.Message)));
         }
 
-        return ReconciliationResult<SqlConfiguration>.Success(entity);
+        foreach (var (instance, error) in failed)
+            logger.LogWarning("SqlConfiguration {Name}: could not restore the settings it changed on {Instance}: {Error}", entity.Metadata.Name, instance, error);
+        if (failed.Count > 0 && entity.Metadata.Annotations?.TryGetValue("mssql-operator.evariops.com/force-finalize", out var force) == true && force == "true")
+        {
+            await eventPublisher.PublishAsync(entity, "SqlArtifactsOrphaned",
+                $"Settings were not restored (force-finalize) on {string.Join("; ", failed.Select(f => $"{f.Instance}: {f.Error}"))}", "Warning", ct);
+            failed.Clear();
+        }
+        if (failed.Count == 0 && busy.Count == 0)
+            return ReconciliationResult<SqlConfiguration>.Success(entity);
+
+        await ForgetAsync(entity, restored, everyTarget, ct);
+        return ReconciliationResult<SqlConfiguration>.Failure(entity, failed.Count > 0
+            ? $"Could not restore the settings changed on {string.Join("; ", failed.Select(f => $"{f.Instance}: {f.Error}"))}. Set the force-finalize annotation to give up."
+            : $"Waiting to restore the settings changed on {string.Join(", ", busy)}, busy with other resources");
+    }
+
+    /// <summary>The next pass does not go again to the servers that are done. Best effort: without it, it
+    /// finds nothing left to restore there.</summary>
+    private async Task ForgetAsync(SqlConfiguration entity, List<string> restored, List<ConfigTarget> everyTarget, CancellationToken ct)
+    {
+        if (restored.Count == 0)
+            return;
+        var left = ConfigurationLedger.Load(entity);
+        left.AdoptReplicaKeys(everyTarget);
+        foreach (var instance in restored)
+            left.Forget(instance);
+        left.Save(entity.Status ??= new SqlConfigurationStatus());
+        try
+        {
+            await kubernetesClient.UpdateStatusAsync(entity, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogDebug(ex, "Could not record the servers SqlConfiguration {Name} is done with", entity.Metadata.Name);
+        }
     }
 }

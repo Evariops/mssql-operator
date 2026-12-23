@@ -1,4 +1,6 @@
+using System.Globalization;
 using k8s.Models;
+using Microsoft.Data.SqlClient;
 using MsSqlOperator.Operator.Abstractions;
 using MsSqlOperator.Operator.Client;
 using Microsoft.Extensions.Logging;
@@ -22,7 +24,8 @@ public class SqlConfigController(
     Services.Kubernetes.IEventPublisher eventPublisher,
     TimeProvider? timeProvider = null,
     TargetLimiter? targetLimiter = null,
-    ISqlOwnershipRegistry? ownership = null) : IEntityController<SqlConfiguration>
+    ISqlOwnershipRegistry? ownership = null,
+    TargetProgress? progress = null) : IEntityController<SqlConfiguration>
 {
     // The clock is injected (TimeProvider.System by default) — time-dependent logic is testable.
     private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
@@ -31,10 +34,21 @@ public class SqlConfigController(
     /// controller happens to be scoped to one reconcile.</summary>
     private sealed class PassState
     {
-        public readonly HashSet<string> RestartRequiredApplied = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>The options that wait for a restart, and the instances where they do.</summary>
+        public readonly SortedDictionary<string, SortedSet<string>> PendingRestart = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Those that this pass set.</summary>
+        public readonly SortedSet<string> RestartRequiredApplied = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>The instances where values armed by someone else blocked the RECONFIGURE.</summary>
         public readonly List<string> ReconfigureBlocked = [];
+
+        public void WaitsForRestart(string option, string instance)
+        {
+            if (!PendingRestart.TryGetValue(option, out var instances))
+                PendingRestart[option] = instances = new(StringComparer.Ordinal);
+            instances.Add(instance);
+        }
     }
 
     public async Task<ReconciliationResult<SqlConfiguration>> ReconcileAsync(SqlConfiguration entity, CancellationToken ct)
@@ -42,9 +56,12 @@ public class SqlConfigController(
         logger.LogDebug("Reconciling SqlConfiguration {Name}", entity.Metadata.Name);
 
         var ns = entity.Metadata.NamespaceProperty;
+        var uid = entity.Metadata.Uid;
         var appliedOwners = new List<string>();
         var errors = new List<string>();
+        var deferred = new List<string>();
         entity.Status ??= new SqlConfigurationStatus();
+        var before = (entity.Status.Phase, entity.Status.ObservedGeneration, entity.Status.MatchedInstances, entity.Status.AppliedInstances);
 
         // Each kind is listed once per pass; the targets of the other configurations (conflict
         // check) are computed from the same lists instead of one LIST per configuration.
@@ -57,7 +74,7 @@ public class SqlConfigController(
         // different values overwrite each other on every resync — the instance oscillates between two
         // configurations (and flushes its plan cache on each memory flip) with nothing to show for it.
         // Nothing enforced uniqueness; detect the conflict and refuse to be one of the two writers.
-        var conflicts = await DetectConflictingConfigurationsAsync(entity, targetInstances, targetAgs, allInstances, allAgs, ns, ct);
+        var conflicts = await DetectConflictingConfigurationsAsync(entity, targetInstances, targetAgs, ns, ct);
         if (conflicts.Count > 0)
         {
             var message =
@@ -71,85 +88,114 @@ public class SqlConfigController(
             return ReconciliationResult<SqlConfiguration>.Success(entity, TimeSpan.FromMinutes(5));
         }
 
+        // A Secret shared by several targets, or several mail accounts, is read once per pass.
+        var secrets = new Dictionary<(string Name, string? Key), string?>();
+        async Task<string?> SecretAsync(SecretReference? secretRef)
+        {
+            if (secretRef is null)
+                return null;
+            var key = (secretRef.Name, secretRef.Key);
+            if (!secrets.TryGetValue(key, out var value))
+                secrets[key] = value = await SecretValues.TryGetAsync(kubernetesClient, secretRef, ns, ct);
+            return value;
+        }
+
         var ledger = ConfigurationLedger.Load(entity);
         var pass = new PassState();
         var targets = ConfigTarget.Build(targetInstances, targetAgs, ns);
         var everyTarget = ConfigTarget.Build(allInstances, allAgs, ns);
         ledger.AdoptReplicaKeys(everyTarget);
 
+        var smtpPasswords = await ReadSmtpPasswordsAsync(entity, SecretAsync);
+        var specFingerprint = TargetProgress.Fingerprint([entity.Metadata.Generation?.ToString(CultureInfo.InvariantCulture),
+            .. smtpPasswords.OrderBy(p => p.Key, StringComparer.Ordinal).SelectMany(p => new[] { p.Key, p.Value })]);
+
         // Availability groups reference a SqlConfiguration through
         // spec.instanceTemplate.configurationRef or are selected by labels like instances, and every
         // replica is configured (sp_configure, trace flags and tempdb are per instance).
-        foreach (var group in targets.GroupBy(t => t.Owner))
+        foreach (var group in targets.GroupBy(t => (Kind: t.OwnerKind, Name: t.Owner)).OrderBy(g => progress?.FailedLately(uid, OwnerKey(g.Key)) == true))
         {
+            var ownerKey = OwnerKey(group.Key);
             try
             {
-                var saPassword = await SecretValues.TryGetAsync(kubernetesClient, group.First().SaPasswordRef, ns, ct);
+                var saPassword = await SecretAsync(group.First().SaPasswordRef);
                 if (saPassword == null)
                 {
-                    errors.Add($"{group.Key} (SA password not found)");
+                    errors.Add($"{group.Key.Name} (SA password not found)");
+                    progress?.Failed(uid, ownerKey);
+                    continue;
+                }
+
+                var fingerprint = TargetProgress.Fingerprint([specFingerprint, saPassword,
+                    .. group.Select(t => $"{t.Key} {t.HasMemorySpec} {t.HasTempDbVolume} {t.AllowsPrivileged}")]);
+                // This pass came back for a target that failed: not a reason to go again through the others.
+                if (progress?.IsDone(uid, ownerKey, fingerprint) == true)
+                {
+                    appliedOwners.Add(group.Key.Name);
                     continue;
                 }
 
                 // A slot of the target's DDL sessions, shared with the other kinds.
-                await using var slot = await targetLimiter.ForTargetAsync(group.First().OwnerKind, ns, group.Key, ct);
-
-                // A replica that fails no longer leaves the next ones unconfigured; the
-                // target is reported failed (and retried) once the others are done.
-                var replicaFailures = new List<string>();
-                foreach (var target in group)
+                await using var slot = await targetLimiter.TryForTargetAsync(group.Key.Kind, ns, group.Key.Name, ct);
+                if (slot is null)
                 {
-                    try
-                    {
-                        await ApplyToInstanceAsync(entity, target, saPassword, ledger, pass, ct);
-                    }
-                    catch (Exception ex) when (group.Count() > 1 && !ct.IsCancellationRequested)
-                    {
-                        logger.LogWarning(ex, "Failed to apply config to replica {Replica}", target.Instance);
-                        replicaFailures.Add($"{target.Instance}: {ex.Message}");
-                    }
+                    deferred.Add(group.Key.Name);
+                    metrics.TargetDeferred("SqlConfiguration");
+                    continue;
                 }
-                if (replicaFailures.Count > 0)
-                    throw new InvalidOperationException($"not applied on {string.Join("; ", replicaFailures)}");
-                appliedOwners.Add(group.Key);
+
+                var remarks = pass.PendingRestart.Values.Sum(i => i.Count);
+                await ApplyToOwnerAsync(entity, group, saPassword, smtpPasswords, ledger, pass, ct);
+                appliedOwners.Add(group.Key.Name);
+                if (pass.PendingRestart.Values.Sum(i => i.Count) == remarks)
+                    progress?.Converged(uid, ownerKey, fingerprint);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                logger.LogWarning(ex, "Failed to apply config to {Target}", group.Key);
+                logger.LogWarning("Failed to apply config to {Target}: {Error}", group.Key.Name, ex.Message);
                 // The condition lists the target only; the error text goes to the event.
-                errors.Add(group.Key);
+                errors.Add(group.Key.Name);
+                progress?.Failed(uid, ownerKey);
                 await eventPublisher.PublishAsync(entity, "ConfigurationApplyFailed",
-                    $"Could not apply the configuration to {group.Key}: {ex.Message}", "Warning", ct);
+                    $"Could not apply the configuration to {group.Key.Name}: {ex.Message}", "Warning", ct);
             }
         }
+        var complete = errors.Count == 0 && deferred.Count == 0;
+        progress?.EndPass(uid, complete);
 
         // An instance that left the selection gets back what this configuration changed.
+        var revertDeferred = false;
         var selected = targets.Select(t => t.Key).ToHashSet(StringComparer.Ordinal);
         var everyInstance = everyTarget.ToDictionary(t => t.Key, StringComparer.Ordinal);
+        var deselected = new List<ConfigTarget>();
         foreach (var instance in ledger.Instances.Where(i => !selected.Contains(i)).ToList())
         {
-            if (!everyInstance.TryGetValue(instance, out var former))
-            {
+            if (everyInstance.TryGetValue(instance, out var former))
+                deselected.Add(former);
+            else
                 ledger.Forget(instance); // gone with its instance
+        }
+        foreach (var group in deselected.GroupBy(t => (Kind: t.OwnerKind, Name: t.Owner)))
+        {
+            if (await SecretAsync(group.First().SaPasswordRef) is not { } saPassword)
+                continue;
+            await using var slot = await targetLimiter.TryForTargetAsync(group.Key.Kind, ns, group.Key.Name, ct);
+            if (slot is null)
+            {
+                metrics.TargetDeferred("SqlConfiguration");
+                revertDeferred = true;
                 continue;
             }
-
-            try
+            var failures = await ConfigTarget.ForEachAsync(group, connectionFactory, saPassword, async (former, connection) =>
             {
-                var saPassword = await SecretValues.TryGetAsync(kubernetesClient, former.SaPasswordRef, ns, ct);
-                if (saPassword == null)
-                    continue;
-                await using var connection = await connectionFactory.CreateConnectionAsync(former.Host, SqlEndpoints.ContainerPort, saPassword, "master", ct);
                 await LoadOwnedAsync(entity, connection, ledger, former.Key, ct);
                 await ledger.RevertAsync(sqlServerManager, connection, former, ct);
                 await ForgetOwnedAsync(entity, connection, ct);
                 await eventPublisher.PublishAsync(entity, "ConfigurationReverted",
                     $"{former.Instance} is no longer selected: the trace flags and sp_configure values this configuration changed were restored", ct: ct);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                logger.LogWarning(ex, "Could not revert configuration {Name} on deselected {Instance}; will retry", entity.Metadata.Name, instance);
-            }
+            }, ct);
+            foreach (var (former, error) in failures)
+                logger.LogWarning(error, "Could not revert configuration {Name} on deselected {Instance}; will retry", entity.Metadata.Name, former.Key);
         }
 
         // Update status (slim): counts + condition only; the per-instance applied list is
@@ -158,51 +204,60 @@ public class SqlConfigController(
         // Capture prior roll-ups before overwriting so we only re-stamp LastAppliedTime on a real change.
         // sp_configure is applied idempotently every reconcile; stamping the time unconditionally would
         // make the status byte-unstable, defeating the dedup and causing a self-reconcile hot loop.
-        var prevGen = entity.Status.ObservedGeneration;
-        var prevApplied = entity.Status.AppliedInstances;
-        var prevMatched = entity.Status.MatchedInstances;
-        entity.Status.ObservedGeneration = entity.Metadata.Generation ?? 0;
-        entity.Status.Phase = errors.Count == 0 ? (matched == 0 ? "Pending" : "Applied") : "PartiallyApplied";
-        entity.Status.MatchedInstances = matched;
-        entity.Status.AppliedInstances = appliedOwners.Count;
-        var appliedChanged = prevGen != entity.Status.ObservedGeneration
-            || prevApplied != appliedOwners.Count
-            || prevMatched != matched;
-        if (appliedOwners.Count > 0 && (appliedChanged || entity.Status.LastAppliedTime is null))
-            entity.Status.LastAppliedTime = _clock.GetUtcNow().UtcDateTime;
-        ConditionOps.Set(entity.Status.Conditions ??= [], "Applied",
-            errors.Count == 0 ? "True" : "False",
-            errors.Count == 0 ? "ConfigurationApplied" : "PartiallyApplied",
-            errors.Count == 0
-                ? $"Applied to {appliedOwners.Count} target(s)"
-                : $"Applied to {appliedOwners.Count}, failed on {errors.Count}: {string.Join(", ", errors)} (see events)");
+        var appliedChanged = false;
+        if (errors.Count == 0 && deferred.Count > 0)
+        {
+            // Neither applied nor failed: what the last complete pass said stands until the next one.
+            if (before.ObservedGeneration == 0)
+                ConditionOps.Set(entity.Status.Conditions ??= [], "Applied", "False", "TargetBusy",
+                    $"Waiting for {string.Join(", ", deferred)}, busy with other resources");
+        }
+        else
+        {
+            entity.Status.ObservedGeneration = entity.Metadata.Generation ?? 0;
+            entity.Status.Phase = errors.Count == 0 ? (matched == 0 ? "Pending" : "Applied") : "PartiallyApplied";
+            entity.Status.MatchedInstances = matched;
+            entity.Status.AppliedInstances = appliedOwners.Count;
+            appliedChanged = before.ObservedGeneration != entity.Status.ObservedGeneration
+                || before.AppliedInstances != appliedOwners.Count
+                || before.MatchedInstances != matched;
+            if (appliedOwners.Count > 0 && (appliedChanged || entity.Status.LastAppliedTime is null))
+                entity.Status.LastAppliedTime = _clock.GetUtcNow().UtcDateTime;
+            ConditionOps.Set(entity.Status.Conditions ??= [], "Applied",
+                errors.Count == 0 ? "True" : "False",
+                errors.Count == 0 ? "ConfigurationApplied" : "PartiallyApplied",
+                errors.Count == 0
+                    ? $"Applied to {appliedOwners.Count} target(s)"
+                    : $"Applied to {appliedOwners.Count}, failed on {errors.Count}: {string.Join(", ", errors)} (see events)");
+        }
 
+        // A condition is raised by any target, and only cleared once all of them were gone through.
         if (pass.ReconfigureBlocked.Count > 0)
-            ConditionOps.Set(entity.Status.Conditions, ReconfigureGuard.Condition, "True", ReconfigureGuard.Condition,
+            ConditionOps.Set(entity.Status.Conditions ??= [], ReconfigureGuard.Condition, "True", ReconfigureGuard.Condition,
                 $"sp_configure values armed by someone else wait for a RECONFIGURE on {string.Join("; ", pass.ReconfigureBlocked)}: " +
                 "the operator commits nothing there until they are committed or reverted.");
-        else
+        else if (complete)
             ReconfigureGuard.Clear(entity.Status.Conditions);
 
-        // An option that only takes effect after a restart is otherwise invisible — the
-        // value sits "armed" in sys.configurations and the behaviour changes at the next unrelated
-        // restart, with nothing linking the two.
-        ConditionOps.Set(entity.Status.Conditions, "PendingRestart",
-            pass.RestartRequiredApplied.Count > 0 ? "True" : "False",
-            pass.RestartRequiredApplied.Count > 0 ? "RestartRequiredOptionsApplied" : "NoPendingRestart",
-            pass.RestartRequiredApplied.Count > 0
-                ? $"Applied option(s) that only take effect after a restart: {string.Join(", ", pass.RestartRequiredApplied.OrderBy(x => x))}"
-                : "No configuration change is waiting for a restart");
+        // An option that only takes effect after a restart is otherwise invisible — the value waits
+        // in sys.configurations and the behaviour changes at the next unrelated restart, with nothing
+        // linking the two. Said until the restart, not only by the pass that set the option.
+        if (pass.PendingRestart.Count > 0)
+            ConditionOps.Set(entity.Status.Conditions ??= [], "PendingRestart", "True", "RestartRequiredOptionsApplied",
+                "Option(s) waiting for a restart: " +
+                string.Join("; ", pass.PendingRestart.Select(o => $"{o.Key} on {string.Join(", ", o.Value)}")));
+        else if (complete)
+            ConditionOps.Set(entity.Status.Conditions ??= [], "PendingRestart", "False", "NoPendingRestart",
+                "No configuration change is waiting for a restart");
         if (pass.RestartRequiredApplied.Count > 0)
             await eventPublisher.PublishAsync(entity, "RestartRequired",
-                $"sp_configure option(s) {string.Join(", ", pass.RestartRequiredApplied.OrderBy(x => x))} were applied but only take " +
+                $"sp_configure option(s) {string.Join(", ", pass.RestartRequiredApplied)} were applied but only take " +
                 "effect after a SQL Server restart.", "Warning", ct);
 
         // Success events only when the applied state actually changed.
-        if (appliedChanged)
-            foreach (var owner in appliedOwners)
-                await eventPublisher.PublishAsync(entity, "ConfigurationApplied", $"Applied to {owner}", ct: ct);
-        metrics.SetTargets("SqlConfiguration", ns, entity.Metadata.Name, appliedOwners.Count, matched, errors.Count);
+        if (appliedChanged && appliedOwners.Count > 0)
+            await eventPublisher.PublishAsync(entity, "ConfigurationApplied", $"Applied to {string.Join(", ", appliedOwners)}", ct: ct);
+        metrics.SetTargets("SqlConfiguration", ns, entity.Metadata.Name, entity.Status.AppliedInstances, matched, errors.Count);
 
         // The ownership record lives in the status. The annotations earlier versions wrote on
         // the CR itself are removed once imported.
@@ -223,33 +278,73 @@ public class SqlConfigController(
         }
 
         entity = await kubernetesClient.UpdateStatusAsync(entity, ct);
-        logger.LogInformation("SqlConfiguration {Name} reconciled ({Applied} applied, {Errors} errors)",
+        logger.LogDebug("SqlConfiguration {Name} reconciled ({Applied} applied, {Errors} errors)",
             entity.Metadata.Name, appliedOwners.Count, errors.Count);
         // Partial application retries instead of staying PartiallyApplied forever.
         return errors.Count > 0
             ? ReconciliationResult<SqlConfiguration>.Success(entity, TimeSpan.FromSeconds(30))
-            : ReconciliationResult<SqlConfiguration>.Success(entity);
+            : deferred.Count > 0 || revertDeferred
+                ? ReconciliationResult<SqlConfiguration>.Success(entity, TargetLimiterExtensions.BusyRetryDelay)
+                : ReconciliationResult<SqlConfiguration>.Success(entity);
     }
 
     public Task<ReconciliationResult<SqlConfiguration>> DeletedAsync(SqlConfiguration entity, CancellationToken ct)
     {
         logger.LogInformation("SqlConfiguration {Name} deleted", entity.Metadata.Name);
         metrics.ForgetResource("SqlConfiguration", entity.Metadata.NamespaceProperty, entity.Metadata.Name);
+        progress?.Forget(entity.Metadata.Uid);
         return Task.FromResult(ReconciliationResult<SqlConfiguration>.Success(entity));
     }
 
-    private async Task ApplyToInstanceAsync(SqlConfiguration config, ConfigTarget target, string password,
-        ConfigurationLedger ledger, PassState pass, CancellationToken ct)
+    private static string OwnerKey((string Kind, string Name) owner) => $"{owner.Kind}/{owner.Name}";
+
+    /// <summary>The SMTP password of each mail account, null for an account without one. An account whose
+    /// Secret cannot be read is left out: its password on the servers is kept.</summary>
+    private async Task<Dictionary<string, string?>> ReadSmtpPasswordsAsync(SqlConfiguration config, Func<SecretReference?, Task<string?>> secret)
+    {
+        var passwords = new Dictionary<string, string?>(StringComparer.Ordinal);
+        if (config.Spec.DatabaseMail is not { Enabled: true, Accounts: { } accounts })
+            return passwords;
+        foreach (var account in accounts)
+        {
+            if (account.Smtp.CredentialsSecretRef is not { } secretRef)
+            {
+                passwords[account.Name] = null;
+                continue;
+            }
+            if (await secret(secretRef) is { } password)
+                passwords[account.Name] = password;
+            else
+                logger.LogWarning("The SMTP credentials of mail account {Account} cannot be read from Secret {Secret}; those of the servers are kept",
+                    account.Name, secretRef.Name);
+        }
+        return passwords;
+    }
+
+    /// <summary>Applies the configuration to an instance, or to every replica of an AG. A replica that fails
+    /// does not leave the next ones unconfigured; the target is reported failed (and retried) once the
+    /// others are done.</summary>
+    private async Task ApplyToOwnerAsync(SqlConfiguration entity, IEnumerable<ConfigTarget> servers, string saPassword,
+        Dictionary<string, string?> smtpPasswords, ConfigurationLedger ledger, PassState pass, CancellationToken ct)
+    {
+        var failures = await ConfigTarget.ForEachAsync(servers, connectionFactory, saPassword,
+            (server, connection) => ApplyToInstanceAsync(entity, server, connection, smtpPasswords, ledger, pass, ct), ct);
+        foreach (var (server, error) in failures)
+            logger.LogWarning(error, "Failed to apply config to {Instance}", server.Instance);
+        if (failures.Count > 0)
+            throw new InvalidOperationException($"not applied on {string.Join("; ", failures.Select(f => $"{f.Server.Instance}: {f.Error.Message}"))}");
+    }
+
+    private async Task ApplyToInstanceAsync(SqlConfiguration config, ConfigTarget target, SqlConnection connection,
+        Dictionary<string, string?> smtpPasswords, ConfigurationLedger ledger, PassState pass, CancellationToken ct)
     {
         var instanceName = target.Instance;
-        await using var connection = await connectionFactory.CreateConnectionAsync(target.Host, SqlEndpoints.ContainerPort, password, "master", ct);
         // The records of this server complete the status ledger — a recreated configuration
         // still puts back the values it found and turns off the flags it turned on.
         await LoadOwnedAsync(config, connection, ledger, target.Key, ct);
         var owner = ownership is not null ? OwnerOf(config) : null;
 
-        var inUse = await sqlServerManager.GetCurrentConfigAsync(connection, ct);
-        var configured = await sqlServerManager.GetConfiguredValuesAsync(connection, ct);
+        var current = await sqlServerManager.GetConfigAsync(connection, ct: ct);
         var spec = config.Spec.SpConfigure;
         var desiredOptions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -257,31 +352,26 @@ public class SqlConfigController(
         // instance's flag over to the next one, whose RECONFIGURE then committed values a DBA had
         // armed there. Set and committed in one batch, refused while a DBA's value is pending.
         var armed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var restartRequiredArmed = new List<string>();
 
         async Task Apply(string name, int? desired)
         {
             if (desired == null)
                 return;
             desiredOptions.Add(name);
-
-            // An option that needs a restart keeps its old value_in_use until then; compared
-            // against value_in_use it was re-issued (with a RECONFIGURE) on every single pass.
-            var restartRequired = RestartRequiredOptions.Contains(name);
-            var current = (restartRequired ? configured : inUse).TryGetValue(name, out var v) ? v : (int?)null;
-            if (current == desired.Value)
-                return;
-
-            // Remember what was there before the operator first changed it.
-            if (configured.TryGetValue(name, out var before))
+            if (current.TryGetValue(name, out var found))
             {
-                ledger.RecordOriginal(target.Key, name, before);
+                if (!SpConfigure.Differs(name, found, desired.Value))
+                {
+                    if (!found.Dynamic && found.InUse != desired.Value)
+                        pass.WaitsForRestart(name, instanceName);
+                    return;
+                }
+                // Remember what was there before the operator first changed it.
+                ledger.RecordOriginal(target.Key, name, found.Value);
                 if (owner is not null)
-                    await ownership!.RecordOriginalSettingAsync(connection, name, before, owner, ct);
+                    await ownership!.RecordOriginalSettingAsync(connection, name, found.Value, owner, ct);
             }
             armed[name] = desired.Value;
-            if (restartRequired)
-                restartRequiredArmed.Add(name);
         }
 
         Task ApplyBool(string name, bool? desired) => Apply(name, desired is { } d ? (d ? 1 : 0) : null);
@@ -385,8 +475,16 @@ public class SqlConfigController(
             if (desiredOptions.Contains(option))
                 continue;
             if (!target.IsManagedByTheInstance(option)
-                && (!configured.TryGetValue(option, out var current) || current != original))
+                && (!current.TryGetValue(option, out var found) || found.Value != original))
                 armed[option] = original;
+        }
+
+        // Database Mail needs its option, whatever else is asked of it.
+        if (config.Spec.DatabaseMail?.Enabled == true)
+        {
+            armed.Remove(SpConfigure.DatabaseMail);
+            if (!current.TryGetValue(SpConfigure.DatabaseMail, out var mailOption) || mailOption.InUse != 1)
+                armed[SpConfigure.DatabaseMail] = 1;
         }
 
         // RECONFIGURE used to run unconditionally on every pass. RECONFIGURE commits
@@ -395,7 +493,8 @@ public class SqlConfigController(
         // And when there was something of ours to commit, it still did; now it refuses.
         try
         {
-            await sqlServerManager.ApplyConfigurationAsync(connection, armed, ct);
+            if (armed.Count > 0)
+                await sqlServerManager.ApplyConfigurationAsync(connection, armed, ct);
         }
         catch (ReconfigureBlockedException ex)
         {
@@ -403,8 +502,14 @@ public class SqlConfigController(
             throw;
         }
         foreach (var (name, value) in armed)
+        {
             logger.LogInformation("Applied sp_configure '{Name}' = {Value} on {Instance}", name, value, instanceName);
-        pass.RestartRequiredApplied.UnionWith(restartRequiredArmed);
+            if (current.TryGetValue(name, out var found) && !found.Dynamic && found.InUse != value)
+            {
+                pass.RestartRequiredApplied.Add(name);
+                pass.WaitsForRestart(name, instanceName);
+            }
+        }
         // The originals of options that left the spec are forgotten once put back.
         foreach (var (option, _) in ledger.Originals(target.Key).ToList())
             if (!desiredOptions.Contains(option))
@@ -458,28 +563,29 @@ public class SqlConfigController(
         {
             var tempDbPath = target.HasTempDbVolume ? "/var/opt/mssql/tempdb" : "/var/opt/mssql/data";
 
+            var files = await sqlServerManager.GetTempDbFilesAsync(connection, ct);
+
             // Relocate existing tempdb files to dedicated volume if needed
             if (target.HasTempDbVolume)
             {
-                var fileLocations = await sqlServerManager.GetTempDbFileLocationsAsync(connection, ct);
-                foreach (var (name, fileName) in fileLocations)
+                foreach (var file in files.Where(f => !f.Path.StartsWith(tempDbPath + "/", StringComparison.Ordinal)))
                 {
-                    if (!fileName.StartsWith(tempDbPath))
-                    {
-                        var newFileName = $"{tempDbPath}/{Path.GetFileName(fileName)}";
-                        await sqlServerManager.RelocateTempDbFileAsync(connection, name, newFileName, ct);
-                        logger.LogInformation("Relocated TempDB file {Name} from {Old} to {New} on {Instance} (requires restart)",
-                            name, fileName, newFileName, instanceName);
-                    }
+                    var newFileName = $"{tempDbPath}/{Path.GetFileName(file.Path)}";
+                    await sqlServerManager.RelocateTempDbFileAsync(connection, file.Name, newFileName, ct);
+                    logger.LogInformation("Relocated TempDB file {Name} from {Old} to {New} on {Instance} (requires restart)",
+                        file.Name, file.Path, newFileName, instanceName);
                 }
             }
 
-            var currentFiles = await sqlServerManager.GetTempDbFileCountAsync(connection, ct);
-            while (currentFiles < config.Spec.TempDb.DataFiles)
+            var missing = config.Spec.TempDb.DataFiles - files.Count(f => f.IsData);
+            if (missing > 0)
             {
-                await sqlServerManager.AddTempDbFileAsync(connection, config.Spec.TempDb.InitialSizeMb, config.Spec.TempDb.AutoGrowthMb, tempDbPath, ct);
-                currentFiles++;
-                logger.LogInformation("Added TempDB file on {Instance}, now at {Count}", instanceName, currentFiles);
+                // SQL Server names the files it creates tempdev, tempdev2, tempdev3…: the numbers follow
+                // theirs, and one that is taken is passed over.
+                var taken = files.Select(f => f.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var names = Enumerable.Range(2, taken.Count + missing).Select(n => $"tempdev{n}").Where(n => !taken.Contains(n)).Take(missing).ToList();
+                await sqlServerManager.AddTempDbFilesAsync(connection, names, config.Spec.TempDb.InitialSizeMb, config.Spec.TempDb.AutoGrowthMb, tempDbPath, ct);
+                logger.LogInformation("Added TempDB file(s) {Files} on {Instance}", string.Join(", ", names), instanceName);
             }
         }
 
@@ -493,22 +599,11 @@ public class SqlConfigController(
                 await sqlServerManager.SetModelFileGrowthAsync(connection, modelNow.LogicalName, model.AutoGrowthMb, ct);
         }
 
-        // Database Mail
-        if (config.Spec.DatabaseMail?.Enabled == true)
-        {
-            var configNs = config.Metadata.NamespaceProperty;
-            async Task<string?> ResolveSmtpSecret(SecretReference secretRef, CancellationToken token)
-                => await SecretValues.TryGetAsync(kubernetesClient, secretRef, configNs, token);
-            await databaseMailManager.ConfigureAsync(connection, config.Spec.DatabaseMail, ResolveSmtpSecret, ct);
-            logger.LogInformation("Database Mail configured on {Instance}", instanceName);
-        }
-
-        // Agent Operators
-        if (config.Spec.AgentOperators != null)
-        {
-            await databaseMailManager.ConfigureOperatorsAsync(connection, config.Spec.AgentOperators, ct);
-            logger.LogInformation("Agent operators configured on {Instance}", instanceName);
-        }
+        // Database Mail and the Agent operators
+        var mail = config.Spec.DatabaseMail is { Enabled: true } enabled ? enabled : null;
+        if ((mail is not null || config.Spec.AgentOperators is not null)
+            && await databaseMailManager.ConfigureAsync(connection, mail, config.Spec.AgentOperators, smtpPasswords, ct))
+            logger.LogInformation("Database Mail and Agent operators configured on {Instance}", instanceName);
 
         logger.LogDebug("Configuration applied to {Instance}", instanceName);
     }
@@ -516,34 +611,18 @@ public class SqlConfigController(
     /// <summary>Availability groups this configuration applies to: by
     /// <c>instanceTemplate.configurationRef</c> or by label selector, exactly like instances.</summary>
     private static List<SqlAvailabilityGroup> SelectAgs(SqlConfiguration config, IEnumerable<SqlAvailabilityGroup> all)
-        => all.Where(ag => ag.Spec.InstanceTemplate?.ConfigurationRef?.Name == config.Metadata.Name
-                           || SqlConfigurationResolver.SelectorMatches(config, ag.Metadata.Labels))
-            .ToList();
+        => all.Where(ag => Selects(config, ag)).ToList();
 
     private static List<SqlInstance> SelectInstances(SqlConfiguration config, IEnumerable<SqlInstance> all)
-        => all.Where(instance => instance.Spec.ConfigurationRef?.Name == config.Metadata.Name
-                                 || SqlConfigurationResolver.SelectorMatches(config, instance.Metadata.Labels))
-            .ToList();
+        => all.Where(instance => Selects(config, instance)).ToList();
 
-    /// <summary>sp_configure options that only take effect after a restart. Comparing
-    /// them against <c>value_in_use</c> (what GetCurrentConfigAsync returns) makes the operator
-    /// re-issue them on every single pass — and the value stays silently "armed" until someone
-    /// restarts the instance, at which point the behaviour changes with no deployment.</summary>
-    private static readonly HashSet<string> RestartRequiredOptions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "max worker threads",
-        "c2 audit mode",
-        "common criteria compliance enabled",
-        "lightweight pooling",
-        "priority boost",
-        "affinity mask",
-        "affinity64 mask",
-        "affinity I/O mask",
-        "affinity64 I/O mask",
-        "remote access",
-        "external scripts enabled",
-        "clr enabled",
-    };
+    private static bool Selects(SqlConfiguration config, SqlAvailabilityGroup ag)
+        => ag.Spec.InstanceTemplate?.ConfigurationRef?.Name == config.Metadata.Name
+           || SqlConfigurationResolver.SelectorMatches(config, ag.Metadata.Labels);
+
+    private static bool Selects(SqlConfiguration config, SqlInstance instance)
+        => instance.Spec.ConfigurationRef?.Name == config.Metadata.Name
+           || SqlConfigurationResolver.SelectorMatches(config, instance.Metadata.Labels);
 
     /// <summary>
     /// Finds other SqlConfigurations in the namespace whose targets overlap with ours and that set the
@@ -552,10 +631,13 @@ public class SqlConfigController(
     /// </summary>
     private async Task<List<string>> DetectConflictingConfigurationsAsync(
         SqlConfiguration entity, IReadOnlyCollection<SqlInstance> targets, IReadOnlyCollection<SqlAvailabilityGroup> targetAgs,
-        IReadOnlyCollection<SqlInstance> allInstances, IReadOnlyCollection<SqlAvailabilityGroup> allAgs, string ns, CancellationToken ct)
+        string ns, CancellationToken ct)
     {
         var conflicts = new List<string>();
         if (targets.Count == 0 && targetAgs.Count == 0)
+            return conflicts;
+        var mine = FlattenOptions(entity);
+        if (mine.Count == 0)
             return conflicts;
 
         List<SqlConfiguration> others;
@@ -573,30 +655,22 @@ public class SqlConfigController(
             return conflicts;
         }
 
-        var mine = FlattenOptions(entity);
-        if (mine.Count == 0)
-            return conflicts;
-
-        var mineTargets = targets.Select(i => $"SqlInstance/{i.Metadata.Name}")
-            .Concat(targetAgs.Select(a => $"SqlAvailabilityGroup/{a.Metadata.Name}"))
-            .ToHashSet(StringComparer.Ordinal);
         foreach (var other in others)
         {
-            var shared = SelectInstances(other, allInstances).Select(i => $"SqlInstance/{i.Metadata.Name}")
-                .Concat(SelectAgs(other, allAgs).Select(a => $"SqlAvailabilityGroup/{a.Metadata.Name}"))
-                .Where(mineTargets.Contains)
+            // The options first: most configurations agree, and their targets need not be looked at.
+            var theirs = FlattenOptions(other);
+            var opposed = mine.Where(o => theirs.TryGetValue(o.Key, out var otherValue) && otherValue != o.Value).ToList();
+            if (opposed.Count == 0)
+                continue;
+            var shared = targets.Where(i => Selects(other, i)).Select(i => $"SqlInstance/{i.Metadata.Name}")
+                .Concat(targetAgs.Where(a => Selects(other, a)).Select(a => $"SqlAvailabilityGroup/{a.Metadata.Name}"))
                 .ToList();
             if (shared.Count == 0)
                 continue;
-
-            var theirs = FlattenOptions(other);
-            foreach (var (option, value) in mine)
-            {
-                if (theirs.TryGetValue(option, out var otherValue) && otherValue != value)
-                    conflicts.Add(
-                        $"SqlConfiguration '{other.Metadata.Name}' sets '{option}' to {otherValue} while this one sets it to {value}, " +
-                        $"and both target {string.Join(", ", shared)}");
-            }
+            foreach (var (option, value) in opposed)
+                conflicts.Add(
+                    $"SqlConfiguration '{other.Metadata.Name}' sets '{option}' to {theirs[option]} while this one sets it to {value}, " +
+                    $"and both target {string.Join(", ", shared)}");
         }
 
         return conflicts;
@@ -655,32 +729,28 @@ public class SqlConfigController(
     /// <summary>The records of this server added to the ledger (the status may have lost them), and
     /// the entries only the status knows (written by earlier versions) recorded here: the status
     /// becomes a cache of what SQL holds.</summary>
-    private async Task LoadOwnedAsync(SqlConfiguration config, Microsoft.Data.SqlClient.SqlConnection connection,
+    private async Task LoadOwnedAsync(SqlConfiguration config, SqlConnection connection,
         ConfigurationLedger ledger, string instanceKey, CancellationToken ct)
     {
         if (ownership is null || OwnerOf(config) is not { } owner)
             return;
-        var settings = (await ownership.GetOwnedSettingsAsync(connection, owner, ct)).Select(s => s.Setting)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var flags = (await ownership.GetOwnedTraceFlagsAsync(connection, owner, ct)).ToHashSet();
+        var recorded = await ownership.GetOwnedChangesAsync(connection, owner, ct);
+        var settings = recorded.Settings.Select(s => s.Setting).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var (option, value) in ledger.Originals(instanceKey).Where(o => !settings.Contains(o.Option)).ToList())
             await ownership.RecordOriginalSettingAsync(connection, option, value, owner, ct);
-        foreach (var flag in ledger.TraceFlags(instanceKey).Where(f => !flags.Contains(f)).ToList())
+        foreach (var flag in ledger.TraceFlags(instanceKey).Except(recorded.TraceFlags).ToList())
             await ownership.RecordTraceFlagAsync(connection, flag, owner, ct);
 
-        foreach (var setting in await ownership.GetOwnedSettingsAsync(connection, owner, ct))
+        foreach (var setting in recorded.Settings)
             ledger.RecordOriginal(instanceKey, setting.Setting, (int)setting.OriginalValue);
-        ledger.TraceFlags(instanceKey).UnionWith(flags);
+        ledger.TraceFlags(instanceKey).UnionWith(recorded.TraceFlags);
     }
 
     /// <summary>The records of this server dropped once everything is put back.</summary>
-    private async Task ForgetOwnedAsync(SqlConfiguration config, Microsoft.Data.SqlClient.SqlConnection connection, CancellationToken ct)
+    private async Task ForgetOwnedAsync(SqlConfiguration config, SqlConnection connection, CancellationToken ct)
     {
         if (ownership is null || OwnerOf(config) is not { } owner)
             return;
-        foreach (var setting in await ownership.GetOwnedSettingsAsync(connection, owner, ct))
-            await ownership.ForgetSettingAsync(connection, setting.Setting, owner, ct);
-        foreach (var flag in await ownership.GetOwnedTraceFlagsAsync(connection, owner, ct))
-            await ownership.ForgetTraceFlagAsync(connection, flag, owner, ct);
+        await ownership.ForgetOwnedChangesAsync(connection, owner, ct);
     }
 }

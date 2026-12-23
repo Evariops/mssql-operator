@@ -30,6 +30,22 @@ CREATE TABLE dbo.HaProbe (
     Seq    INT PRIMARY KEY,
     Ts     DATETIME2 NOT NULL,
     Writer NVARCHAR(128) NOT NULL);
+-- One row per page. The load (load.yaml) rewrites it during the failovers.
+IF OBJECT_ID('dbo.Ballast') IS NULL
+CREATE TABLE dbo.Ballast (
+    Id      INT PRIMARY KEY,
+    Payload CHAR(8000) NOT NULL);
+GO
+-- 128 rows per megabyte, 64 MB per transaction.
+DECLARE @rows INT = __SEED_MB__ * 128, @from INT = ISNULL((SELECT MAX(Id) FROM dbo.Ballast), 0);
+WHILE @from < @rows
+BEGIN
+    INSERT dbo.Ballast(Id, Payload)
+    SELECT TOP (IIF(@rows - @from < 8192, @rows - @from, 8192))
+           @from + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), REPLICATE('x', 8000)
+    FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+    SET @from += 8192;
+END
 GO
 IF NOT EXISTS (SELECT 1 FROM dbo.Customers)
 BEGIN
@@ -50,5 +66,6 @@ END
 GO
 SELECT 'Customers' tbl, COUNT(*) cnt FROM dbo.Customers
 UNION ALL SELECT 'Products', COUNT(*) FROM dbo.Products
-UNION ALL SELECT 'Orders', COUNT(*) FROM dbo.Orders;
+UNION ALL SELECT 'Orders', COUNT(*) FROM dbo.Orders
+UNION ALL SELECT 'Ballast', COUNT(*) FROM dbo.Ballast;
 GO

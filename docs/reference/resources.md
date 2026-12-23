@@ -123,7 +123,7 @@ The operator creates a StatefulSet `<name>` (pods `<name>-0` to `<name>-N`), the
 | `failover.maxDataLossKb` | | Blocks the automatic failover with data loss, since the loss cannot be measured without the primary. |
 | `failover.preferredTargets[]` | | Ordinals preferred among equally advanced candidates. |
 | `failover.removeDisconnectedReplicaAfterMinutes` | `30` | Removes a replica that holds the log back (log 85 % full), and adds it back when it returns. `0` disables. |
-| `failover.splitBrainProtection.fencingTimeoutSeconds` | `30` | Maximum wait for VolumeAttachments to disappear when fencing a primary on a NotReady node. |
+| `failover.splitBrainProtection.fencingTimeoutSeconds` | `60` (`30` without `splitBrainProtection`) | Maximum wait for VolumeAttachments to disappear when fencing a primary on a NotReady node. |
 | `updateStrategy.rollingUpdate.pauseBetweenPodsSeconds` | `60` | Pause between two replicas during a rolling update. |
 | `volumeAutoGrow.mode` | `Auto` | Grows data and log volumes online at 80 % usage, up to 4 times their declared size. |
 | `topologySpread` / `antiAffinity` | spread over nodes and zones, preferred | Replica placement. |
@@ -303,12 +303,12 @@ A configuration applies to every `SqlInstance` whose `spec.configurationRef.name
 | `traceFlags.startup` | Startup trace flags, written to `mssql.conf` and applied at the next restart. |
 | `tempDb` | Number and size of tempdb data files. Files are added, never removed. |
 | `serverSettings.defaultDataPath` / `defaultLogPath` / `defaultBackupPath` | Written to `mssql.conf` and applied at the next restart. |
-| `databaseMail` | Profiles and SMTP accounts, with passwords from Secrets. Requires an egress rule when a network policy is enabled. |
-| `agentOperators[]` | SQL Agent operators, used by job notifications. |
+| `databaseMail` | Profiles and SMTP accounts, with passwords from Secrets. A Secret that cannot be read leaves the password of the server as it is. Requires an egress rule when a network policy is enabled. |
+| `agentOperators[]` | SQL Agent operators, used by job notifications. Pager hours are written `HHmmss` or `HH:mm`; giving the weekday or Saturday hours puts the operator on duty on these days. |
 
 ### Status
 
-`status.phase` is one of `Pending`, `Applied`, `PartiallyApplied` or `Failed`. `PendingRestart` lists the options waiting for a restart; the operator does not restart SQL Server to apply them. Deleting the configuration, or no longer targeting a server, restores the previous values.
+`status.phase` is one of `Pending`, `Applied`, `PartiallyApplied` or `Failed`. `PendingRestart` lists the options waiting for a restart, with the servers concerned, until the restart takes place; the operator does not restart SQL Server to apply them. Deleting the configuration, or no longer targeting a server, restores the previous values.
 
 ## SqlAgentJob
 
@@ -376,10 +376,10 @@ spec:
 | `target` | required | `instances`, `availabilityGroups` and/or `matchLabels`, in the same namespace. |
 | `databases` / `databaseFilter` | | Database names, or a `pattern` with `exclude`. |
 | `inline[]` | | `name`, `schema` (`dbo`), `definition`. |
-| `github` | | `repository` (`owner/repo`), `ref.tag` or `ref.sha`, `paths[]`, `include` / `exclude` globs, `authSecretRef`. |
+| `github` | | `repository` (`owner/repo`), `ref.tag` or `ref.sha`, `paths[]` (files), `include` / `exclude` globs on the `.sql` files, `authSecretRef`. At most 32 MB of scripts. |
 | `sync.intervalMinutes` | `30` | Check interval for GitHub sources. |
 | `sync.followLatestRelease` / `releaseFilter` | `false` | Deploys the latest matching release. |
-| `deploymentOptions.transactional` | `true` | Applies the changed procedures of a database in one transaction. |
+| `deploymentOptions.transactional` | `true` | Each procedure is always applied in its own transaction. With `true`, `strategy: DropAndCreate` is ignored: a procedure is never dropped first. |
 | `deploymentOptions.dryRun` | `false` | Plans without deploying. |
 | `deploymentOptions.deployAs` | `LeastPrivilege` | Deploys through a `db_ddladmin`-only login. `Sa` requires the target annotation `allow-sa-deployments`. |
 
@@ -429,7 +429,15 @@ The annotation `mssql-operator.evariops.com/rotate: "true"` starts a rotation. T
 
 ### Status
 
-`kubectl get sqltdecertificate` shows the encrypted and pending counts. `status.rotationPhase` is one of `Idle`, `Preparing`, `Rotating`, `RetentionWaiting` or `Failed`. The conditions `CertificateExpiry` and `CertificateAge` warn before the certificate expires or gets old. `kubectl get tdedatabasestates` shows the state of each database.
+`kubectl get sqltdecertificate` shows the encrypted and pending counts. `status.rotationPhase` is one of:
+
+- `Idle`: nothing to do.
+- `Preparing`: a target is not ready — unreachable, a replica without the certificate, or a missing backup of the key. No database is written there.
+- `Rotating`: databases still wait for the new certificate or for the regeneration of their key.
+- `RetentionWaiting`: the rotation is done. Keep the previous certificate until `status.retireNotBefore`.
+- `Failed`: the operation failed on a database.
+
+The conditions `CertificateExpiry` and `CertificateAge` warn before the certificate expires or gets old. `kubectl get tdedatabasestates` shows the state of each database.
 
 ## SqlControlRecord
 

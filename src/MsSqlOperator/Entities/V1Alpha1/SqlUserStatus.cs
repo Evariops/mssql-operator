@@ -1,4 +1,5 @@
 using MsSqlOperator.Entities.Common;
+using MsSqlOperator.Operator.Abstractions;
 
 namespace MsSqlOperator.Entities.V1Alpha1;
 
@@ -7,7 +8,7 @@ namespace MsSqlOperator.Entities.V1Alpha1;
 /// per-replica login and per-database user/role detail is no longer stored here — it is served live by
 /// the aggregated APIService (<c>sqlusertargets</c>), emitted as Events, and counted via metrics.
 /// </summary>
-public class SqlUserStatus
+public class SqlUserStatus : IHasConditions
 {
     /// <summary>The login name last applied in SQL: when the spec name differs,
     /// the controller renames the login (SID preserved) instead of orphaning the old one.</summary>
@@ -30,8 +31,9 @@ public class SqlUserStatus
     public int FailedTargets { get; set; }
 
     /// <summary>Grants this resource made, per target (<c>{kind}/{target}|{grant}|{value}</c>): the
-    /// ones the spec no longer asks for are revoked. A grant made outside the operator is never listed,
-    /// so it is never revoked.</summary>
+    /// ones the spec no longer asks for are revoked. The databases that received the same grants share
+    /// one <c>dgrants</c> entry. A grant made outside the operator is never listed, so it is never
+    /// revoked.</summary>
     public List<string>? AppliedGrants { get; set; }
 
     /// <summary>Failed cleanup attempts per target while the resource is being deleted (kept

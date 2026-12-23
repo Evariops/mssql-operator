@@ -7,13 +7,16 @@ FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0@sha256:de4fe90a
 # descriptions — the operator itself never reads it) and .editorconfig (CA2100=suggestion; required
 # because TreatWarningsAsErrors is on).
 WORKDIR /build
-COPY ["nuget.config", "./"]
+COPY ["Directory.Build.props", "nuget.config", "./"]
 COPY ["src/MsSqlOperator/MsSqlOperator.csproj", "src/MsSqlOperator/"]
 COPY ["src/MsSqlOperator.Core/MsSqlOperator.Core.csproj", "src/MsSqlOperator.Core/"]
 RUN dotnet restore "src/MsSqlOperator/MsSqlOperator.csproj"
 COPY . .
 WORKDIR "/build/src/MsSqlOperator"
-RUN dotnet publish -c Release -o /app/publish
+# No analyzers: the Build & Test job runs them on the same commit, and release.yml before it pushes.
+# The Windows binaries and the translated messages of SqlClient are never used on Linux.
+RUN dotnet publish --no-restore -c Release -p:RunAnalyzers=false -p:SatelliteResourceLanguages=en -o /app/publish \
+    && rm -rf /app/publish/runtimes/win*
 
 # Chiseled runtime — no shell, no package manager, minimal attack surface.
 # Runs as the non-root app user (UID 64198) baked into the chiseled image.

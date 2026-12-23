@@ -133,14 +133,37 @@ public record AgDatabaseStateInfo(
     long LogSendQueueSize,
     long RedoQueueSize,
     // Suspension is not a synchronization_state_desc value (a suspended database reports
-    // NOT SYNCHRONIZING there): it comes from drs.is_suspended / suspend_reason_desc.
+    // NOT SYNCHRONIZING there): it comes from drs.is_suspended.
     bool IsSuspended = false,
-    string? SuspendReason = null,
     // drs.last_hardened_lsn, as seen by the replica that answered.
     decimal? LastHardenedLsn = null,
     // drs.redo_rate, KB/s of log redone on this replica (0 when idle).
     long RedoRate = 0
 );
+
+/// <summary>What one replica says of itself, and a primary of the whole AG, in one read.</summary>
+/// <param name="ProductVersion">The engine build.</param>
+/// <param name="HasAvailabilityGroup">False when the replica does not know the AG (recreated on a blank volume).</param>
+/// <param name="Role">Its own role.</param>
+/// <param name="RequiredSynchronizedSecondaries">REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT.</param>
+/// <param name="BackupPreference">AUTOMATED_BACKUP_PREFERENCE.</param>
+/// <param name="ReplicaStates">All the replicas from a primary, its own row from a secondary; null when they could not be read.</param>
+/// <param name="DatabaseStates">The same for the databases.</param>
+/// <param name="Volumes">The space of each volume that holds database files; null when unknown.</param>
+/// <param name="LogUsage">From a primary, the log usage of each database of the AG; null when unknown.</param>
+public sealed record ReplicaHealthRead(
+    string? ProductVersion,
+    bool HasAvailabilityGroup,
+    string? Role = null,
+    int? RequiredSynchronizedSecondaries = null,
+    string? BackupPreference = null,
+    List<AgReplicaStateInfo>? ReplicaStates = null,
+    List<AgDatabaseStateInfo>? DatabaseStates = null,
+    List<FileVolumeInfo>? Volumes = null,
+    IReadOnlyDictionary<string, LogUsageInfo>? LogUsage = null)
+{
+    public bool IsPrimary => string.Equals(Role, "PRIMARY", StringComparison.OrdinalIgnoreCase);
+}
 
 // ── Interface ─────────────────────────────────────────────
 
@@ -268,6 +291,36 @@ public interface ISqlAgManager
     /// <summary>SERVERPROPERTY('ProductVersion') of this replica.</summary>
     Task<string?> GetProductVersionAsync(Microsoft.Data.SqlClient.SqlConnection connection, CancellationToken ct = default);
     Task<List<AgReplicaStateInfo>> GetReplicaStatesAsync(Microsoft.Data.SqlClient.SqlConnection connection, string agName, CancellationToken ct = default);
+
+    /// <summary>The last hardened LSN of each database of the AG on this replica itself.</summary>
+    Task<List<AgDatabaseStateInfo>> GetLocalLogPositionsAsync(Microsoft.Data.SqlClient.SqlConnection connection, string agName, CancellationToken ct = default)
+        => GetDatabaseStatesAsync(connection, agName, ct);
+
+    /// <summary>The state of one replica for a health pass, in one round trip. This default asks the
+    /// questions one by one.</summary>
+    async Task<ReplicaHealthRead> ReadReplicaHealthAsync(Microsoft.Data.SqlClient.SqlConnection connection, string agName, CancellationToken ct = default)
+    {
+        var read = new ReplicaHealthRead(await GetProductVersionAsync(connection, ct), await AvailabilityGroupExistsAsync(connection, agName, ct));
+        if (!read.HasAvailabilityGroup)
+            return read;
+        read = read with { Role = await GetLocalReplicaRoleAsync(connection, agName, ct) };
+        try
+        {
+            read = read with
+            {
+                ReplicaStates = await GetReplicaStatesAsync(connection, agName, ct),
+                DatabaseStates = await GetDatabaseStatesAsync(connection, agName, ct),
+            };
+        }
+        catch (Exception) when (!ct.IsCancellationRequested && !read.IsPrimary)
+        {
+            return read;
+        }
+        return read.IsPrimary
+            ? read with { RequiredSynchronizedSecondaries = await GetRequiredSyncSecondariesAsync(connection, agName, ct) }
+            : read;
+    }
+
     Task<List<AgDatabaseStateInfo>> GetDatabaseStatesAsync(Microsoft.Data.SqlClient.SqlConnection connection, string agName, CancellationToken ct = default);
 
     /// <summary>The states of one database of the AG on every replica. Each SqlAvailabilityGroupDatabase
@@ -316,7 +369,8 @@ public interface ISqlAgManager
 
     /// <summary>BACKUP LOG of a database into a new file of <paramref name="folder"/> (created when
     /// missing); returns the file.</summary>
-    Task<string> BackupLogAsync(Microsoft.Data.SqlClient.SqlConnection connection, string database, string folder, DateTime utcNow, CancellationToken ct = default);
+    Task<string> BackupLogAsync(Microsoft.Data.SqlClient.SqlConnection connection, string database, string folder, DateTime utcNow, CancellationToken ct = default,
+        TimeSpan? timeout = null);
 
     /// <summary>Deletes the SQL Server backup files of <paramref name="folder"/> with this extension that
     /// are older than <paramref name="cutoff"/> (xp_delete_file: only valid backup files, only that

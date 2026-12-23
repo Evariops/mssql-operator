@@ -27,7 +27,8 @@ public sealed class EndpointHealth(SwitchMode mode = SwitchMode.Shadow, TimeProv
 
     public void MarkDown(string host, string reason) => _down[host] = (Clock.GetUtcNow(), reason);
 
-    public void MarkUp(string host) => _down.TryRemove(host, out _);
+    /// <summary>True when the endpoint was marked down: it just came back.</summary>
+    public bool MarkUp(string host) => _down.TryRemove(host, out _);
 
     /// <summary>Throws <see cref="EndpointUnavailableException"/> (Enforce) when <paramref name="host"/>
     /// was marked down less than <see cref="MarkFor"/> ago; in Shadow, only says it would have.</summary>
@@ -51,15 +52,22 @@ public sealed class TargetLimiter
 {
     public const int PerTarget = 2;
 
-    private readonly ConcurrentDictionary<string, (SemaphoreSlim Gate, int Slots)> _gates = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>How long a pass waits for a slot before it comes back later: enough for the usual pass
+    /// of another resource to end.</summary>
+    public static readonly TimeSpan Patience = TimeSpan.FromSeconds(1);
+
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The key of a target: its kind, namespace and name — the same for every kind that
     /// works on it.</summary>
     public static string KeyOf(string kind, string ns, string name) => $"{kind}/{ns}/{name}";
 
+    private SemaphoreSlim GateOf(string target, int slots)
+        => _gates.GetOrAdd(target, static (_, slots) => new SemaphoreSlim(slots, slots), slots);
+
     public async Task<IAsyncDisposable> AcquireAsync(string target, CancellationToken ct, int slots = PerTarget)
     {
-        var (gate, _) = _gates.GetOrAdd(target, _ => (new SemaphoreSlim(slots, slots), slots));
+        var gate = GateOf(target, slots);
         await gate.WaitAsync(ct);
         return new Slot(gate);
     }
@@ -68,21 +76,24 @@ public sealed class TargetLimiter
     /// reconcile worker while it waits.</summary>
     public IAsyncDisposable? TryAcquire(string target, int slots = PerTarget)
     {
-        var (gate, _) = _gates.GetOrAdd(target, _ => (new SemaphoreSlim(slots, slots), slots));
+        var gate = GateOf(target, slots);
         return gate.Wait(0) ? new Slot(gate) : null;
+    }
+
+    /// <summary>A slot within <paramref name="patience"/>, or null.</summary>
+    public async Task<IAsyncDisposable?> TryAcquireAsync(string target, TimeSpan patience, CancellationToken ct, int slots = PerTarget)
+    {
+        var gate = GateOf(target, slots);
+        return await gate.WaitAsync(patience, ct) ? new Slot(gate) : null;
     }
 
     /// <summary>The key of a target's initialization backups — one at a time, apart from its
     /// DDL slots, which a backup of several hours would otherwise hold.</summary>
     public static string BackupKeyOf(string kind, string ns, string name) => $"backup/{KeyOf(kind, ns, name)}";
 
-    /// <summary>Drops the gate of a deleted target.</summary>
-    public void Forget(string target)
-    {
-        // A gate still held is left to its holders: disposing it would fail their release.
-        if (_gates.TryRemove(target, out var entry) && entry.Gate.CurrentCount == entry.Slots)
-            entry.Gate.Dispose();
-    }
+    /// <summary>Drops the gate of a deleted target. It is not disposed: a pass may have just looked it up,
+    /// and would fail to take or to release its slot.</summary>
+    public void Forget(string target) => _gates.TryRemove(target, out _);
 
     /// <summary>Drops every gate of a deleted target (its DDL sessions, its deployer, its backups).</summary>
     public void ForgetTarget(string kind, string ns, string name)
@@ -119,4 +130,13 @@ public static class TargetLimiterExtensions
     /// for the pass's work on it; nothing when no limiter is injected.</summary>
     public static async Task<IAsyncDisposable> ForTargetAsync(this TargetLimiter? limiter, string kind, string ns, string name, CancellationToken ct)
         => limiter is null ? TargetLimiter.None : await limiter.AcquireAsync(TargetLimiter.KeyOf(kind, ns, name), ct);
+
+    /// <summary>The same slot, or null when the target stays busy for <see cref="TargetLimiter.Patience"/>.
+    /// The caller leaves the target for a pass to come: a worker that waited for a slow target would keep
+    /// its whole kind from every other target.</summary>
+    public static async Task<IAsyncDisposable?> TryForTargetAsync(this TargetLimiter? limiter, string kind, string ns, string name, CancellationToken ct)
+        => limiter is null ? TargetLimiter.None : await limiter.TryAcquireAsync(TargetLimiter.KeyOf(kind, ns, name), TargetLimiter.Patience, ct);
+
+    /// <summary>When a pass that found a target busy comes back: soon, and not all at the same time.</summary>
+    public static TimeSpan BusyRetryDelay => TimeSpan.FromMilliseconds(System.Security.Cryptography.RandomNumberGenerator.GetInt32(3000, 7000));
 }

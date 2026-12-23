@@ -17,14 +17,14 @@ public static class AgdWakeup
             or Core.State.TransitionKind.DatabaseResumed or Core.State.TransitionKind.DatabaseSynchronizationChanged);
 
     public static async Task WakeAsync(IKubernetesClient client, IEnumerable<IEntityRuntime>? runtimes, string ns, string ag,
-        IReadOnlyList<Core.State.Transition> transitions, CancellationToken ct)
+        IReadOnlyList<Core.State.Transition> transitions, CancellationToken ct, IResourceCache? cache = null)
     {
         if (!Concerns(transitions))
             return;
         var agdRuntime = runtimes?.FirstOrDefault(r => r.EntityKind == "SqlAvailabilityGroupDatabase");
         if (agdRuntime is null)
             return;
-        foreach (var agd in await client.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, ct))
+        foreach (var agd in await cache.ListOrReadAsync<SqlAvailabilityGroupDatabase>(client, ns, ct))
             if (agd.Spec.AvailabilityGroupRef.Name == ag)
                 agdRuntime.Enqueue($"{ns}/{agd.Metadata.Name}");
     }

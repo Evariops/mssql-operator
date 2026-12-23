@@ -18,7 +18,7 @@ public class BackupEncryptorTests
         var encrypted = _encryptor.EncryptWithAesKey(plaintext, key, Aad);
         var decrypted = _encryptor.DecryptWithAesKey(encrypted, key, Aad);
 
-        Assert.Equivalent(plaintext, decrypted);
+        Assert.Equal(plaintext, decrypted);
     }
 
     [Fact]
@@ -29,7 +29,7 @@ public class BackupEncryptorTests
 
         var encrypted = _encryptor.EncryptWithAesKey("x"u8.ToArray(), key, Aad);
 
-        Assert.Equivalent("MSOB"u8.ToArray(), encrypted.AsSpan(0, 4).ToArray());
+        Assert.Equal("MSOB"u8.ToArray(), encrypted.AsSpan(0, 4).ToArray());
         Assert.Equal(2, encrypted[4]);
     }
 
@@ -66,7 +66,7 @@ public class BackupEncryptorTests
         // Refused by default — nothing binds a v1 bundle to its identity.
         Assert.Throws<CryptographicException>(() => _encryptor.DecryptWithAesKey(legacy, key, Aad));
         var decrypted = _encryptor.DecryptWithAesKey(legacy, key, Aad, allowLegacyV1: true);
-        Assert.Equivalent(plaintext, decrypted);
+        Assert.Equal(plaintext, decrypted);
     }
 
     [Fact]
@@ -119,7 +119,7 @@ public class BackupEncryptorTests
         var encrypted = _encryptor.EncryptWithEnvelope(plaintext, pubKey, Aad);
         var decrypted = _encryptor.DecryptWithEnvelope(encrypted, privKey, Aad);
 
-        Assert.Equivalent(plaintext, decrypted);
+        Assert.Equal(plaintext, decrypted);
     }
 
     [Fact]
@@ -192,6 +192,6 @@ public class BackupEncryptorTests
         var encrypted = _encryptor.EncryptWithAesKey(plaintext, key, Aad);
         var decrypted = _encryptor.DecryptWithAesKey(encrypted, key, Aad);
 
-        Assert.Equivalent(plaintext, decrypted);
+        Assert.Equal(plaintext, decrypted);
     }
 }

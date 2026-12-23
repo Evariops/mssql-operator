@@ -1,4 +1,5 @@
 using MsSqlOperator.Entities.Common;
+using MsSqlOperator.Operator.Abstractions;
 
 namespace MsSqlOperator.Entities.V1Alpha1;
 
@@ -8,7 +9,7 @@ namespace MsSqlOperator.Entities.V1Alpha1;
 /// changes constantly) is gone. Live run state is served by the aggregated APIService
 /// (<c>sqlagentjobruns</c>); configuration occurrences are Events; counts are metrics.
 /// </summary>
-public class SqlAgentJobStatus
+public class SqlAgentJobStatus : IHasConditions
 {
     /// <summary>The msdb job name last applied: when the spec name differs, the
     /// controller deletes the old job before creating the new one — no orphans.</summary>

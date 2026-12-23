@@ -14,7 +14,8 @@ public class SqlStoredProcedureFinalizer(
     ISqlStoredProcedureManager storedProcManager,
     ISqlServerManager sqlServerManager,
     ITargetResolver targetResolver,
-    MsSqlOperator.Services.Actuation.ActuationGateway? gateway = null) : IEntityFinalizer<SqlStoredProcedure>
+    MsSqlOperator.Services.Actuation.ActuationGateway? gateway = null,
+    TargetLimiter? targetLimiter = null) : IEntityFinalizer<SqlStoredProcedure>
 {
     /// <summary>The way to a disruptive or destructive action.</summary>
     private MsSqlOperator.Services.Actuation.ActuationGateway Gateway => gateway ?? MsSqlOperator.Services.Actuation.ActuationGateway.Default;
@@ -37,10 +38,18 @@ public class SqlStoredProcedureFinalizer(
         var owner = $"{ns}/{entity.Metadata.Name}";
         var resolvedTargets = await targetResolver.ResolveAsync(entity.Spec.Target, ns, ct);
 
+        var busy = new List<string>();
+
         foreach (var target in resolvedTargets)
         {
             try
             {
+                await using var slot = await targetLimiter.TryForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+                if (slot is null)
+                {
+                    busy.Add($"{target.Kind}/{target.Name}");
+                    continue;
+                }
                 Microsoft.Data.SqlClient.SqlConnection? conn;
                 if (target.IsAvailabilityGroup)
                 {
@@ -52,14 +61,17 @@ public class SqlStoredProcedureFinalizer(
                 }
                 else
                 {
-                    conn = await connectionFactory.CreateConnectionAsync(target.Host, target.Port, target.SaPassword, "master", ct);
+                    conn = await connectionFactory.OpenAsync(target.Host, target.Port, target.SaPassword, SqlProfile.Ddl, "master", ct);
                 }
 
                 await using (conn)
                 {
                     foreach (var db in await sqlServerManager.GetDatabaseNamesAsync(conn, ct))
                     {
-                        foreach (var state in await storedProcManager.GetDeploymentStatesAsync(conn, db, ct))
+                        // One database after the other: one that cannot be read must not keep the
+                        // procedures of those before it.
+                        var states = await storedProcManager.GetDeploymentStatesAsync(conn, [db], owner, ct);
+                        foreach (var state in states[db])
                         {
                             if (ProcedureMarker.Parse(state.Marker)?.Owner != owner)
                                 continue;
@@ -79,6 +91,8 @@ public class SqlStoredProcedureFinalizer(
             }
         }
 
-        return ReconciliationResult<SqlStoredProcedure>.Success(entity);
+        return busy.Count == 0
+            ? ReconciliationResult<SqlStoredProcedure>.Success(entity)
+            : ReconciliationResult<SqlStoredProcedure>.Failure(entity, $"Finalization waits for {string.Join(", ", busy)}, busy with other resources");
     }
 }

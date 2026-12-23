@@ -21,7 +21,7 @@ public partial class SqlDatabaseManager : ISqlDatabaseManager
                    CAST(CASE WHEN replica_id IS NULL THEN 0 ELSE 1 END AS bit)
             FROM sys.databases WHERE name = @db
             """;
-        cmd.Parameters.AddWithValue("@db", database);
+        cmd.AddSysname("@db", database);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct))
             return null;
@@ -33,7 +33,7 @@ public partial class SqlDatabaseManager : ISqlDatabaseManager
     {
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT COUNT(*) FROM sys.fn_helpcollations() WHERE name = @c";
-        cmd.Parameters.AddWithValue("@c", collation);
+        cmd.AddSysname("@c", collation);
         return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) > 0;
     }
 
@@ -46,7 +46,7 @@ public partial class SqlDatabaseManager : ISqlDatabaseManager
         var db = SqlQuoting.QuoteIdentifier(database);
         var collate = collation is null ? "" : " COLLATE " + collation;
         cmd.CommandText = $"IF DB_ID(@db) IS NULL CREATE DATABASE {db}{collate};";
-        cmd.Parameters.AddWithValue("@db", database);
+        cmd.AddSysname("@db", database);
         cmd.CommandTimeout = 120;
         await cmd.ExecuteNonQueryAsync(ct);
     }
@@ -84,7 +84,7 @@ public partial class SqlDatabaseManager : ISqlDatabaseManager
     {
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT COUNT(*) FROM sys.server_principals WHERE name = @l";
-        cmd.Parameters.AddWithValue("@l", login);
+        cmd.AddSysname("@l", login);
         return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) > 0;
     }
 
@@ -103,7 +103,7 @@ public partial class SqlDatabaseManager : ISqlDatabaseManager
             CROSS APPLY sys.dm_os_volume_stats(DB_ID(@db), f.file_id) vs
             WHERE f.file_id = 1 OR f.file_id = (SELECT MIN(file_id) FROM {SqlQuoting.QuoteIdentifier(database)}.sys.database_files WHERE type = 1)
             """;
-        cmd.Parameters.AddWithValue("@db", database);
+        cmd.AddSysname("@db", database);
         var files = new List<DatabaseFileInfo>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
@@ -160,8 +160,8 @@ public partial class SqlDatabaseManager : ISqlDatabaseManager
         await using (var backup = connection.CreateCommand())
         {
             backup.CommandText = $"EXEC master.dbo.xp_create_subdir @folder; BACKUP DATABASE {SqlQuoting.QuoteIdentifier(database)} TO DISK = @path WITH COPY_ONLY, COMPRESSION;";
-            backup.Parameters.AddWithValue("@folder", folder);
-            backup.Parameters.AddWithValue("@path", path);
+            backup.AddText("@folder", folder, 260);
+            backup.AddText("@path", path, 260);
             backup.CommandTimeout = 600;
             await backup.ExecuteNonQueryAsync(ct);
         }
@@ -183,7 +183,7 @@ public partial class SqlDatabaseManager : ISqlDatabaseManager
                 DROP DATABASE {db};
             END
             """;
-        cmd.Parameters.AddWithValue("@db", database);
+        cmd.AddSysname("@db", database);
         cmd.CommandTimeout = 120;
         await cmd.ExecuteNonQueryAsync(ct);
     }

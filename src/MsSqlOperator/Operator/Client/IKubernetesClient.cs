@@ -73,14 +73,18 @@ public interface IKubernetesClient
     /// Immediately deletes a pod (gracePeriodSeconds=0, background propagation). The
     /// generic delete carries no options, so the previous "force" deletes were ordinary deletes
     /// — a stuck Terminating pod on a dead node never actually left etcd.
+    /// With <paramref name="uid"/>, only the pod of that UID is deleted: a StatefulSet gives the
+    /// replacement of a pod the same name, and a deletion decided for the old one must never reach the
+    /// new one. A pod of another UID counts as already gone.
     /// </summary>
     [MsSqlOperator.Services.Actuation.Destructive(MsSqlOperator.Services.Actuation.ActionType.ForceDeletePod)]
-    Task ForceDeletePodAsync(string name, string @namespace, CancellationToken ct = default);
+    Task ForceDeletePodAsync(string name, string @namespace, CancellationToken ct = default, string? uid = null);
 
     /// <summary>Deletes a pod gracefully, with a grace period shorter than its own: the
-    /// kubelet still runs the preStop hook and confirms the kill.</summary>
+    /// kubelet still runs the preStop hook and confirms the kill. <paramref name="uid"/> as in
+    /// <see cref="ForceDeletePodAsync"/>.</summary>
     [MsSqlOperator.Services.Actuation.Destructive(MsSqlOperator.Services.Actuation.ActionType.DeletePod)]
-    Task DeletePodAsync(string name, string @namespace, int gracePeriodSeconds, CancellationToken ct = default);
+    Task DeletePodAsync(string name, string @namespace, int gracePeriodSeconds, CancellationToken ct = default, string? uid = null);
 
     /// <summary>
     /// Deletes a StatefulSet WITHOUT deleting its pods (propagationPolicy=Orphan).
@@ -88,6 +92,13 @@ public interface IKubernetesClient
     /// the StatefulSet around the live pods.
     /// </summary>
     Task DeleteStatefulSetOrphanAsync(string name, string @namespace, CancellationToken ct = default);
+
+    /// <summary>
+    /// True when <paramref name="seen"/>, delivered by a watch, is at least as recent as everything this
+    /// client read or wrote of that object. False when it is older, and when a write may have changed the
+    /// object without saying to what (an error, a timeout, one still in flight): read the API server.
+    /// </summary>
+    bool IsUpToDate<T>(T seen) where T : class, IKubernetesObject<V1ObjectMeta> => false;
 
     /// <summary>Drops cached status hashes for a deleted object.</summary>
     void ForgetStatusHashes(string? @namespace, string name);
@@ -113,6 +124,17 @@ public interface IKubernetesClient
     /// </summary>
     Task<T> ApplyAsync<T>(T entity, CancellationToken ct = default)
         where T : class, IKubernetesObject<V1ObjectMeta>;
+
+    /// <summary>
+    /// <see cref="ApplyAsync{T}"/> for a periodic convergence: the call is skipped when the desired
+    /// object is the one last applied <em>and</em> the watch shows the live object at the version that
+    /// apply returned. A change made by hand, metadata included, moves that version and is repaired at
+    /// the next pass; a full apply still runs every 10 to 15 minutes. Returns nothing: a caller that
+    /// needs the live object calls <see cref="ApplyAsync{T}"/>.
+    /// </summary>
+    async Task EnsureAppliedAsync<T>(T entity, CancellationToken ct = default)
+        where T : class, IKubernetesObject<V1ObjectMeta>
+        => await ApplyAsync(entity, ct);
 
     /// <summary>
     /// The same server-side apply with <c>dryRun=All</c>: returns the object the API server would

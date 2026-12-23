@@ -84,6 +84,8 @@ spec:
 
 A `SqlUser` manages one SQL login, its database users, and their roles and grants on every target. On an AG, the login exists on every replica with the same SID, and the database users are created on the primary. Updating the password Secret changes the password on every target at the next reconcile.
 
+Each reconcile reads the login, its roles and its permissions on every server, and its user in every selected database, then writes only what differs from the spec. A password changed by hand, a role taken back or a dropped database user is therefore restored within about five minutes. Grants made by someone else are left in place.
+
 ### Expiration
 
 ```yaml
@@ -94,7 +96,7 @@ spec:
     terminateSessions: true
 ```
 
-At expiry, the login is disabled or dropped and its sessions are killed. Moving `expiresAt` to a later date re-enables a disabled login.
+At expiry, the login is disabled or dropped and its sessions are killed. If someone enables it again while the `SqlUser` is expired, the next reconcile disables it and kills its sessions again. Moving `expiresAt` to a later date re-enables a disabled login; a replica that is down at that moment is caught up when it returns.
 
 ### Server-level rights
 
@@ -180,13 +182,13 @@ spec:
   github:
     repository: my-org/orders-db
     authSecretRef: { name: github-token, key: token }   # private repositories
-    paths: [{ path: procedures/ }]
+    include: ["procedures/**"]   # or paths: [{ path: procedures/orders.sql }] for named files
   sync:
     followLatestRelease: true
     releaseFilter: "v*"
 ```
 
-Procedures come from inline T-SQL or from `.sql` files in a GitHub repository, pinned with `ref.tag` or `ref.sha`, or following the latest matching release. They are deployed with `CREATE OR ALTER`. Only procedures whose definition changed are redeployed (compared by hash), and the changed procedures of a database are applied in a single transaction.
+Procedures come from inline T-SQL or from `.sql` files in a GitHub repository, pinned with `ref.tag` or `ref.sha`, or following the latest matching release. They are deployed with `CREATE OR ALTER`. Only procedures whose definition changed are redeployed (compared by hash). Each one is created whole or not at all, and a procedure that another session holds is left for the next pass while the others are deployed.
 
 Deployments use an operator-managed login that is only `db_ddladmin` on the targeted databases (`deployAs: LeastPrivilege`, the default). Deploying as `sa` (`deployAs: Sa`) requires the annotation `mssql-operator.evariops.com/allow-sa-deployments: "true"` on the target. GitHub sources need egress to `api.github.com`, which the operator's network policy allows by default.
 

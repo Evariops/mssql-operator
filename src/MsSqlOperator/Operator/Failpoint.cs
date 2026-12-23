@@ -44,7 +44,7 @@ public static class Failpoint
     /// <summary>Does nothing unless <paramref name="name"/> is armed.</summary>
     public static async ValueTask HitAsync(string name, CancellationToken ct = default)
     {
-        if (Armed.IsEmpty || !Armed.TryGetValue(name, out var action))
+        if (!Armed.TryGetValue(name, out var action))
             return;
         var hit = Hits.AddOrUpdate(name, 1, (_, n) => n + 1);
         if (action.StartsWith("count:", StringComparison.Ordinal))

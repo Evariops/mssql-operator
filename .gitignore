@@ -37,6 +37,9 @@ artifacts/
 *.userosscache
 *.sln.docstates
 
+# Python
+__pycache__/
+
 # Test results
 [Tt]est[Rr]esult*/
 [Bb]uild[Ll]og.*

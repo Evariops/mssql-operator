@@ -4,6 +4,9 @@ description: A Kubernetes operator for managing SQL Server instances and Availab
 type: application
 version: 0.0.1
 appVersion: "0.0.1"
+# The minimum of docs/getting-started.md. CEL rules in the CRDs, flowcontrol v1 (apiPriorityAndFairness)
+# and the matchConditions of the webhook need it. -0 accepts the suffixes of managed clusters.
+kubeVersion: ">=1.29.0-0"
 keywords:
   - sql-server
   - mssql

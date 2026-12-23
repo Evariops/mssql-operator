@@ -43,13 +43,18 @@ public sealed class AgStateReader(ISqlConnectionFactory connectionFactory, ISqlA
 /// </summary>
 public sealed class AgSupervisor(IKubernetesClient client, AgStateReader reader, IAgStateStore store,
     Operator.Registration.OperatorOptions options, Metrics.OperatorMetrics? metrics, Operator.Runtime.RuntimeLiveness? liveness,
-    ILogger<AgSupervisor> logger, TimeProvider? clock = null, IEnumerable<Operator.Runtime.IEntityRuntime>? runtimes = null) : BackgroundService
+    ILogger<AgSupervisor> logger, TimeProvider? clock = null, IEnumerable<Operator.Runtime.IEntityRuntime>? runtimes = null,
+    Operator.Runtime.IResourceCache? resourceCache = null) : BackgroundService
 {
     public static readonly TimeSpan StateReadPeriod = TimeSpan.FromSeconds(10);
     public static readonly TimeSpan SafetyTick = TimeSpan.FromSeconds(60);
     private const int MaxConcurrentEvaluations = 16;
 
-    private readonly ConcurrentDictionary<(string Ns, string Ag), Actor> _actors = new();
+    /// <summary>The age under which a state read just made by a health check stands for the one a signal
+    /// asks for: the check signals its actor right after it stored what it read.</summary>
+    public static readonly TimeSpan JustRead = TimeSpan.FromSeconds(2);
+
+    private readonly ConcurrentDictionary<(string Ns, string Ag), Lazy<Actor>> _actors = new();
     private readonly SemaphoreSlim _budget = new(MaxConcurrentEvaluations);
     private CancellationToken _stopping;
     private TimeProvider Clock => clock ?? TimeProvider.System;
@@ -58,6 +63,9 @@ public sealed class AgSupervisor(IKubernetesClient client, AgStateReader reader,
     {
         public Channel<string> Mailbox { get; } = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true });
         public DateTimeOffset LastActivity { get; set; }
+
+        /// <summary>When the supervisor last read the AG itself.</summary>
+        public DateTimeOffset LastRead { get; set; } = DateTimeOffset.MinValue;
         public Task? Loop { get; set; }
     }
 
@@ -74,14 +82,15 @@ public sealed class AgSupervisor(IKubernetesClient client, AgStateReader reader,
         if (Mode(ag) is null || _stopping.IsCancellationRequested)
             return;
         var key = (ag.Metadata.NamespaceProperty, ag.Metadata.Name);
-        var actor = _actors.GetOrAdd(key, k =>
+        // Lazy: two signals at once would each start a loop, and only one actor would be kept.
+        var actor = _actors.GetOrAdd(key, k => new Lazy<Actor>(() =>
         {
             var created = new Actor { LastActivity = Clock.GetUtcNow() };
             liveness?.Register(LivenessKey(k), () => (Clock.GetUtcNow() - created.LastActivity).TotalSeconds, 3 * SafetyTick);
             created.Loop = Task.Run(() => RunActorAsync(k, created, _stopping));
             return created;
-        });
-        actor.Mailbox.Writer.TryWrite(trigger);
+        }));
+        actor.Value.Mailbox.Writer.TryWrite(trigger);
     }
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
@@ -93,16 +102,21 @@ public sealed class AgSupervisor(IKubernetesClient client, AgStateReader reader,
     private async Task RunActorAsync((string Ns, string Ag) key, Actor actor, CancellationToken ct)
     {
         var lastTick = Clock.GetUtcNow();
+        Task<bool>? signalled = null;
         while (!ct.IsCancellationRequested)
         {
-            // Wait for a signal or the state read period, whichever comes first; then coalesce.
-            var drained = new List<string>();
-            using (var wait = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            // Wait for a signal or the state read period, whichever comes first; then coalesce. The wait
+            // for a signal goes on from one period to the next: nothing is thrown when none came.
+            using (var elapsed = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                wait.CancelAfter(StateReadPeriod);
-                try { drained.Add(await actor.Mailbox.Reader.ReadAsync(wait.Token)); }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+                signalled ??= actor.Mailbox.Reader.WaitToReadAsync(ct).AsTask();
+                await Task.WhenAny(signalled, Task.Delay(StateReadPeriod, Clock, elapsed.Token));
+                await elapsed.CancelAsync();
             }
+            ct.ThrowIfCancellationRequested();
+            if (signalled.IsCompleted)
+                signalled = null;
+            var drained = new List<string>();
             while (actor.Mailbox.Reader.TryRead(out var more)) drained.Add(more);
             // The decision is the core's; the loop only waits and applies.
             var next = Core.Supervision.SupervisorLogic.Next(drained, Clock.GetUtcNow(), lastTick, SafetyTick);
@@ -113,6 +127,13 @@ public sealed class AgSupervisor(IKubernetesClient client, AgStateReader reader,
             await _budget.WaitAsync(ct);
             try
             {
+                // A signal finds what a health check read a moment ago; the supervisor's own read, which
+                // Shadow compares with it, still comes at every safety tick at the latest.
+                var now = Clock.GetUtcNow();
+                if (drained.Count > 0 && now - actor.LastRead < SafetyTick
+                    && store.Get(key.Ns, key.Ag) is { } read && now - read.TakenAt < JustRead)
+                    continue;
+                actor.LastRead = now;
                 if (!await EvaluateAsync(key, ct))
                 {
                     // The AG is gone, or left level 3. Its liveness entry froze with the loop, and three
@@ -163,7 +184,7 @@ public sealed class AgSupervisor(IKubernetesClient client, AgStateReader reader,
         if (mode == SafetyMode.Enforce)
         {
             // The transitions wake the databases of the AG, as the controller's read does.
-            await AgdWakeup.WakeAsync(client, runtimes, key.Ns, key.Ag, store.Update(key.Ns, key.Ag, snapshot), ct);
+            await AgdWakeup.WakeAsync(client, runtimes, key.Ns, key.Ag, store.Update(key.Ns, key.Ag, snapshot), ct, resourceCache);
             return true;
         }
         // Shadow: compared with the controller's last read, never acted upon.

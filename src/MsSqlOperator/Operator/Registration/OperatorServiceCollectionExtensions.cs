@@ -55,13 +55,17 @@ public static class OperatorServiceCollectionExtensions
             {
                 var opts = sp.GetRequiredService<OperatorOptions>();
                 return ActivatorUtilities.CreateInstance(sp, runtimeType,
-                    opts.WorkerCount, opts.ResyncFor(kind) ?? TimeSpan.Zero, opts.ReconcileTimeoutFor(kind));
+                    opts.WorkerCountFor(kind), opts.ResyncFor(kind) ?? TimeSpan.Zero, opts.ReconcileTimeoutFor(kind),
+                    OperatorOptions.MaxBackoffFor(kind));
             });
         }
 
         // The owned-resource watch multiplexer runs under the same leader guard as the
         // runtimes (started by ReconcilerHostedService), routing child events back to parents.
         services.AddSingleton<OwnedResourceWatcher>();
+
+        // What those watches hold, for the services and controllers that would ask the API server again.
+        services.AddSingleton<IResourceCache, ResourceCache>();
 
         services.AddHostedService<ReconcilerHostedService>();
         return services;
@@ -76,6 +80,8 @@ public static class OperatorServiceCollectionExtensions
             var config = KubernetesClientConfiguration.IsInCluster()
                 ? KubernetesClientConfiguration.InClusterConfig()
                 : KubernetesClientConfiguration.BuildConfigFromConfigFile();
+            // Every call but the watches.
+            config.HttpClientTimeout = ApiRequest.ObjectTimeout;
             return new Kubernetes(config);
         });
         services.AddSingleton<IKubernetesClient, KubernetesClientAdapter>();

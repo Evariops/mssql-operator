@@ -80,7 +80,14 @@ That proof assumes that the watchdog actually runs every *J* seconds, and the ch
 
 The election protocol, the timing budget and the supervisor logic live in [`MsSqlOperator.Core`](../../src/MsSqlOperator.Core/), without I/O. `ElectionCore.Decide` is a pure function: the same observed state always yields the same decision, whatever the order, duplication or loss of the events that led to it, which is invariant I9 in practice.
 
-Being pure, the core can be simulated. [`AgSimulator`](../../tests/MsSqlOperator.Tests/Core/Simulation/AgSimulator.cs) models an availability group in virtual time, with replicas, the links between them, the commit rule, the watchdog of each replica, and the operator applying the election core. It injects partitions, crashes, pauses and delays from a seed, and checks I1, I2, I10 and I11 at every step. Every build runs 200 fixed seeds with three or five replicas, `MSSQLOP_SIM_SEEDS=<n>` runs additional random seeds, and a violation reports the seed that reproduces it exactly.
+Being pure, the core can be simulated. [`AgSimulator`](../../tests/MsSqlOperator.Tests/Core/Simulation/AgSimulator.cs) models an availability group in virtual time, with replicas, the links between them, the commit rule, the watchdog of each replica, and the operator applying the election core. It checks I1, I2, I10 and I11 at every step. Every build runs all the scenarios of a single fault on the primary (3,080 of them: three or five replicas, each second of two watchdog periods, each duration) and 200 fixed seeds of a richer generator, which combines two or three faults: partitions, also in one direction only, killed and frozen processes, an operator cut off, stopped or killed in the middle of an election, slow commands, and *k* = 2 with five replicas. A nightly workflow runs 300,000 random seeds of that generator (`MSSQLOP_SIM_SEEDS=<n>`), and a violation reports the scenario and the seed that reproduces it exactly.
+
+The generator found four gaps, each kept as a skipped test in [`SimulationTests`](../../tests/MsSqlOperator.Tests/Core/Simulation/SimulationTests.cs). They have to be closed before level 2 is enforced:
+
+- a frozen primary runs no watchdog, so *T_vote* does not prove that it stepped down: when it resumes after the election, it serves its stale history until its watchdog has seen no quorum for *T_step* (I10);
+- the quorum of a primary is read from the last run of its watchdog, however old. When a frozen primary comes back, it can be taken for the one that holds the quorum: the new primary goes offline and the listener returns to the old one, which misses the commits acknowledged since the election (I2);
+- the time since a secondary lost the primary is also read from its last watchdog run, so for up to *J* after an election it still counts from the loss of the previous primary. If the new primary is cut off at that moment, *T_vote* is not measured against it (I10);
+- the isolated secondaries are resumed once the election is done, even one that has not reached the new primary. If the old primary comes back from a pause and that secondary reaches it, both primaries acknowledge commits (I1).
 
 The simulation validates the protocol, not the behaviour of SQL Server. It did not reveal the watchdog delay described above, which was only found on a real cluster; both kinds of testing are needed.
 
@@ -110,7 +117,7 @@ Each connection is opened with the profile of its purpose ([`SqlProfile`](../../
 
 With `operator.targetCircuitBreakers: Enforce` (`Shadow` by default), the operator goes one step further: a connection to a server that the last health read could not reach fails immediately, instead of after about 2.6 minutes of timeouts and retries, and the mark is cleared as soon as the server answers again.
 
-Operations that last longer than a reconcile, such as the initialization backup of a large database, run in a bounded background pool ([`LongOperations`](../../src/MsSqlOperator/Services/SqlServer/LongOperations.cs)); the reconcile only starts and follows them. After an operator restart, the next reconcile checks that SQL Server is no longer running the operation before starting it again. And every reconcile has a timeout, 2 minutes for an AG, whose reconcile is its health check.
+Operations that last longer than a reconcile, such as the initialization backup of a large database, run in a bounded background pool ([`LongOperations`](../../src/MsSqlOperator/Services/SqlServer/LongOperations.cs)); the reconcile only starts and follows them. The log backups of the operator have places of their own in it, because a log that fills up cannot wait behind initialization backups that last hours. After an operator restart, the next reconcile checks that SQL Server is no longer running the operation before starting it again. And every reconcile has a timeout, 2 minutes for an AG, whose reconcile is its health check.
 
 ## SQL injection
 

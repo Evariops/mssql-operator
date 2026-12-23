@@ -52,7 +52,7 @@ public class SqlAvailabilityGroupDatabaseValidator(
         if (SystemDatabases.Contains(spec.DatabaseName, StringComparer.OrdinalIgnoreCase))
             return Fail($"System database '{spec.DatabaseName}' cannot be added to an availability group", 422);
 
-        if (!System.Text.RegularExpressions.Regex.IsMatch(spec.DatabaseName, @"^[a-zA-Z_][a-zA-Z0-9_]{0,127}$"))
+        if (!SqlDatabaseValidator.DatabaseName().IsMatch(spec.DatabaseName))
             return Fail($"databaseName '{spec.DatabaseName}' contains invalid characters. Must match ^[a-zA-Z_][a-zA-Z0-9_]{{0,127}}$", 422);
 
         if (!ValidSeedingModes.Contains(spec.SeedingMode, StringComparer.OrdinalIgnoreCase))
@@ -92,16 +92,19 @@ public class SqlAvailabilityGroupDatabaseValidator(
         var agName = entity.Spec.AvailabilityGroupRef.Name;
         var dbName = entity.Spec.DatabaseName;
 
+        using var api = new AdmissionBudget(ct);
         try
         {
-            // Check the referenced AG exists and get its edition
-            var ag = await kubernetesClient.GetAsync<SqlAvailabilityGroup>(agName, ns, ct);
-            if (ag == null)
+            // Asked together: the referenced AG, for its edition, and the SAGDBs of the namespace.
+            var target = api.CallAsync(t => kubernetesClient.GetAsync<SqlAvailabilityGroup>(agName, ns, t));
+            var existing = api.CallAsync(t => kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, t));
+            await Task.WhenAll(target, existing).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+            // An AG that does not exist refuses the database even when the list failed.
+            if (await target is not { } ag)
                 return Fail($"SqlAvailabilityGroup '{agName}' not found", 422);
 
-            // List existing SAGDBs in this namespace for this AG
-            var existingSagdbs = await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, ct);
-            var sagdbsForAg = existingSagdbs
+            var sagdbsForAg = (await existing)
                 .Where(s => s.Spec.AvailabilityGroupRef.Name == agName)
                 .Where(s => s.Metadata.Uid != entity.Metadata.Uid)
                 .ToList();
@@ -118,7 +121,7 @@ public class SqlAvailabilityGroupDatabaseValidator(
             if (duplicate != null)
                 return Fail($"Database '{dbName}' already belongs to availability group '{agName}'.", 422);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             // Fail-open stays (availability over enforcement) but is no longer
             // silent — an admission warning + log makes the skipped check visible. The

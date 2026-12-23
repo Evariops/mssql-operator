@@ -41,7 +41,7 @@ public class LeaderPlansTests
             return Json([new RemotePlan("SqlAvailabilityGroup/mssql-chaos/chaos", [Fence])]);
         });
 
-        var items = await provider.ListAsync("mssql-chaos", null, CancellationToken.None);
+        var items = (await provider.ListAsync("mssql-chaos", CancellationToken.None)).Items;
 
         Assert.Equal(new Uri("https://10.0.0.7:9443" + LeaderPlans.Path), asked);
         var item = Assert.Single(items);
@@ -51,13 +51,35 @@ public class LeaderPlansTests
     }
 
     [Fact]
+    public async Task ConnectionToTheLeader_IsKept_UntilItsAddressChanges()
+    {
+        LeaderIs("op-b");
+        var clients = 0;
+        var asked = new List<string>();
+        var provider = new OperatorPlansProvider(_local, new LeaderPlans(_k8s, _options, Certificate, 9443, () =>
+        {
+            clients++;
+            return new Handler(request => { asked.Add(request.RequestUri!.Host); return Json([]); });
+        }));
+
+        await provider.ListAsync(null, CancellationToken.None);
+        await provider.ListAsync(null, CancellationToken.None);
+        Assert.Equal(1, clients);
+
+        LeaderIs("op-c", "10.0.0.8");
+        await provider.ListAsync(null, CancellationToken.None);
+        Assert.Equal(2, clients);
+        Assert.Equal(["10.0.0.7", "10.0.0.7", "10.0.0.8"], asked);
+    }
+
+    [Fact]
     public async Task Leader_ServesItsOwnPlans()
     {
         LeaderIs("op-a");
         _local.Record(PlanStore.Key("SqlAvailabilityGroup", "mssql-chaos", "chaos"), Fence);
         var provider = Provider(_ => throw new InvalidOperationException("the leader does not ask itself"));
 
-        Assert.Single(await provider.ListAsync(null, null, CancellationToken.None));
+        Assert.Single((await provider.ListAsync(null, CancellationToken.None)).Items);
     }
 
     [Fact]
@@ -66,7 +88,7 @@ public class LeaderPlansTests
         LeaderIs("op-b");
         var provider = Provider(_ => throw new HttpRequestException("connection refused"));
 
-        var ex = await Assert.ThrowsAsync<ViewUnavailableException>(() => provider.ListAsync(null, null, CancellationToken.None));
+        var ex = await Assert.ThrowsAsync<ViewUnavailableException>(() => provider.ListAsync(null, CancellationToken.None));
         Assert.Contains("op-b", ex.Message);
     }
 
@@ -76,7 +98,7 @@ public class LeaderPlansTests
         LeaderIs(null);
 
         await Assert.ThrowsAsync<ViewUnavailableException>(
-            () => Provider(_ => Json([])).ListAsync(null, null, CancellationToken.None));
+            () => Provider(_ => Json([])).ListAsync(null, CancellationToken.None));
     }
 
     [Fact]
@@ -85,7 +107,7 @@ public class LeaderPlansTests
         _options.LeaderElection = false;
         _local.Record(PlanStore.Key("SqlAvailabilityGroup", "mssql-chaos", "chaos"), Fence);
 
-        Assert.Single(await Provider(_ => throw new InvalidOperationException()).ListAsync(null, null, CancellationToken.None));
+        Assert.Single((await Provider(_ => throw new InvalidOperationException()).ListAsync(null, CancellationToken.None)).Items);
     }
 
     [Fact]

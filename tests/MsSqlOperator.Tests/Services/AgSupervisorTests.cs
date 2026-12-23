@@ -60,4 +60,36 @@ public class AgSupervisorTests
         Assert.InRange(evaluations, 1, 3);
         await supervisor.StopAsync(CancellationToken.None);
     }
+
+    [Fact]
+    public async Task ASignalRightAfterAHealthCheck_ReadsNothingAgain_TheSafetyTickDoes()
+    {
+        var ag = Ag("2");
+        _k8s.SetGet("sales", "db", ag);
+        _k8s.SetGet("sa", "db", new V1Secret { Data = new Dictionary<string, byte[]> { ["password"] = "pw"u8.ToArray() } });
+        var clock = new FakeTimeProvider();
+        var store = new AgStateStore(clock);
+        using var supervisor = new AgSupervisor(_k8s, new AgStateReader(new FakeSqlConnectionFactory(), new FakeSqlAgManager()), store,
+            new OperatorOptions { SafetyLevelMax = 3 }, null, new MsSqlOperator.Operator.Runtime.RuntimeLiveness(), NullLogger<AgSupervisor>.Instance, clock);
+        await supervisor.StartAsync(CancellationToken.None);
+        int Reads() => _k8s.GetCalls.Count(c => c.Type == nameof(SqlAvailabilityGroup));
+        async Task SignalAsync()
+        {
+            store.Update("db", "sales", new MsSqlOperator.Core.State.AgSnapshot("sales", clock.GetUtcNow(), "sales-0", 1, [], []));
+            supervisor.Signal(ag, "reconcile");
+            await Task.Delay(150, TestContext.Current.CancellationToken);
+        }
+
+        // Its own first read, which Shadow compares with the one of the health check.
+        await SignalAsync();
+        Assert.Equal(1, Reads());
+        await SignalAsync();
+        Assert.Equal(1, Reads());
+
+        // Not a second time within the minute; after it, once.
+        clock.SetUtcNow(clock.GetUtcNow() + AgSupervisor.SafetyTick);
+        await SignalAsync();
+        Assert.InRange(Reads(), 2, 3);
+        await supervisor.StopAsync(CancellationToken.None);
+    }
 }

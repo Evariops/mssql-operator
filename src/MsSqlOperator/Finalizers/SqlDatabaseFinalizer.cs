@@ -24,7 +24,8 @@ public class SqlDatabaseFinalizer(
     ISqlDatabaseManager databases,
     ITargetResolver targetResolver,
     IEventPublisher eventPublisher,
-    ActuationGateway? gateway = null) : IEntityFinalizer<SqlDatabase>
+    ActuationGateway? gateway = null,
+    TargetLimiter? targetLimiter = null) : IEntityFinalizer<SqlDatabase>
 {
     private ActuationGateway Gateway => gateway ?? ActuationGateway.Default;
 
@@ -36,8 +37,8 @@ public class SqlDatabaseFinalizer(
     {
         var spec = entity.Spec;
         var ns = entity.Metadata.NamespaceProperty;
-        var managed = (await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, ct))
-            .FirstOrDefault(d => SqlDatabaseController.AnnotationOf(d.Metadata, SqlDatabaseController.ManagedByUidAnnotation) == entity.Metadata.Uid);
+        var onAg = spec.AvailabilityGroupRef is { Name.Length: > 0 };
+        var managed = onAg || entity.Status?.AvailabilityGroupDatabase is not null ? await FindManagedAsync(entity, ct) : null;
 
         if (spec.DeletionPolicy != "Delete")
         {
@@ -53,7 +54,6 @@ public class SqlDatabaseFinalizer(
             return ReconciliationResult<SqlDatabase>.Success(entity);
         }
 
-        var onAg = spec.AvailabilityGroupRef is { Name.Length: > 0 };
         var targetName = onAg ? spec.AvailabilityGroupRef!.Name : spec.InstanceRef?.Name ?? "";
         var target = (await targetResolver.ResolveAsync(onAg
                 ? new TargetSelector { AvailabilityGroups = [targetName] }
@@ -82,6 +82,10 @@ public class SqlDatabaseFinalizer(
                 $"waiting for SqlAvailabilityGroupDatabase '{managed.Metadata.Name}' to remove '{spec.DatabaseName}' from the availability group");
         }
 
+        await using var slot = await targetLimiter.TryForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+        if (slot is null)
+            return ReconciliationResult<SqlDatabase>.Failure(entity, $"'{targetName}' is busy with other resources: '{spec.DatabaseName}' is dropped later");
+
         if (onAg)
         {
             if (await targetResolver.FindPrimaryReplicaAsync(target.Name, ns, target.SaPassword, target.ReplicaCount ?? 3, ct) is not { } primary)
@@ -93,31 +97,32 @@ public class SqlDatabaseFinalizer(
             // The former secondaries keep their copy once the database left the AG: RESTORING, after a
             // few seconds in which it is still ONLINE. Only a RESTORING copy is dropped there; any error
             // on a replica that answers is retried, not left behind (the copy would stay for good).
-            foreach (var (host, port, replica) in await TargetConnections.EveryServerAsync(target, kubernetesClient, ct))
+            // Opened together: a silent one costs its own retries, not those of the others too. The
+            // retries stay — nothing comes back later for a replica missed here.
+            var (copies, unreachable) = await TargetConnections.OpenEveryServerPartialAsync(target, connectionFactory, kubernetesClient, ct,
+                exceptHost: SqlDatabaseController.PodHost(target, primary.ReplicaName), SqlProfile.Ddl);
+            try
             {
-                if (replica is null || replica == primary.ReplicaName)
-                    continue;
-                Microsoft.Data.SqlClient.SqlConnection conn;
-                try
+                foreach (var (replica, error) in unreachable)
                 {
-                    conn = await connectionFactory.OpenAsync(host, port, target.SaPassword, SqlProfile.Ddl, "master", ct);
-                }
-                catch (Exception ex) when (!ct.IsCancellationRequested)
-                {
-                    logger.LogWarning(ex, "Replica {Replica} unreachable while dropping {Db}", replica, spec.DatabaseName);
+                    logger.LogWarning("Replica {Replica} unreachable while dropping {Db}: {Error}", replica, spec.DatabaseName, error);
                     await eventPublisher.PublishAsync(entity, "SqlArtifactsOrphaned",
                         $"Replica {replica} is not reachable: its copy of '{spec.DatabaseName}' may remain", "Warning", ct);
-                    continue;
                 }
-                await using (conn)
+                foreach (var (conn, replica) in copies)
                 {
                     if (await databases.GetDatabaseAsync(conn, spec.DatabaseName, ct) is not { } copy)
                         continue;
                     if (!copy.State.Equals("RESTORING", StringComparison.OrdinalIgnoreCase))
                         return ReconciliationResult<SqlDatabase>.Failure(entity,
                             $"the copy of '{spec.DatabaseName}' on {replica} is {copy.State}: waiting for it to leave the availability group");
-                    await Gateway.DropDatabaseAsync(entity, databases, conn, spec.DatabaseName, replica, ActuationIntent.ResourceDeletion, ct);
+                    await Gateway.DropDatabaseAsync(entity, databases, conn, spec.DatabaseName, replica!, ActuationIntent.ResourceDeletion, ct);
                 }
+            }
+            finally
+            {
+                foreach (var (conn, _) in copies)
+                    await conn.DisposeAsync();
             }
         }
         else
@@ -129,6 +134,20 @@ public class SqlDatabaseFinalizer(
 
         await eventPublisher.PublishAsync(entity, "DatabaseDropped", $"Database '{spec.DatabaseName}' dropped (deletionPolicy Delete)", ct: ct);
         return ReconciliationResult<SqlDatabase>.Success(entity);
+    }
+
+    /// <summary>The SqlAvailabilityGroupDatabase this resource manages. Read by its name; the others are
+    /// only listed when it is not there, as one of them could have been adopted without being recorded.</summary>
+    private async Task<SqlAvailabilityGroupDatabase?> FindManagedAsync(SqlDatabase entity, CancellationToken ct)
+    {
+        bool Managed(SqlAvailabilityGroupDatabase d)
+            => SqlDatabaseController.AnnotationOf(d.Metadata, SqlDatabaseController.ManagedByUidAnnotation) == entity.Metadata.Uid;
+        var ns = entity.Metadata.NamespaceProperty;
+        var known = await kubernetesClient.GetAsync<SqlAvailabilityGroupDatabase>(
+            entity.Status?.AvailabilityGroupDatabase ?? entity.Metadata.Name, ns, ct);
+        return known is not null && Managed(known)
+            ? known
+            : (await kubernetesClient.ListAsync<SqlAvailabilityGroupDatabase>(ns, null, ct)).FirstOrDefault(Managed);
     }
 
     /// <summary>Drops the database when this resource owns it. False when it does not: it is left as

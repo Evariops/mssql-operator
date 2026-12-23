@@ -1,0 +1,25 @@
+{{- if .Values.podMonitor.enabled }}
+# The metrics are served by the pods, on a port no Service exposes: every replica is scraped, not the one
+# a Service would pick, and only the leader has the series of the resources.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "mssql-operator.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mssql-operator.labels" . | nindent 4 }}
+    {{- with .Values.podMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "mssql-operator.selectorLabels" . | nindent 6 }}
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.podMonitor.interval }}
+      # The namespace label is the one of the SQL resource, which the alerts group by: without this,
+      # Prometheus overwrites it with the namespace of the operator pod.
+      honorLabels: true
+{{- end }}

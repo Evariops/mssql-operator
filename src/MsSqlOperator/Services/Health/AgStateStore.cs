@@ -12,10 +12,21 @@ namespace MsSqlOperator.Services.Health;
 /// </summary>
 public interface IAgStateStore
 {
-    IReadOnlyList<Transition> Update(string ns, string ag, AgSnapshot? snapshot);
+    /// <param name="ns">The namespace of the AG.</param>
+    /// <param name="ag">Its name.</param>
+    /// <param name="snapshot">What the read saw; null when it failed.</param>
+    /// <param name="report">The health report the snapshot comes from, when it does.</param>
+    IReadOnlyList<Transition> Update(string ns, string ag, AgSnapshot? snapshot, AgHealthReport? report = null);
     AgSnapshot? Get(string ns, string ag);
     /// <summary>The primary of the last read, when it is fresh enough to be a hint.</summary>
     string? FreshPrimary(string ns, string ag);
+    /// <summary>The health report of the last read, when it is fresh enough; null otherwise, and when
+    /// something else than a health check read the AG since. It shows that nothing has to be done; what
+    /// it shows otherwise is read again before acting.</summary>
+    AgHealthReport? FreshReport(string ns, string ag);
+    /// <summary>True when the last read is fresh and found no single primary: connecting to the last known
+    /// one would only wait for its timeouts.</summary>
+    bool HasNoPrimary(string ns, string ag);
     void Forget(string ns, string ag);
 }
 
@@ -23,22 +34,30 @@ public sealed class AgStateStore(TimeProvider? clock = null) : IAgStateStore
 {
     public static readonly TimeSpan FreshFor = TimeSpan.FromSeconds(30);
 
-    private readonly ConcurrentDictionary<(string, string), AgSnapshot?> _snapshots = new();
+    private sealed record Entry(AgSnapshot? Snapshot, AgHealthReport? Report);
+
+    private readonly ConcurrentDictionary<(string, string), Entry> _reads = new();
     private TimeProvider Clock => clock ?? TimeProvider.System;
 
-    public IReadOnlyList<Transition> Update(string ns, string ag, AgSnapshot? snapshot)
+    public IReadOnlyList<Transition> Update(string ns, string ag, AgSnapshot? snapshot, AgHealthReport? report = null)
     {
-        _snapshots.TryGetValue((ns, ag), out var previous);
-        _snapshots[(ns, ag)] = snapshot;
+        var previous = Get(ns, ag);
+        _reads[(ns, ag)] = new(snapshot, report);
         return AgTransitions.Diff(previous, snapshot);
     }
 
-    public AgSnapshot? Get(string ns, string ag) => _snapshots.TryGetValue((ns, ag), out var s) ? s : null;
+    public AgSnapshot? Get(string ns, string ag) => _reads.GetValueOrDefault((ns, ag))?.Snapshot;
 
-    public string? FreshPrimary(string ns, string ag)
-        => Get(ns, ag) is { Primary: { } primary } snapshot && Clock.GetUtcNow() - snapshot.TakenAt <= FreshFor ? primary : null;
+    public string? FreshPrimary(string ns, string ag) => Fresh(ns, ag)?.Snapshot!.Primary;
 
-    public void Forget(string ns, string ag) => _snapshots.TryRemove((ns, ag), out _);
+    public AgHealthReport? FreshReport(string ns, string ag) => Fresh(ns, ag)?.Report;
+
+    public bool HasNoPrimary(string ns, string ag) => Fresh(ns, ag) is { Snapshot.Primary: null };
+
+    private Entry? Fresh(string ns, string ag)
+        => _reads.GetValueOrDefault((ns, ag)) is { Snapshot: { } snapshot } entry && Clock.GetUtcNow() - snapshot.TakenAt <= FreshFor ? entry : null;
+
+    public void Forget(string ns, string ag) => _reads.TryRemove((ns, ag), out _);
 
     /// <summary>The snapshot of a health report.</summary>
     public static AgSnapshot FromHealth(string ag, AgHealthReport health, DateTimeOffset at)

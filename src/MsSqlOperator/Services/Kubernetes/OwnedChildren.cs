@@ -3,6 +3,7 @@ using k8s.Models;
 using Microsoft.Extensions.Logging;
 using MsSqlOperator.Operator;
 using MsSqlOperator.Operator.Client;
+using MsSqlOperator.Operator.Runtime;
 
 namespace MsSqlOperator.Services.Kubernetes;
 
@@ -16,9 +17,9 @@ public static class OwnedChildren
     /// <summary>Applies the <c>{name}-mssql-conf</c> ConfigMap. Server-side apply with
     /// force=true and a single shared field manager never conflicts, so a homonymous CR of the other
     /// kind silently rewrote it (content AND ownerReference) on every reconcile — ownership is checked
-    /// before touching it.</summary>
+    /// before touching it, on the watched ConfigMap when it carries our stamp, else on a read.</summary>
     public static async Task ApplyMssqlConfAsync(IKubernetesClient client, IKubernetesObject<V1ObjectMeta> owner,
-        string identityLabel, string confContent, CancellationToken ct)
+        string identityLabel, string confContent, CancellationToken ct, IResourceCache? cache = null)
     {
         var name = owner.Metadata.Name;
         var ns = owner.Metadata.NamespaceProperty;
@@ -41,11 +42,10 @@ public static class OwnedChildren
         };
         ChildOwnershipGuard.StampOwner(cm, owner);
 
-        var existing = await client.GetAsync<V1ConfigMap>(cmName, ns, ct);
-        ChildOwnershipGuard.EnsureOwnedBy(existing, owner, $"ConfigMap {ns}/{cmName}");
+        if (!ChildOwnershipGuard.IsKnownStampedBy(cache, "ConfigMap", ns, cmName, owner))
+            ChildOwnershipGuard.EnsureOwnedBy(await client.GetAsync<V1ConfigMap>(cmName, ns, ct), owner, $"ConfigMap {ns}/{cmName}");
 
-        // Server-side apply.
-        await client.ApplyAsync(cm, ct);
+        await client.EnsureAppliedAsync(cm, ct);
     }
 
     /// <summary>Creates or updates the <c>{name}-pdb</c> PodDisruptionBudget over the pods carrying
@@ -80,7 +80,7 @@ public static class OwnedChildren
         try
         {
             // Server-side apply — the PUT wrote back the fields others had defaulted.
-            await client.ApplyAsync(pdb, ct);
+            await client.EnsureAppliedAsync(pdb, ct);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -90,18 +90,24 @@ public static class OwnedChildren
 
     /// <summary>Deletes the <c>{name}-pdb</c> PodDisruptionBudget when <paramref name="owner"/>
     /// controls it — the one an earlier version created. A PDB someone else created under that name is
-    /// left alone. Best effort, like the apply.</summary>
+    /// left alone. Best effort, like the apply. Nothing creates one any more: once a pass has seen it
+    /// gone, <paramref name="settled"/> spares the next ones the question.</summary>
     public static async Task DeletePodDisruptionBudgetAsync(IKubernetesClient client, ILogger logger,
-        IKubernetesObject<V1ObjectMeta> owner, CancellationToken ct)
+        IKubernetesObject<V1ObjectMeta> owner, CancellationToken ct, SettledChecks? settled = null)
     {
+        const string check = "legacy-pdb";
+        if (owner.Metadata.Uid is not { } uid || settled?.IsSettled(check, uid) == true)
+            return;
         try
         {
             var existing = await client.GetAsync<V1PodDisruptionBudget>($"{owner.Metadata.Name}-pdb", owner.Metadata.NamespaceProperty, ct);
-            if (existing?.Metadata.OwnerReferences?.Any(r => r.Controller == true && r.Uid == owner.Metadata.Uid) != true)
-                return;
-            await client.DeleteAsync(existing, ct);
-            logger.LogInformation("Deleted the PodDisruptionBudget {Name} of {Kind} {Owner}: it blocked node drains",
-                existing.Metadata.Name, owner.Kind, owner.Metadata.Name);
+            if (existing?.Metadata.OwnerReferences?.Any(r => r.Controller == true && r.Uid == uid) == true)
+            {
+                await client.DeleteAsync(existing, ct);
+                logger.LogInformation("Deleted the PodDisruptionBudget {Name} of {Kind} {Owner}: it blocked node drains",
+                    existing.Metadata.Name, owner.Kind, owner.Metadata.Name);
+            }
+            settled?.Settle(check, uid);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -116,36 +122,40 @@ public static class OwnedChildren
     /// recreate legitimately adopts its own data, but says so out loud. The PVCs are stamped with their
     /// owner at reconcile time (nothing ever wrote the labels the guard reads — templates
     /// are immutable — so the refusal could never fire).
+    ///
+    /// A claim the watch shows with this owner's stamp has passed this guard already and is not read.
+    /// Any other is read by its name: a claim that is someone else's may carry none of our labels, and
+    /// neither the watch nor a filtered list would show it. <paramref name="snapshot"/> shares the
+    /// claims read here with the other steps of the pass.
     /// </summary>
     public static async Task GuardExistingDataVolumesAsync(IKubernetesClient client, IEventPublisher eventPublisher, ILogger logger,
-        IKubernetesObject<V1ObjectMeta> owner, V1StatefulSet sts, int replicas, CancellationToken ct)
+        IKubernetesObject<V1ObjectMeta> owner, V1StatefulSet sts, int replicas, CancellationToken ct,
+        StatefulSetSnapshot? snapshot = null, IResourceCache? cache = null)
     {
         var ns = sts.Metadata.NamespaceProperty;
-        foreach (var template in sts.Spec?.VolumeClaimTemplates ?? [])
+        snapshot ??= new StatefulSetSnapshot(client, ns, sts.Metadata.Name);
+        var unproven = (sts.Spec?.VolumeClaimTemplates ?? [])
+            .Select(t => t.Metadata?.Name).OfType<string>()
+            .SelectMany(template => snapshot.ClaimNames(template, replicas))
+            .Where(claim => !ChildOwnershipGuard.IsKnownStampedBy(cache, "PersistentVolumeClaim", ns, claim, owner));
+        foreach (var pvc in await snapshot.ClaimsAsync(unproven, ct))
         {
-            if (template.Metadata?.Name is not { } tplName) continue;
-            for (var ordinal = 0; ordinal < replicas; ordinal++)
+            var pvcName = pvc.Metadata.Name;
+            ChildOwnershipGuard.EnsureOwnedBy(pvc, owner, $"PersistentVolumeClaim {ns}/{pvcName}");
+
+            if (ChildOwnershipGuard.IsStaleSameKindChild(pvc, owner))
+                await eventPublisher.PublishAsync(owner, "AdoptedExistingData",
+                    $"PersistentVolumeClaim {pvcName} was left behind by a previous {owner.Kind} of the same name; " +
+                    "this resource starts on its existing data files. Delete the PVCs first if you wanted a blank one.",
+                    "Warning", ct);
+
+            if (!ChildOwnershipGuard.IsStampedBy(pvc, owner))
             {
-                var pvcName = $"{tplName}-{sts.Metadata.Name}-{ordinal}";
-                var pvc = await client.GetAsync<V1PersistentVolumeClaim>(pvcName, ns, ct);
-                if (pvc is null) continue;
-
-                ChildOwnershipGuard.EnsureOwnedBy(pvc, owner, $"PersistentVolumeClaim {ns}/{pvcName}");
-
-                if (ChildOwnershipGuard.IsStaleSameKindChild(pvc, owner))
-                    await eventPublisher.PublishAsync(owner, "AdoptedExistingData",
-                        $"PersistentVolumeClaim {pvcName} was left behind by a previous {owner.Kind} of the same name; " +
-                        "this resource starts on its existing data files. Delete the PVCs first if you wanted a blank one.",
-                        "Warning", ct);
-
-                if (!ChildOwnershipGuard.IsStampedBy(pvc, owner))
+                ChildOwnershipGuard.StampOwner(pvc, owner);
+                try { await client.PatchAsync(pvc, [JsonPatch.Replace("/metadata/labels", pvc.Metadata.Labels)], ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
-                    ChildOwnershipGuard.StampOwner(pvc, owner);
-                    try { await client.PatchAsync(pvc, [JsonPatch.Replace("/metadata/labels", pvc.Metadata.Labels)], ct); }
-                    catch (Exception ex) when (!ct.IsCancellationRequested)
-                    {
-                        logger.LogWarning(ex, "Could not stamp ownership labels on PVC {Pvc}", pvcName);
-                    }
+                    logger.LogWarning(ex, "Could not stamp ownership labels on PVC {Pvc}", pvcName);
                 }
             }
         }

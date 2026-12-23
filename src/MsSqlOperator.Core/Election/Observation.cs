@@ -56,7 +56,4 @@ public sealed record AgObservation(
     public int EffectiveK => Math.Max(RequiredSyncSecondaries, 1);
 
     public ReplicaObservation? Replica(string name) => Replicas.FirstOrDefault(r => r.Name == name);
-
-    public IReadOnlyCollection<string> Databases
-        => Replicas.SelectMany(r => r.HardenedLsn?.Keys ?? Enumerable.Empty<string>()).Distinct().Order(StringComparer.Ordinal).ToList();
 }

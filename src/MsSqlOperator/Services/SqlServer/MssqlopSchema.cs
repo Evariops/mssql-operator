@@ -21,12 +21,6 @@ public static class MssqlopSchema
                 EXEC msdb.sys.sp_executesql N'CREATE SCHEMA mssqlop AUTHORIZATION dbo';
             IF OBJECT_ID(N'msdb.mssqlop.schema_version') IS NULL
                 CREATE TABLE msdb.mssqlop.schema_version (version int NOT NULL);
-            IF OBJECT_ID(N'msdb.mssqlop.epoch') IS NULL
-                CREATE TABLE msdb.mssqlop.epoch (
-                    scope sysname NOT NULL CONSTRAINT pk_mssqlop_epoch PRIMARY KEY,
-                    epoch bigint NOT NULL,
-                    stamped_at datetime2 NOT NULL,
-                    stamped_by nvarchar(256) NOT NULL);
             IF OBJECT_ID(N'msdb.mssqlop.watchdog') IS NULL
                 CREATE TABLE msdb.mssqlop.watchdog (
                     ag sysname NOT NULL CONSTRAINT pk_mssqlop_watchdog PRIMARY KEY,
@@ -62,6 +56,13 @@ public static class MssqlopSchema
                     owner_name nvarchar(253) NOT NULL,
                     owner_uid nvarchar(64) NOT NULL,
                     recorded_at datetime2 NOT NULL);
+            -- Last: the stamper takes the presence of this table for the whole schema.
+            IF OBJECT_ID(N'msdb.mssqlop.epoch') IS NULL
+                CREATE TABLE msdb.mssqlop.epoch (
+                    scope sysname NOT NULL CONSTRAINT pk_mssqlop_epoch PRIMARY KEY,
+                    epoch bigint NOT NULL,
+                    stamped_at datetime2 NOT NULL,
+                    stamped_by nvarchar(256) NOT NULL);
             IF NOT EXISTS (SELECT 1 FROM msdb.mssqlop.schema_version)
                 INSERT INTO msdb.mssqlop.schema_version (version) VALUES (@version);
             ELSE
@@ -73,14 +74,13 @@ public static class MssqlopSchema
 }
 
 /// <summary>
-/// The servers whose <c>mssqlop</c> schema was ensured lately. The cache used to be kept for the
-/// life of the process: a replica re-provisioned on blank volumes keeps its name but loses msdb, and
-/// every command needing the schema failed there (error 208) until the operator restarted. An entry
-/// now expires, and a 208 drops it at once.
+/// The servers whose <c>mssqlop</c> schema was ensured lately. A replica re-provisioned on blank
+/// volumes keeps its name but loses msdb: its first command fails there (error 208), which drops the
+/// entry and creates the schema again. The entry also expires, in case only a part of it is missing.
 /// </summary>
 public sealed class SchemaReadiness(TimeProvider? clock = null)
 {
-    public static readonly TimeSpan Validity = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan Validity = TimeSpan.FromHours(1);
 
     /// <summary>SQL Server error 208: invalid object name.</summary>
     public const int InvalidObjectError = 208;
@@ -131,6 +131,9 @@ public interface IEpochStamper
     /// <paramref name="scope"/>; returns the stamp found before (0 when none).</summary>
     Task<long> RunAsync(SqlConnection connection, string scope, long epoch, string leader, bool enforce,
         Func<CancellationToken, Task> command, CancellationToken ct);
+
+    /// <summary>Makes sure the server has what <see cref="RunAsync"/> needs, ahead of it.</summary>
+    Task PrepareAsync(SqlConnection connection, CancellationToken ct) => Task.CompletedTask;
 }
 
 public sealed class SqlEpochStamper : IEpochStamper
@@ -139,21 +142,23 @@ public sealed class SqlEpochStamper : IEpochStamper
 
     private readonly SchemaReadiness _schema = new();
 
+    public Task PrepareAsync(SqlConnection connection, CancellationToken ct) => _schema.EnsureAsync(connection, ct);
+
     public async Task<long> RunAsync(SqlConnection connection, string scope, long epoch, string leader, bool enforce,
         Func<CancellationToken, Task> command, CancellationToken ct)
     {
         long stamped;
         try
         {
-            await _schema.EnsureAsync(connection, ct);
             try
             {
                 stamped = await AcquireAsync(connection, scope, epoch, leader, enforce, ct);
             }
             catch (SqlException ex) when (SchemaReadiness.IsMissingSchema(ex) && !ct.IsCancellationRequested)
             {
-                // msdb was re-created under the same server name (blank volumes): the schema again, once.
-                // The batch took the applock before it failed on the missing table.
+                // Here the schema is only looked at when it is missing (a server that was not prepared, or
+                // an msdb re-created on blank volumes): a failover does not pay a request for it. The batch
+                // took the applock before it failed on the missing table.
                 await ReleaseAsync(connection, scope);
                 _schema.Invalidate(connection);
                 await _schema.EnsureAsync(connection, ct);
@@ -199,10 +204,10 @@ public sealed class SqlEpochStamper : IEpochStamper
                     UPDATE msdb.mssqlop.epoch SET epoch = @epoch, stamped_at = SYSUTCDATETIME(), stamped_by = @leader WHERE scope = @scope;
                 SELECT @stamped;
                 """;
-            acquire.Parameters.AddWithValue("@resource", $"mssqlop:{scope}");
-            acquire.Parameters.AddWithValue("@scope", scope);
+            acquire.AddText("@resource", $"mssqlop:{scope}", 255);
+            acquire.AddSysname("@scope", scope);
             acquire.Parameters.AddWithValue("@epoch", epoch);
-            acquire.Parameters.AddWithValue("@leader", leader);
+            acquire.AddText("@leader", leader, 256);
             acquire.Parameters.AddWithValue("@enforce", enforce);
             try
             {
@@ -220,7 +225,7 @@ public sealed class SqlEpochStamper : IEpochStamper
     {
         await using var release = connection.CreateCommand();
         release.CommandText = "IF APPLOCK_MODE('public', @resource, 'Session') <> 'NoLock' EXEC sp_releaseapplock @Resource = @resource, @LockOwner = 'Session';";
-        release.Parameters.AddWithValue("@resource", $"mssqlop:{scope}");
+        release.AddText("@resource", $"mssqlop:{scope}", 255);
         // A command that killed its session leaves the connection closed; the release
         // then threw InvalidOperationException, which replaced the command's own error.
         try { await release.ExecuteNonQueryAsync(CancellationToken.None); }
@@ -231,7 +236,7 @@ public sealed class SqlEpochStamper : IEpochStamper
     {
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT ISNULL((SELECT epoch FROM msdb.mssqlop.epoch WHERE scope = @scope), 0)";
-        cmd.Parameters.AddWithValue("@scope", scope);
+        cmd.AddSysname("@scope", scope);
         return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct), System.Globalization.CultureInfo.InvariantCulture);
     }
 }

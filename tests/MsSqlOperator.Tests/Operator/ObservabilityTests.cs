@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using MsSqlOperator.Controllers;
 using MsSqlOperator.Entities.Common;
@@ -99,7 +100,7 @@ public class ObservabilityTests
             {"metadata":{"name":"ag","managedFields":[{"time":"2026-10-28T08:00:00Z"},{"time":"2026-10-28T08:00:20Z"}]}}
             """).RootElement;
         var watcher = new ResourceWatcher("SqlAvailabilityGroup", NullLogger.Instance,
-            _ => Task.FromResult("""{"items":[],"metadata":{"resourceVersion":"1"}}"""),
+            _ => Task.FromResult(ResourceList.Parse("""{"items":[],"metadata":{"resourceVersion":"1"}}""")),
             (_, _, onEvent, _) =>
             {
                 onEvent("MODIFIED", element);
@@ -117,8 +118,48 @@ public class ObservabilityTests
     {
         public readonly List<(string Source, double? Lag)> Events = [];
         public void RecordReconciliation(string controller, double durationSeconds, bool success) { }
-        public void RegisterQueue(string kind, Func<(int Depth, double OldestAgeSeconds)> probe) { }
+        public void RegisterQueue(string kind, Func<int> depth, Func<double> oldestAgeSeconds) { }
         public void SourceEvent(string source, double? lagSeconds) => Events.Add((source, lagSeconds));
+    }
+}
+
+/// <summary>What the process keeps about a resource goes with it, whatever its kind: the last health
+/// check of a deleted AG would grow older until the operator restarts, and its alert with it.</summary>
+public class ResourceGoneTests
+{
+    private sealed class Gone : IReconcileMetrics, IEntityController<SqlAvailabilityGroup>
+    {
+        public readonly List<(string, string, string)> Forgotten = [];
+        public void RecordReconciliation(string controller, double durationSeconds, bool success) { }
+        public void RegisterQueue(string kind, Func<int> depth, Func<double> oldestAgeSeconds) { }
+        public void ForgetResource(string kind, string @namespace, string name) => Forgotten.Add((kind, @namespace, name));
+        public Task<ReconciliationResult<SqlAvailabilityGroup>> ReconcileAsync(SqlAvailabilityGroup entity, CancellationToken cancellationToken)
+            => throw new InvalidOperationException("nothing to reconcile");
+        public Task<ReconciliationResult<SqlAvailabilityGroup>> DeletedAsync(SqlAvailabilityGroup entity, CancellationToken cancellationToken)
+            => Task.FromResult(ReconciliationResult<SqlAvailabilityGroup>.Success(entity));
+    }
+
+    [Fact]
+    public async Task TheRuntime_ForgetsTheMetricsAndThePlansOfAResourceThatIsGone()
+    {
+        var gone = new Gone();
+        var plans = new MsSqlOperator.Services.Actuation.PlanStore();
+        var key = MsSqlOperator.Services.Actuation.PlanStore.Key("SqlAvailabilityGroup", "prod", "orders");
+        plans.Record(key, new("id", "Failover", "Disruptive", "orders-1", "fail over", "RequiresApproval", "", false, DateTimeOffset.UtcNow));
+        await using var services = new ServiceCollection()
+            .AddSingleton<MsSqlOperator.Operator.Client.IKubernetesClient>(new FakeKubernetesClient()) // knows no AG: a 404
+            .AddSingleton<IEntityController<SqlAvailabilityGroup>>(gone)
+            .AddSingleton<IReconcileMetrics>(gone)
+            .AddSingleton(plans)
+            .BuildServiceProvider();
+        using var runtime = new EntityRuntime<SqlAvailabilityGroup>(null!, services, NullLogger<EntityRuntime<SqlAvailabilityGroup>>.Instance);
+        var reconcile = typeof(EntityRuntime<SqlAvailabilityGroup>)
+            .GetMethod("ReconcileKey", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+
+        Assert.True(await (Task<bool>)reconcile.Invoke(runtime, ["prod/orders", false, CancellationToken.None])!);
+
+        Assert.Equal([("SqlAvailabilityGroup", "prod", "orders")], gone.Forgotten);
+        Assert.Empty(plans.Get(key));
     }
 }
 

@@ -94,10 +94,12 @@ public static partial class SmkBackups
     /// <summary>
     /// Makes sure <paramref name="secretName"/> holds a backup of the live Service Master Key of the
     /// server behind <paramref name="connection"/>, adding a version when it does not.
+    /// <paramref name="keyVolumeMounted"/> is asked only when a backup is taken: it reads the pod, and
+    /// nearly every pass finds the backup up to date.
     /// </summary>
     public static async Task<SmkBackupResult> EnsureAsync(SqlConnection connection, string secretName, string ns,
         IKubernetesObject<V1ObjectMeta> owner, string password, IServiceMasterKeyManager smk, IKubernetesClient client,
-        TimeProvider clock, ILogger logger, CancellationToken ct, bool keyVolumeMounted = false)
+        TimeProvider clock, ILogger logger, Func<Task<bool>> keyVolumeMounted, CancellationToken ct)
     {
         var existing = await client.GetAsync<V1Secret>(secretName, ns, ct);
         // A backup taken by a legacy operator still carries an ownerReference —
@@ -111,7 +113,7 @@ public static partial class SmkBackups
             return new SmkBackupResult(false,
                 existing!.Metadata.Annotations?.TryGetValue(LatestKeyAnnotation, out var latest) == true ? latest : null, false);
 
-        var bytes = await smk.BackupSmkAsync(connection, password, keyVolumeMounted, ct)
+        var bytes = await smk.BackupSmkAsync(connection, password, await keyVolumeMounted(), ct)
                     ?? throw new InvalidOperationException($"The backup of the service master key for {secretName} came back empty.");
         var key = KeyFor(modifiedAt ?? clock.GetUtcNow().UtcDateTime);
 
@@ -131,6 +133,33 @@ public static partial class SmkBackups
         await client.UpdateAsync(existing, ct);
         logger.LogWarning("Added version {Key} to SMK backup secret {Secret}", key, secretName);
         return new SmkBackupResult(true, key, held);
+    }
+
+    /// <inheritdoc cref="EnsureAsync(SqlConnection, string, string, IKubernetesObject{V1ObjectMeta}, string, IServiceMasterKeyManager, IKubernetesClient, TimeProvider, ILogger, Func{Task{bool}}, CancellationToken)"/>
+    public static Task<SmkBackupResult> EnsureAsync(SqlConnection connection, string secretName, string ns,
+        IKubernetesObject<V1ObjectMeta> owner, string password, IServiceMasterKeyManager smk, IKubernetesClient client,
+        TimeProvider clock, ILogger logger, CancellationToken ct, bool keyVolumeMounted = false)
+        => EnsureAsync(connection, secretName, ns, owner, password, smk, client, clock, logger, () => Task.FromResult(keyVolumeMounted), ct);
+
+    /// <summary>
+    /// How long a backup seen up to date is believed so, for the same pod and the same key: reading it
+    /// back means the Secret with every version of the key. Someone may delete that Secret by hand, so
+    /// it is looked at again after this.
+    /// </summary>
+    private static readonly TimeSpan CheckValidity = TimeSpan.FromHours(1);
+
+    private const string BackedUpCheck = "smk-backup";
+
+    /// <summary>True when the backup of the key last modified at <paramref name="smkModifiedAt"/> was
+    /// checked less than an hour ago. An unknown date or pod is never settled.</summary>
+    public static bool IsSettled(SettledChecks? settled, string subject, string? podUid, DateTime? smkModifiedAt)
+        => settled is not null && podUid is not null && smkModifiedAt is { } modified
+           && settled.IsSettled(BackedUpCheck, subject, $"{podUid}|{modified:O}", CheckValidity);
+
+    public static void Settle(SettledChecks? settled, string subject, string? podUid, DateTime? smkModifiedAt)
+    {
+        if (podUid is not null && smkModifiedAt is { } modified)
+            settled?.Settle(BackedUpCheck, subject, $"{podUid}|{modified:O}");
     }
 
     private static void Stamp(V1Secret secret, string key, DateTime? modifiedAt)

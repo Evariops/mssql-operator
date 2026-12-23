@@ -1,5 +1,7 @@
+using k8s;
 using k8s.Models;
 using MsSqlOperator.Operator.Client;
+using MsSqlOperator.Operator.Runtime;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using MsSqlOperator.Entities.Common;
@@ -13,98 +15,106 @@ public class TargetResolver(
     ILogger<TargetResolver> logger,
     IKubernetesClient kubernetesClient,
     ISqlConnectionFactory connectionFactory,
-    MsSqlOperator.Services.Health.IAgStateStore? stateStore = null) : ITargetResolver
+    MsSqlOperator.Services.Health.IAgStateStore? stateStore = null,
+    IResourceCache? resourceCache = null) : ITargetResolver
 {
-    public async Task<List<ResolvedTarget>> ResolveAsync(TargetSelector selector, string crNamespace, CancellationToken ct = default)
+    /// <summary>Reads made at once: a selector may name a whole fleet.</summary>
+    private const int ReadBatch = 16;
+
+    public Task<List<ResolvedTarget>> ResolveAsync(TargetSelector selector, string crNamespace, CancellationToken ct = default)
+        => ResolveAsync(selector, crNamespace, cache: null, ct);
+
+    public Task<List<ResolvedTarget>> ResolveWatchedAsync(TargetSelector selector, string crNamespace, CancellationToken ct = default)
+        => ResolveAsync(selector, crNamespace, resourceCache, ct);
+
+    /// <summary>
+    /// The targets, matched by labels first and then named, each once. Resolution never leaves the
+    /// namespace of the custom resource. The Secrets are read once each for the whole call — a fleet
+    /// shares its sa Secret — and not kept after it.
+    /// </summary>
+    private async Task<List<ResolvedTarget>> ResolveAsync(TargetSelector selector, string ns, IResourceCache? cache, CancellationToken ct)
     {
-        // Resolution never leaves the CR's namespace.
-        List<string> namespaces = [crNamespace];
-        var seen = new HashSet<string>();
-        var resolved = new List<ResolvedTarget>();
-
-        // Match by labels
-        if (selector.MatchLabels is { Count: > 0 })
+        var secrets = new Dictionary<string, Task<V1Secret?>>(StringComparer.Ordinal);
+        Task<string?> PasswordAsync(SecretReference secretRef)
         {
-            var labelSelector = string.Join(",", selector.MatchLabels.Select(kv => $"{kv.Key}={kv.Value}"));
-            foreach (var ns in namespaces)
-            {
-                var instances = await kubernetesClient.ListAsync<SqlInstance>(ns, labelSelector, ct);
-                foreach (var instance in instances)
-                {
-                    var key = $"SqlInstance/{ns}/{instance.Metadata.Name}";
-                    if (!seen.Add(key)) continue;
-
-                    var target = await ResolveInstanceAsync(instance, ns, ct);
-                    if (target != null) resolved.Add(target);
-                }
-
-                var ags = await kubernetesClient.ListAsync<SqlAvailabilityGroup>(ns, labelSelector, ct);
-                foreach (var ag in ags)
-                {
-                    var key = $"SqlAvailabilityGroup/{ns}/{ag.Metadata.Name}";
-                    if (!seen.Add(key)) continue;
-
-                    var target = await ResolveAgAsync(ag, ns, ct);
-                    if (target != null) resolved.Add(target);
-                }
-            }
+            if (!secrets.TryGetValue(secretRef.Name, out var read))
+                secrets[secretRef.Name] = read = kubernetesClient.GetAsync<V1Secret>(secretRef.Name, ns, ct);
+            return SecretValues.TryGetAsync(read, secretRef);
         }
 
-        // Explicit instances
-        if (selector.Instances != null)
+        var instances = MatchedAsync<SqlInstance>(selector, ns, cache, ct);
+        var ags = MatchedAsync<SqlAvailabilityGroup>(selector, ns, cache, ct);
+        await Task.WhenAll(instances, ags);
+
+        // A Secret that cannot be read fails the whole resolution here; for a target named one by one,
+        // below, it only leaves that target out.
+        var resolved = await InBatchesAsync(await instances, i => ResolveInstanceAsync(i, ns, PasswordAsync));
+        resolved.AddRange(await InBatchesAsync(await ags, a => ResolveAgAsync(a, ns, PasswordAsync)));
+
+        var namedInstances = Named(selector.Instances, await instances);
+        resolved.AddRange(await InBatchesAsync(await InBatchesAsync(namedInstances, n => NamedAsync<SqlInstance>(n, ns, cache, ct)),
+            i => OrSkippedAsync(i, () => ResolveInstanceAsync(i!, ns, PasswordAsync), ct)));
+        var namedAgs = Named(selector.AvailabilityGroups, await ags);
+        resolved.AddRange(await InBatchesAsync(await InBatchesAsync(namedAgs, n => NamedAsync<SqlAvailabilityGroup>(n, ns, cache, ct)),
+            a => OrSkippedAsync(a, () => ResolveAgAsync(a!, ns, PasswordAsync), ct)));
+
+        return [.. resolved.OfType<ResolvedTarget>()];
+    }
+
+    private async Task<IReadOnlyList<T>> MatchedAsync<T>(TargetSelector selector, string ns, IResourceCache? cache, CancellationToken ct)
+        where T : class, IKubernetesObject<V1ObjectMeta>
+    {
+        if (selector.MatchLabels is not { Count: > 0 } wanted)
+            return [];
+        if (cache?.List<T>(ns) is { } known)
+            return [.. known.Where(r => wanted.All(w => r.Metadata.Labels is { } labels && labels.TryGetValue(w.Key, out var value) && value == w.Value))];
+        return [.. await kubernetesClient.ListAsync<T>(ns, string.Join(",", wanted.Select(kv => $"{kv.Key}={kv.Value}")), ct)];
+    }
+
+    private static IEnumerable<string> Named<T>(IEnumerable<string>? names, IReadOnlyList<T> matched) where T : IKubernetesObject<V1ObjectMeta>
+        => (names ?? []).Distinct(StringComparer.Ordinal).Except(matched.Select(m => m.Metadata.Name), StringComparer.Ordinal);
+
+    /// <summary>A target named by the resource, null when there is none. The watch may not have seen it
+    /// yet: its absence is only believed from the API server.</summary>
+    private async Task<T?> NamedAsync<T>(string name, string ns, IResourceCache? cache, CancellationToken ct)
+        where T : class, IKubernetesObject<V1ObjectMeta>
+    {
+        if (cache is not null && cache.TryGet<T>(ns, name, out var known) && known is not null)
+            return known;
+        try
         {
-            foreach (var ns in namespaces)
-            {
-                foreach (var name in selector.Instances)
-                {
-                    var key = $"SqlInstance/{ns}/{name}";
-                    if (!seen.Add(key)) continue;
-
-                    try
-                    {
-                        var instance = await kubernetesClient.GetAsync<SqlInstance>(name, ns, ct);
-                        if (instance != null)
-                        {
-                            var target = await ResolveInstanceAsync(instance, ns, ct);
-                            if (target != null) resolved.Add(target);
-                        }
-                    }
-                    catch (Exception ex) when (!ct.IsCancellationRequested)
-                    {
-                        logger.LogWarning(ex, "Could not resolve instance {Name} in {Namespace}", name, ns);
-                    }
-                }
-            }
+            return await kubernetesClient.GetAsync<T>(name, ns, ct);
         }
-
-        // Explicit availability groups
-        if (selector.AvailabilityGroups != null)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            foreach (var ns in namespaces)
-            {
-                foreach (var name in selector.AvailabilityGroups)
-                {
-                    var key = $"SqlAvailabilityGroup/{ns}/{name}";
-                    if (!seen.Add(key)) continue;
-
-                    try
-                    {
-                        var ag = await kubernetesClient.GetAsync<SqlAvailabilityGroup>(name, ns, ct);
-                        if (ag != null)
-                        {
-                            var target = await ResolveAgAsync(ag, ns, ct);
-                            if (target != null) resolved.Add(target);
-                        }
-                    }
-                    catch (Exception ex) when (!ct.IsCancellationRequested)
-                    {
-                        logger.LogWarning(ex, "Could not resolve AG {Name} in {Namespace}", name, ns);
-                    }
-                }
-            }
+            logger.LogWarning(ex, "Could not resolve {Kind} {Name} in {Namespace}", typeof(T).Name, name, ns);
+            return null;
         }
+    }
 
-        return resolved;
+    private async Task<ResolvedTarget?> OrSkippedAsync(IKubernetesObject<V1ObjectMeta>? resource, Func<Task<ResolvedTarget?>> resolve, CancellationToken ct)
+    {
+        if (resource is null)
+            return null;
+        try
+        {
+            return await resolve();
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Could not resolve {Kind} {Name} in {Namespace}", resource.GetType().Name, resource.Metadata.Name,
+                resource.Metadata.NamespaceProperty);
+            return null;
+        }
+    }
+
+    /// <summary>The results in the order of the items, <see cref="ReadBatch"/> reads at a time.</summary>
+    private static async Task<List<TResult>> InBatchesAsync<T, TResult>(IEnumerable<T> items, Func<T, Task<TResult>> read)
+    {
+        var results = new List<TResult>();
+        foreach (var batch in items.Chunk(ReadBatch))
+            results.AddRange(await Task.WhenAll(batch.Select(read)));
+        return results;
     }
 
     /// <summary>
@@ -122,12 +132,15 @@ public class TargetResolver(
         // While the AG controller does not trust the replica answering PRIMARY (a split-brain, or the
         // previous primary back as PRIMARY while the survivor does not answer), the scan below found
         // it alone and ran DDL there — on the wrong timeline.
-        if (await kubernetesClient.GetAsync<SqlAvailabilityGroup>(agName, agNamespace, ct) is { } ag
-            && ag.Status?.Conditions?.FirstOrDefault(c => c.Type == AgTopology.SplitBrainSafeCondition) is { Status: "False" })
+        var ag = await kubernetesClient.GetAsync<SqlAvailabilityGroup>(agName, agNamespace, ct);
+        if (ag?.Status?.Conditions?.FirstOrDefault(c => c.Type == AgTopology.SplitBrainSafeCondition) is { Status: "False" })
         {
             logger.LogWarning("AG {Ag}: no trusted primary (SplitBrainSafe=False) — no DDL is run against it", agName);
             return null;
         }
+        // The caller's count may come from a watch that has not seen a scale-up: a replica left out of
+        // the scan could be a second primary.
+        replicaCount = Math.Max(replicaCount, ag?.Spec.Replicas.Count ?? 0);
 
         // The primary of the last health read, when fresh, is tried first — one connection
         // instead of one per replica — and confirmed on the server itself.
@@ -215,38 +228,33 @@ public class TargetResolver(
         }
     }
 
-    private async Task<ResolvedTarget?> ResolveInstanceAsync(SqlInstance instance, string ns, CancellationToken ct)
+    private static async Task<ResolvedTarget?> ResolveInstanceAsync(SqlInstance instance, string ns, Func<SecretReference, Task<string?>> passwordAsync)
     {
         if (instance.Spec.SaPasswordSecretRef == null) return null;
-        var pwd = await ResolveSecretValueAsync(instance.Spec.SaPasswordSecretRef, ns, ct);
+        var pwd = await passwordAsync(instance.Spec.SaPasswordSecretRef);
         if (pwd == null) return null;
 
         var host = $"{instance.Metadata.Name}.{ns}.svc.cluster.local";
         return new ResolvedTarget(TargetKinds.Instance, instance.Metadata.Name, ns, host, instance.Spec.Service?.Port ?? 1433, pwd, null);
     }
 
-    private async Task<ResolvedTarget?> ResolveAgAsync(SqlAvailabilityGroup ag, string ns, CancellationToken ct)
+    private static async Task<ResolvedTarget?> ResolveAgAsync(SqlAvailabilityGroup ag, string ns, Func<SecretReference, Task<string?>> passwordAsync)
     {
         if (ag.Spec.SaPasswordSecretRef == null) return null;
-        var pwd = await ResolveSecretValueAsync(ag.Spec.SaPasswordSecretRef, ns, ct);
-        if (pwd == null) return null;
-
         // An availability group creates its Database Master Key with the dedicated
         // masterKeyPasswordSecretRef (mandatory at admission). Consumers — the TDE controller in
         // particular — must open it with THAT password, not with the SA one.
-        var masterKeyPwd = ag.Spec.MasterKeyPasswordSecretRef is { } mkRef
-            ? await ResolveSecretValueAsync(mkRef, ns, ct)
-            : null;
+        // Null only on 404; transport errors propagate (runtime backoff).
+        var passwords = await Task.WhenAll(
+            passwordAsync(ag.Spec.SaPasswordSecretRef),
+            ag.Spec.MasterKeyPasswordSecretRef is { } mkRef ? passwordAsync(mkRef) : Task.FromResult<string?>(null));
+        if (passwords[0] is not { } pwd) return null;
 
         // "{ag}.{ns}.svc" named no Service at all. An AG is reached through its primary
         // (FindPrimaryReplicaAsync); Host is the R/W listener when the AG has one, and empty otherwise.
         var host = ag.Spec.Listener is { } listener ? $"{ag.Metadata.Name}-listener.{ns}.svc.cluster.local" : string.Empty;
         var port = ag.Spec.Listener?.Port ?? SqlEndpoints.ContainerPort;
         return new ResolvedTarget(TargetKinds.AvailabilityGroup, ag.Metadata.Name, ns, host, port, pwd,
-            ag.Spec.Replicas.Count, masterKeyPwd);
+            ag.Spec.Replicas.Count, passwords[1]);
     }
-
-    private Task<string?> ResolveSecretValueAsync(SecretReference secretRef, string ns, CancellationToken ct)
-        // Null only on 404; transport errors propagate (runtime backoff).
-        => SecretValues.TryGetAsync(kubernetesClient, secretRef, ns, ct);
 }

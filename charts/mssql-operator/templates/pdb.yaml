@@ -22,7 +22,7 @@ spec:
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ printf "%s-breakout" (include "mssql-operator.fullname" .) | trunc 63 | trimSuffix "-" }}
+  name: {{ include "mssql-operator.breakoutName" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "mssql-operator.labels" . | nindent 4 }}

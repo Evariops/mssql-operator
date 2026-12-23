@@ -8,12 +8,12 @@ The operator is a .NET 10 application with its own reconciliation runtime ([Arch
 dotnet build MsSqlOperator.sln
 dotnet run --project tests/MsSqlOperator.Tests               # unit tests (xUnit v3)
 dotnet run --project tests/MsSqlOperator.IntegrationTests    # needs Docker: real SQL Server containers
-dotnet format --verify-no-changes                            # also run by CI
+dotnet format whitespace --verify-no-changes                 # also run by CI; the build checks the style rules
 ```
 
 ## Test suites
 
-The unit tests in `tests/MsSqlOperator.Tests` run on every build. They cover the controllers and services against fakes that model the engine's behaviour (a backup starts the log chain, an `ADD DATABASE` without a chain fails), the validators, the CRD drift, and the decision core, simulated in virtual time on 200 seeds with injected partitions, crashes and pauses ([Decision core and simulation](architecture/safety.md#decision-core-and-simulation)). They also include governance tests that check that:
+The unit tests in `tests/MsSqlOperator.Tests` run on every build. They cover the controllers and services against fakes that model the engine's behaviour (a backup starts the log chain, an `ADD DATABASE` without a chain fails), the validators, the CRD drift, and the decision core, simulated in virtual time on 200 seeds with injected partitions and crashes ([Decision core and simulation](architecture/safety.md#decision-core-and-simulation)). They also include governance tests that check that:
 
 - every destructive call goes through the actuation gateway;
 - every resource's `automation` setting is read by the gateway;
@@ -25,9 +25,9 @@ The unit tests in `tests/MsSqlOperator.Tests` run on every build. They cover the
 
 The integration tests in `tests/MsSqlOperator.IntegrationTests` run the SQL Server side against real `mssql/server` containers with Testcontainers: AG management, logins, procedures, Agent jobs, TDE, the service master key, the ownership registry, epoch stamps, databases and seeding queries. They catch errors that fakes cannot, such as a query on a DMV column that does not exist; an error of that kind, found on a cluster, once left every new database in phase `Seeding`, and the seeding queries have run against a real engine in CI since then.
 
-The end-to-end test in `tests/e2e` installs the chart on kind, creates an instance and checks that admission rejects an invalid one.
+The end-to-end test in `tests/e2e` installs the chart on kind, creates an instance and checks that admission rejects an invalid one and that every operator pod exports its metrics. The bench in `tests/e2e/maintenance` runs an availability group on three kind nodes under a continuous writer, drains the node of the primary and of a secondary, then kills the primary. It fails when a write is lost or when the writes stop for longer than a scenario allows; the limits are environment variables of its `run.sh`.
 
-The cluster QA suite in `tests/MsSqlOperator.ClusterQa` runs HA scenarios on a real cluster, with a continuous writer through the listener, and checks that no committed row is lost and that write interruptions stay bounded ([README](../tests/MsSqlOperator.ClusterQa/README.md)):
+The cluster QA suite in `tests/MsSqlOperator.ClusterQa` runs HA scenarios on a real cluster (a planned failover, and a primary killed, frozen or isolated), with a continuous writer and a write load through the listener, and checks that no committed row is lost and that write interruptions stay bounded ([README](../tests/MsSqlOperator.ClusterQa/README.md)):
 
 ```bash
 QA_CLUSTER=1 QA_KUBE_CONTEXT=<context> QA_NAMESPACE=mssql-ha-qa \

@@ -62,7 +62,7 @@ The key material is stored in these Secrets, in the namespace of the resource:
 | Secret | Content |
 |---|---|
 | `<name>-machine-key` | the machine key, generated unless `machineKeySecretRef` is set |
-| `<name>-smk-backup` (on an AG, one per replica: `<name>-<n>-smk-backup`) | up to ten versioned SMK backups, refreshed when the SMK changes |
+| `<name>-smk-backup` (on an AG, one per replica: `<name>-<n>-smk-backup`) | up to ten versioned SMK backups, refreshed when the SMK changes. If you delete the Secret of a `SqlInstance`, it is taken again within an hour |
 | `<name>-smk-backup-password` | the password of the SMK backups |
 | `<name>-master-key-password` | the DMK password of a standalone instance (an AG uses `masterKeyPasswordSecretRef`) |
 | `<name>-sa-applied` | the current and ten previous `sa` passwords, used during rotations |

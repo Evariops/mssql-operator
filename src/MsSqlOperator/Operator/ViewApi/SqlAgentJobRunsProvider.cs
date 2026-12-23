@@ -40,60 +40,36 @@ public sealed class SqlAgentJobRunsProvider(
         new() { Name = "NextRun", Type = "date" },
     ];
 
-    public async Task<List<Dictionary<string, object?>>> ListAsync(string? @namespace, string? name, CancellationToken ct)
+    public async Task<ViewListing> ListAsync(string? @namespace, CancellationToken ct)
     {
-        var items = new List<Dictionary<string, object?>>();
-        var jobs = await kubernetesClient.ListAsync<SqlAgentJob>(@namespace, null, ct);
-
-        foreach (var jobCr in jobs)
+        var jobs = (await kubernetesClient.ListAsync<SqlAgentJob>(@namespace, null, ct))
+            .Where(j => !string.IsNullOrWhiteSpace(j.Spec.Job?.Name)).ToList();
+        return await ViewTargets.ReadAsync(jobs, j => j.Spec.Target, targetResolver, connectionFactory, logger, target => async (conn, jobCr) =>
         {
-            var job = jobCr.Spec.Job;
-            if (job is null || string.IsNullOrWhiteSpace(job.Name)) continue;
-            var jobNs = jobCr.Metadata.NamespaceProperty;
+            var job = jobCr.Spec.Job!.Name;
+            var run = await agentManager.GetJobStatusAsync(conn, job, ct);
 
-            List<ResolvedTarget> targets;
-            try { targets = await targetResolver.ResolveAsync(jobCr.Spec.Target, jobNs, ct); }
-            catch (Exception ex) { logger.LogWarning(ex, "view: resolve targets for {Job}", jobCr.Metadata.Name); continue; }
-
-            foreach (var target in targets)
-            {
-                try
+            return
+            [
+                new Dictionary<string, object?>
                 {
-                    await using var conn = await ViewTargets.OpenAsync(target, connectionFactory, targetResolver, ct);
-                    if (conn is null)
+                    ["apiVersion"] = "view.mssql-operator.evariops.com/v1alpha1",
+                    ["kind"] = "SqlAgentJobRun",
+                    ["metadata"] = new Dictionary<string, object?>
                     {
-                        logger.LogWarning("view: no reachable primary for {Job}/{Target}", jobCr.Metadata.Name, target.Name);
-                        continue;
-                    }
-
-                    var exists = await agentManager.GetJobIdAsync(conn, job.Name, ct) is not null;
-                    DateTime? lastRun = null, nextRun = null;
-                    string? lastStatus = null;
-                    if (exists)
-                        (lastRun, lastStatus, nextRun) = await agentManager.GetJobStatusAsync(conn, job.Name, ct);
-
-                    items.Add(new Dictionary<string, object?>
-                    {
-                        ["apiVersion"] = "view.mssql-operator.evariops.com/v1alpha1",
-                        ["kind"] = "SqlAgentJobRun",
-                        ["metadata"] = new Dictionary<string, object?> { ["name"] = ViewItems.Sanitize($"{jobCr.Metadata.Name}.{target.Name}"), ["namespace"] = jobNs },
-                        ["resource"] = jobCr.Metadata.Name,
-                        ["job"] = job.Name,
-                        ["target"] = target.Name,
-                        ["exists"] = exists,
-                        ["lastRun"] = lastRun,
-                        ["lastStatus"] = lastStatus,
-                        ["nextRun"] = nextRun,
-                    });
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "view: agent-job state for {Job}/{Target}", jobCr.Metadata.Name, target.Name);
-                }
-            }
-        }
-
-        return name is null ? items : items.Where(i => ViewItems.Name(i) == name).ToList();
+                        ["name"] = ViewItems.Sanitize($"{jobCr.Metadata.Name}.{target.Name}"),
+                        ["namespace"] = jobCr.Metadata.NamespaceProperty,
+                    },
+                    ["resource"] = jobCr.Metadata.Name,
+                    ["job"] = job,
+                    ["target"] = target.Name,
+                    ["exists"] = run is not null,
+                    ["lastRun"] = run?.lastRun,
+                    ["lastStatus"] = run?.lastStatus,
+                    ["nextRun"] = run?.nextRun,
+                },
+            ];
+        }, ct);
     }
 
     public TableRow ToRow(Dictionary<string, object?> item) => new()

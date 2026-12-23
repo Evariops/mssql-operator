@@ -93,6 +93,21 @@ public class VolumeAutoGrowerTests
     }
 
     [Fact]
+    public async Task Alignment_ReadsTheClaimsOfEveryReplicaAtOnce_AndOnce()
+    {
+        var ag = CreateAg(new AgVolumeAutoGrowSpec { Mode = "Disabled" });
+        ag.Spec.Replicas = new AgReplicaTopologySpec { Count = 3, SynchronousCount = 2 };
+        var gate = _k8s.Hold(nameof(FakeKubernetesClient.GetAsync));
+
+        var pass = _sut.ReconcileAsync(ag, ["ag-0", "ag-1", "ag-2"], "pw", CancellationToken.None);
+        await gate.WaitForAsync(6);
+        gate.Open();
+        await pass;
+
+        Assert.Equal(6, _k8s.GetCalls.Count);
+    }
+
+    [Fact]
     public async Task ReplacedVolume_StorageClassWithoutExpansion_IsReported()
     {
         _k8s.SetGet("fixed", null, new V1StorageClass { Metadata = new V1ObjectMeta { Name = "fixed" }, AllowVolumeExpansion = false });

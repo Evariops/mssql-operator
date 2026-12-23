@@ -5,27 +5,23 @@ using Microsoft.Extensions.Logging;
 namespace MsSqlOperator.Operator.Runtime;
 
 /// <summary>
-/// The robust watch mechanism factored out of <c>EntityRuntime</c> (reused by the owned-resource watch):
-/// list → watch → relist, with server-side rotation (<c>timeoutSeconds</c>), bookmark-driven
-/// resourceVersion resume, 410-Gone relist, per-line deserialization tolerance, and failure
-/// escalation. Shared by the CR watch (<c>EntityRuntime</c>) and the owned-resource watch
-/// (<c>OwnedResourceWatcher</c>) so the fragile streaming logic lives in exactly one place.
+/// The robust watch mechanism, in one place for every watch of the operator: list → watch → list again,
+/// with server-side rotation (<c>timeoutSeconds</c>), resume from the last resourceVersion seen (events and
+/// bookmarks), a new list on 410 Gone, and failure escalation. It also says how far what it delivered can
+/// be trusted (<see cref="IsCurrent"/>), for the caches fed by it.
 /// </summary>
 /// <param name="kind">Human label for logs (the watched Kind).</param>
 /// <param name="logger">Logger for watch lifecycle and tolerance diagnostics.</param>
-/// <param name="listJson">
-/// Performs a full (non-watch) list and returns the response body as JSON. MUST come from the
-/// already-deserialized list object (e.g. <c>KubernetesJson.Serialize(await …ListAsync())</c>),
-/// NOT a re-read of the HTTP stream: the k8s client consumes a non-watch response's content stream
-/// to build its typed body, so reading it again throws "stream already consumed".
-/// </param>
+/// <param name="list">Performs a full list (<see cref="ResourceStream.ListAsync"/>); the watcher disposes it.</param>
 /// <param name="watchSession">
-/// Runs one watch session from a resourceVersion: it pumps each event to the supplied emit callback
-/// (after marking activity) and returns the resourceVersion to resume from, or null to force a
-/// relist. Backed by <see cref="K8sWatchSession"/> (the watch body cannot be read as a raw stream).
+/// Runs one watch session from a resourceVersion (<see cref="ResourceStream.WatchAsync"/>): it passes each
+/// event to the supplied emit callback (after marking activity) and returns the resourceVersion to resume
+/// from, or null to force a full list.
 /// </param>
-/// <param name="onRelist">Receives every item of a full relist (for seeding / deletion detection).</param>
-/// <param name="onEvent">Receives each ADDED/MODIFIED/DELETED watch event (type, object element).</param>
+/// <param name="onRelist">Receives every item of a full list (for seeding / deletion detection). The
+/// elements are only readable during the call.</param>
+/// <param name="onEvent">Receives each ADDED/MODIFIED/DELETED watch event (type, object element), readable
+/// during the call.</param>
 /// <param name="time">Clock for <see cref="LastActivity"/> (injectable for tests).</param>
 /// <param name="watchTimeoutSeconds">Server-side rotation timeout; also the readiness zombie base.</param>
 /// <param name="stopIfResourceAbsent">
@@ -39,7 +35,7 @@ namespace MsSqlOperator.Operator.Runtime;
 public sealed class ResourceWatcher(
     string kind,
     ILogger logger,
-    Func<CancellationToken, Task<string>> listJson,
+    Func<CancellationToken, Task<ResourceList>> list,
     Func<string?, Action, Action<string, JsonElement>, CancellationToken, Task<string?>> watchSession,
     Action<IReadOnlyList<JsonElement>> onRelist,
     Action<string, JsonElement> onEvent,
@@ -49,8 +45,15 @@ public sealed class ResourceWatcher(
     Abstractions.IReconcileMetrics? metrics = null,
     bool stopIfForbidden = false)
 {
+    /// <summary>Failures in a row after which the resume point itself is given up. Before, it is still
+    /// good: a server that no longer accepts it says so (410).</summary>
+    private const int FailuresBeforeRelist = 3;
+
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private int _consecutiveFailures;
+    private long _lastActivityTicks;
+    private volatile bool _synced;
+    private bool _heardInSession;
 
     /// <summary>The server-side watch rotation timeout (seconds); the readiness zombie check
     /// flags a stream with no activity for &gt; 2× this value.</summary>
@@ -65,23 +68,62 @@ public sealed class ResourceWatcher(
     /// owned-watch zombie readiness check: no activity for &gt; 2× the server-side
     /// timeout means the stream is a silent zombie.
     /// </summary>
-    public DateTimeOffset LastActivity { get; private set; }
+    public DateTimeOffset LastActivity
+    {
+        get => new(Volatile.Read(ref _lastActivityTicks), TimeSpan.Zero);
+        private set => Volatile.Write(ref _lastActivityTicks, value.UtcTicks);
+    }
+
+    /// <summary>
+    /// True while what this watcher delivered is what the API server holds, give or take the latency of
+    /// the stream: a full list was read, the stream has not failed since without being heard again, and it
+    /// said something — a bookmark at least, about one a minute — within its rotation time.
+    /// </summary>
+    public bool IsCurrent => _synced && !Stopped && _time.GetUtcNow() - LastActivity <= TimeSpan.FromSeconds(WatchTimeoutSeconds);
+
+    private TimeSpan SilenceDeadline => TimeSpan.FromSeconds(WatchTimeoutSeconds * 2);
 
     public async Task RunAsync(CancellationToken ct)
     {
         LastActivity = _time.GetUtcNow();
+        try
+        {
+            await RunLoopAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _synced = false;
+        }
+    }
+
+    private async Task RunLoopAsync(CancellationToken ct)
+    {
         string? resourceVersion = null;
 
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                // Full relist only when we have no resumable resourceVersion (startup, error,
-                // 410 Gone). A clean server-side rotation resumes from the last seen RV.
-                resourceVersion ??= await RelistAsync(ct).ConfigureAwait(false);
+                // Full relist only when we have no resumable resourceVersion (startup, 410 Gone). A
+                // rotation or a lost connection resumes from the last seen RV.
+                if (resourceVersion is null)
+                {
+                    _synced = false;
+                    resourceVersion = await RelistAsync(ct).ConfigureAwait(false);
+                    _synced = true;
+                }
                 await MsSqlOperator.Operator.Failpoint.HitAsync(MsSqlOperator.Operator.Failpoint.Names.WatchCut, ct).ConfigureAwait(false);
+                _heardInSession = false;
                 resourceVersion = await WatchFromAsync(resourceVersion, ct).ConfigureAwait(false);
                 _consecutiveFailures = 0;
+                if (_heardInSession && resourceVersion is not null)
+                    continue;
+
+                // Closed without a word, or a new list asked: every watch of the process is likely in the
+                // same case at the same moment, and a server that closes at once must not be hammered.
+                if (_time.GetUtcNow() - LastActivity > SilenceDeadline)
+                    resourceVersion = null;
+                await Task.Delay(Jitter.Around(TimeSpan.FromSeconds(1), 0.9), _time, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -103,15 +145,20 @@ public sealed class ResourceWatcher(
             }
             catch (Exception e)
             {
-                metrics?.SourceLost(kind, e is HttpOperationException { Response.StatusCode: System.Net.HttpStatusCode.Gone } ? "gone" : "error");
-                resourceVersion = null; // force a full relist
+                var gone = e is HttpOperationException { Response.StatusCode: System.Net.HttpStatusCode.Gone };
+                metrics?.SourceLost(kind, gone ? "gone" : "error");
+                // Blind until the stream says something again.
+                _synced = false;
                 var failures = ++_consecutiveFailures;
+                if (gone || failures >= FailuresBeforeRelist)
+                    resourceVersion = null;
+                var delay = Jitter.Around(TimeSpan.FromSeconds(5), 0.4);
                 // Escalate after repeated failures — a perpetual Warning hides outages.
                 if (failures >= 5)
-                    logger.LogError(e, "{Kind} watch failed {Failures} consecutive times; relisting in 5s", kind, failures);
+                    logger.LogError(e, "{Kind} watch failed {Failures} consecutive times; retrying in {Delay:F1}s", kind, failures, delay.TotalSeconds);
                 else
-                    logger.LogWarning(e, "{Kind} watch failed; relisting in 5s", kind);
-                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                    logger.LogWarning(e, "{Kind} watch failed; retrying in {Delay:F1}s", kind, delay.TotalSeconds);
+                await Task.Delay(delay, _time, ct).ConfigureAwait(false);
             }
         }
     }
@@ -137,25 +184,14 @@ public sealed class ResourceWatcher(
     /// resourceVersion to start the watch from.</summary>
     private async Task<string?> RelistAsync(CancellationToken ct)
     {
-        var body = await listJson(ct).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(body);
-
-        var items = new List<JsonElement>();
-        if (doc.RootElement.TryGetProperty("items", out var arr) && arr.ValueKind == JsonValueKind.Array)
-            foreach (var element in arr.EnumerateArray())
-                items.Add(element);
-
-        onRelist(items);
+        using var listed = await list(ct).ConfigureAwait(false);
+        onRelist(listed.Items);
         LastActivity = _time.GetUtcNow();
-
-        return doc.RootElement.TryGetProperty("metadata", out var meta)
-               && meta.TryGetProperty("resourceVersion", out var rv)
-            ? rv.GetString()
-            : null;
+        return listed.ResourceVersion;
     }
 
     /// <summary>
-    /// Runs one watch session via the supplied delegate (backed by <see cref="K8sWatchSession"/>).
+    /// Runs one watch session via the supplied delegate (<see cref="ResourceStream.WatchAsync"/>).
     /// Returns the resourceVersion to resume from on a clean close, or null to force a relist.
     ///
     /// The session is now under a client-side inactivity deadline, and that is
@@ -171,19 +207,18 @@ public sealed class ResourceWatcher(
     private async Task<string?> WatchFromAsync(string? resourceVersion, CancellationToken ct)
     {
         using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var deadline = TimeSpan.FromSeconds(WatchTimeoutSeconds * 2);
 
         var watchdog = Task.Run(async () =>
         {
             while (!session.Token.IsCancellationRequested)
             {
                 await Task.Delay(TimeSpan.FromSeconds(15), _time, session.Token).ConfigureAwait(false);
-                if (_time.GetUtcNow() - LastActivity <= deadline)
+                if (_time.GetUtcNow() - LastActivity <= SilenceDeadline)
                     continue;
 
                 logger.LogError(
                     "{Kind} watch has been silent for more than {Deadline}s (no event, no bookmark): treating it as a zombie " +
-                    "stream and restarting it from a fresh relist", kind, deadline.TotalSeconds);
+                    "stream and restarting it from a fresh relist", kind, SilenceDeadline.TotalSeconds);
                 metrics?.SourceLost(kind, "silent");
                 await session.CancelAsync().ConfigureAwait(false);
                 return;
@@ -195,6 +230,8 @@ public sealed class ResourceWatcher(
             return await watchSession(resourceVersion, () =>
                 {
                     LastActivity = _time.GetUtcNow();
+                    _heardInSession = true;
+                    _synced = true;
                     metrics?.SourceEvent(kind, null);
                 }, (type, element) =>
                 {
@@ -206,6 +243,7 @@ public sealed class ResourceWatcher(
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             // The watchdog fired: force a relist on the next loop turn.
+            _synced = false;
             return null;
         }
         finally

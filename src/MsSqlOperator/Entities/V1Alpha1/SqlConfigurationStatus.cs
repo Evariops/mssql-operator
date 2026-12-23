@@ -1,4 +1,5 @@
 using MsSqlOperator.Entities.Common;
+using MsSqlOperator.Operator.Abstractions;
 
 namespace MsSqlOperator.Entities.V1Alpha1;
 
@@ -7,7 +8,7 @@ namespace MsSqlOperator.Entities.V1Alpha1;
 /// <c>appliedTo[]</c> array (unbounded by the number of matched instances) is gone — matched instances
 /// are emitted as Events and counted via metrics.
 /// </summary>
-public class SqlConfigurationStatus
+public class SqlConfigurationStatus : IHasConditions
 {
     public string Phase { get; set; } = Phases.Pending;
     public long ObservedGeneration { get; set; }
