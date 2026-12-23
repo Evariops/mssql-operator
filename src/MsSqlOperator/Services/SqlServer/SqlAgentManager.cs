@@ -9,90 +9,33 @@ public class SqlAgentManager : ISqlAgentManager
         { "QuitWithSuccess", 1 }, { "QuitWithFailure", 2 }, { "GoToNextStep", 3 }, { "GoToStep", 4 }
     };
 
-    public async Task<bool> IsAgentRunningAsync(SqlConnection connection, CancellationToken ct = default)
-    {
-        try
-        {
-            await using var cmd = connection.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM msdb.dbo.sysjobs";
-            await cmd.ExecuteScalarAsync(ct);
-            return true;
-        }
-        catch (SqlException)
-        {
-            return false;
-        }
-    }
-
     public async Task<Guid?> GetJobIdAsync(SqlConnection connection, string jobName, CancellationToken ct = default)
     {
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT job_id FROM msdb.dbo.sysjobs WHERE name = @name";
-        cmd.Parameters.AddWithValue("@name", jobName);
+        cmd.AddSysname("@name", jobName);
         var result = await cmd.ExecuteScalarAsync(ct);
         return result is Guid g ? g : null;
+    }
+
+    public async Task<AgentJobState?> GetJobAsync(SqlConnection connection, string jobName, CancellationToken ct = default)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT j.description, j.enabled, (SELECT COUNT(*) FROM msdb.dbo.sysjobsteps s WHERE s.job_id = j.job_id)
+            FROM msdb.dbo.sysjobs j WHERE j.name = @name
+            """;
+        cmd.AddSysname("@name", jobName);
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await reader.ReadAsync(ct)
+            ? new AgentJobState(reader.IsDBNull(0) ? null : reader.GetString(0), reader.GetByte(1) == 1, reader.GetInt32(2))
+            : null;
     }
 
     // The built-in default local job category. Its name literally includes the square
     // brackets; passing "Uncategorized (Local)" (without them) makes sp_add_job fail with
     // "The specified @category_name (...) does not exist."
     private const string DefaultJobCategory = "[Uncategorized (Local)]";
-
-    public async Task<Guid> CreateJobAsync(SqlConnection connection, string jobName, string? description, bool enabled, string? category, string? owner, CancellationToken ct = default)
-    {
-        var effectiveCategory = string.IsNullOrWhiteSpace(category) ? DefaultJobCategory : category;
-        // sp_add_job rejects an unknown @category_name, so make sure it exists first.
-        await EnsureJobCategoryAsync(connection, effectiveCategory, ct);
-
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = """
-            DECLARE @job_id UNIQUEIDENTIFIER;
-            EXEC msdb.dbo.sp_add_job
-                @job_name = @name,
-                @description = @desc,
-                @enabled = @enabled,
-                @category_name = @category,
-                @owner_login_name = @owner,
-                @job_id = @job_id OUTPUT;
-            EXEC msdb.dbo.sp_add_jobserver @job_name = @name, @server_name = N'(LOCAL)';
-            SELECT @job_id;
-            """;
-        cmd.Parameters.AddWithValue("@name", jobName);
-        cmd.Parameters.AddWithValue("@desc", (object?)description ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("@enabled", enabled ? 1 : 0);
-        cmd.Parameters.AddWithValue("@category", effectiveCategory);
-        cmd.Parameters.AddWithValue("@owner", (object?)owner ?? "sa");
-        var result = await cmd.ExecuteScalarAsync(ct);
-        return (Guid)result!;
-    }
-
-    // Creates a local job category when it is missing. The built-in "[Uncategorized (Local)]"
-    // already exists, so this only adds genuinely custom categories. Idempotent.
-    private static async Task EnsureJobCategoryAsync(SqlConnection connection, string category, CancellationToken ct)
-    {
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = """
-            IF NOT EXISTS (SELECT 1 FROM msdb.dbo.syscategories
-                           WHERE name = @category AND category_class = 1)
-                EXEC msdb.dbo.sp_add_category @class = N'JOB', @type = N'LOCAL', @name = @category;
-            """;
-        cmd.Parameters.AddWithValue("@category", category);
-        await cmd.ExecuteNonQueryAsync(ct);
-    }
-
-    public async Task<(bool Enabled, int StepCount)?> GetJobShapeAsync(SqlConnection connection, string jobName, CancellationToken ct = default)
-    {
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = """
-            SELECT j.enabled, (SELECT COUNT(*) FROM msdb.dbo.sysjobsteps s WHERE s.job_id = j.job_id)
-            FROM msdb.dbo.sysjobs j WHERE j.name = @name
-            """;
-        cmd.Parameters.AddWithValue("@name", jobName);
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct))
-            return null;
-        return (reader.GetByte(0) == 1, reader.GetInt32(1));
-    }
 
     public async Task ReplaceJobDefinitionAsync(SqlConnection connection, JobDefinition definition, CancellationToken ct = default)
     {
@@ -131,9 +74,9 @@ public class SqlAgentManager : ISqlAgentManager
             END
 
             """);
-        cmd.Parameters.AddWithValue("@name", definition.Name);
-        cmd.Parameters.AddWithValue("@category", category);
-        cmd.Parameters.AddWithValue("@owner", (object?)definition.Owner ?? "sa");
+        cmd.AddSysname("@name", definition.Name);
+        cmd.AddSysname("@category", category);
+        cmd.AddSysname("@owner", definition.Owner ?? "sa");
 
         for (var i = 0; i < definition.Steps.Count; i++)
         {
@@ -147,11 +90,11 @@ public class SqlAgentManager : ISqlAgentManager
                     @retry_attempts = @s{i}_retryAttempts, @retry_interval = @s{i}_retryInterval;
 
                 """);
-            cmd.Parameters.AddWithValue($"@s{i}_name", step.Name);
+            cmd.AddSysname($"@s{i}_name", step.Name);
             cmd.Parameters.AddWithValue($"@s{i}_id", step.StepId);
-            cmd.Parameters.AddWithValue($"@s{i}_subsystem", step.Subsystem);
-            cmd.Parameters.AddWithValue($"@s{i}_database", (object?)step.Database ?? "master");
-            cmd.Parameters.AddWithValue($"@s{i}_command", step.Command);
+            cmd.AddText($"@s{i}_subsystem", step.Subsystem, 40);
+            cmd.AddSysname($"@s{i}_database", step.Database ?? "master");
+            cmd.AddMaxText($"@s{i}_command", step.Command);
             cmd.Parameters.AddWithValue($"@s{i}_onSuccess", StepActionMap.GetValueOrDefault(step.OnSuccess, 3));
             cmd.Parameters.AddWithValue($"@s{i}_onSuccessStep", step.OnSuccessStepId ?? 0);
             cmd.Parameters.AddWithValue($"@s{i}_onFailure", StepActionMap.GetValueOrDefault(step.OnFailure, 2));
@@ -172,7 +115,7 @@ public class SqlAgentManager : ISqlAgentManager
                     @active_start_time = @c{i}_startTime, @active_start_date = @c{i}_startDate;
 
                 """);
-            cmd.Parameters.AddWithValue($"@c{i}_name", schedule.Name);
+            cmd.AddSysname($"@c{i}_name", schedule.Name);
             cmd.Parameters.AddWithValue($"@c{i}_enabled", schedule.Enabled ? 1 : 0);
             cmd.Parameters.AddWithValue($"@c{i}_freqType", schedule.FreqType);
             cmd.Parameters.AddWithValue($"@c{i}_freqInterval", schedule.FreqInterval);
@@ -192,10 +135,10 @@ public class SqlAgentManager : ISqlAgentManager
 
                 """);
             cmd.Parameters.AddWithValue("@notifyEmail", n.Email);
-            cmd.Parameters.AddWithValue("@emailOperator", (object?)n.EmailOperator ?? DBNull.Value);
+            cmd.AddText("@emailOperator", n.EmailOperator, 128);
             cmd.Parameters.AddWithValue("@notifyEventLog", n.EventLog);
             cmd.Parameters.AddWithValue("@notifyPage", n.Page);
-            cmd.Parameters.AddWithValue("@pageOperator", (object?)n.PageOperator ?? DBNull.Value);
+            cmd.AddText("@pageOperator", n.PageOperator, 128);
         }
 
         // The marker goes last: a description that carries it promises a complete definition.
@@ -210,17 +153,9 @@ public class SqlAgentManager : ISqlAgentManager
             END CATCH
             """);
         cmd.Parameters.AddWithValue("@enabled", definition.Enabled ? 1 : 0);
-        cmd.Parameters.AddWithValue("@description", definition.Description);
+        cmd.AddText("@description", definition.Description, 512);
         cmd.CommandText = sql.ToString();
         await cmd.ExecuteNonQueryAsync(ct);
-    }
-
-    public async Task<string?> GetJobDescriptionAsync(SqlConnection connection, string jobName, CancellationToken ct = default)
-    {
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT description FROM msdb.dbo.sysjobs WHERE name = @name";
-        cmd.Parameters.AddWithValue("@name", jobName);
-        return await cmd.ExecuteScalarAsync(ct) as string;
     }
 
     public async Task DeleteJobAsync(SqlConnection connection, string jobName, CancellationToken ct = default)
@@ -232,22 +167,21 @@ public class SqlAgentManager : ISqlAgentManager
             IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = @name)
                 EXEC msdb.dbo.sp_delete_job @job_name = @name, @delete_unused_schedule = 1
             """;
-        cmd.Parameters.AddWithValue("@name", jobName);
+        cmd.AddSysname("@name", jobName);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    public async Task<(DateTime? lastRun, string? lastStatus, DateTime? nextRun)> GetJobStatusAsync(SqlConnection connection, string jobName, CancellationToken ct = default)
+    public async Task<(DateTime? lastRun, string? lastStatus, DateTime? nextRun)?> GetJobStatusAsync(SqlConnection connection, string jobName, CancellationToken ct = default)
     {
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             SELECT TOP 1
-                CASE WHEN jh.run_date > 0 THEN
-                    CAST(CAST(jh.run_date AS VARCHAR(8)) AS DATE)
-                ELSE NULL END as last_run,
-                CASE jh.run_status
-                    WHEN 0 THEN 'Failed' WHEN 1 THEN 'Succeeded'
-                    WHEN 2 THEN 'Retry' WHEN 3 THEN 'Canceled'
-                    ELSE 'Unknown' END as last_status,
+                CASE WHEN jh.run_date > 0 THEN msdb.dbo.agent_datetime(jh.run_date, jh.run_time) END,
+                CASE WHEN jh.instance_id IS NULL THEN NULL ELSE
+                    CASE jh.run_status
+                        WHEN 0 THEN 'Failed' WHEN 1 THEN 'Succeeded'
+                        WHEN 2 THEN 'Retry' WHEN 3 THEN 'Canceled'
+                        ELSE 'Unknown' END END,
                 ja.next_scheduled_run_date
             FROM msdb.dbo.sysjobs j
             LEFT JOIN msdb.dbo.sysjobhistory jh ON j.job_id = jh.job_id AND jh.step_id = 0
@@ -256,16 +190,12 @@ public class SqlAgentManager : ISqlAgentManager
             WHERE j.name = @name
             ORDER BY jh.instance_id DESC
             """;
-        cmd.Parameters.AddWithValue("@name", jobName);
+        cmd.AddSysname("@name", jobName);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (await reader.ReadAsync(ct))
-        {
-            var lastRun = reader.IsDBNull(0) ? null : (DateTime?)reader.GetDateTime(0);
-            var lastStatus = reader.IsDBNull(1) ? null : reader.GetString(1);
-            var nextRun = reader.IsDBNull(2) ? null : (DateTime?)reader.GetDateTime(2);
-            return (lastRun, lastStatus, nextRun);
-        }
-        return (null, null, null);
+        if (!await reader.ReadAsync(ct))
+            return null;
+        return (reader.IsDBNull(0) ? null : reader.GetDateTime(0),
+                reader.IsDBNull(1) ? null : reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetDateTime(2));
     }
-
 }

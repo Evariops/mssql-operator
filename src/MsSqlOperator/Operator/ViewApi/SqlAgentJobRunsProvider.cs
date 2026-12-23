@@ -47,11 +47,7 @@ public sealed class SqlAgentJobRunsProvider(
         return await ViewTargets.ReadAsync(jobs, j => j.Spec.Target, targetResolver, connectionFactory, logger, target => async (conn, jobCr) =>
         {
             var job = jobCr.Spec.Job!.Name;
-            var exists = await agentManager.GetJobIdAsync(conn, job, ct) is not null;
-            DateTime? lastRun = null, nextRun = null;
-            string? lastStatus = null;
-            if (exists)
-                (lastRun, lastStatus, nextRun) = await agentManager.GetJobStatusAsync(conn, job, ct);
+            var run = await agentManager.GetJobStatusAsync(conn, job, ct);
 
             return
             [
@@ -67,10 +63,10 @@ public sealed class SqlAgentJobRunsProvider(
                     ["resource"] = jobCr.Metadata.Name,
                     ["job"] = job,
                     ["target"] = target.Name,
-                    ["exists"] = exists,
-                    ["lastRun"] = lastRun,
-                    ["lastStatus"] = lastStatus,
-                    ["nextRun"] = nextRun,
+                    ["exists"] = run is not null,
+                    ["lastRun"] = run?.lastRun,
+                    ["lastStatus"] = run?.lastStatus,
+                    ["nextRun"] = run?.nextRun,
                 },
             ];
         }, ct);

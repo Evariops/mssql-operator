@@ -73,4 +73,31 @@ public class SqlAgentJobFinalizerTests
 
         Assert.Equal(3, _agentManager.DeleteJobCalls.Count);
     }
+
+    [Fact]
+    public async Task AgReplicas_AreOpenedTogether_WithTheRetriesOfTheDdlProfile()
+    {
+        // A replica missed here keeps its job: nothing comes back for it.
+        var gate = _connFactory.Hold("OpenAsync");
+
+        var finalization = _finalizer.FinalizeAsync(Job(), CancellationToken.None);
+        await gate.WaitForAsync(3);
+        gate.Open();
+
+        Assert.True((await finalization).IsSuccess);
+        Assert.Equal(3, _agentManager.DeleteJobCalls.Count);
+        Assert.All(_connFactory.ProfileCalls, c => Assert.Equal(MsSqlOperator.Services.ConnectionFactory.SqlProfile.Ddl, c.Profile));
+    }
+
+    [Fact]
+    public async Task JobOfADba_IsLeftInPlace_AndAMissingOneIsNotAnError()
+    {
+        _agentManager.JobOf = c => c.DataSource.StartsWith("ag-0.", StringComparison.Ordinal) ? new("the DBA's own", true, 1) : null;
+
+        var result = await _finalizer.FinalizeAsync(Job(), CancellationToken.None);
+
+        Assert.True(result.IsSuccess);
+        Assert.Empty(_agentManager.DeleteJobCalls);
+        Assert.Single(_events.Calls, c => c.Reason == "CleanupSkippedNotOwned");
+    }
 }

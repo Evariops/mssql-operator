@@ -29,19 +29,16 @@ public sealed record JobDefinition(
     string Name, string Description, bool Enabled, string? Category, string? Owner,
     IReadOnlyList<JobStepDefinition> Steps, IReadOnlyList<JobScheduleDefinition> Schedules, JobNotifications? Notifications);
 
+/// <summary>What msdb holds of a job. The enabled state and the number of steps give away a job changed
+/// by hand under an unchanged marker.</summary>
+public sealed record AgentJobState(string? Description, bool Enabled, int StepCount);
+
 public interface ISqlAgentManager
 {
-    Task<bool> IsAgentRunningAsync(Microsoft.Data.SqlClient.SqlConnection connection, CancellationToken ct = default);
     Task<Guid?> GetJobIdAsync(Microsoft.Data.SqlClient.SqlConnection connection, string jobName, CancellationToken ct = default);
 
-    /// <summary>Current msdb description of the job, or null when the job does not exist.</summary>
-    Task<string?> GetJobDescriptionAsync(Microsoft.Data.SqlClient.SqlConnection connection, string jobName, CancellationToken ct = default);
-
-    /// <summary>Whether the job is enabled and how many steps it has, or null when it does not exist:
-    /// what a job changed by hand under an unchanged marker gives away.</summary>
-    Task<(bool Enabled, int StepCount)?> GetJobShapeAsync(Microsoft.Data.SqlClient.SqlConnection connection, string jobName, CancellationToken ct = default);
-
-    Task<Guid> CreateJobAsync(Microsoft.Data.SqlClient.SqlConnection connection, string jobName, string? description, bool enabled, string? category, string? owner, CancellationToken ct = default);
+    /// <summary>The job of that name, or null when it does not exist.</summary>
+    Task<AgentJobState?> GetJobAsync(Microsoft.Data.SqlClient.SqlConnection connection, string jobName, CancellationToken ct = default);
 
     /// <summary>
     /// Creates the job, or replaces its whole definition, in ONE transaction (SET XACT_ABORT
@@ -54,5 +51,8 @@ public interface ISqlAgentManager
 
     [MsSqlOperator.Services.Actuation.Destructive(MsSqlOperator.Services.Actuation.ActionType.DeleteJob)]
     Task DeleteJobAsync(Microsoft.Data.SqlClient.SqlConnection connection, string jobName, CancellationToken ct = default);
-    Task<(DateTime? lastRun, string? lastStatus, DateTime? nextRun)> GetJobStatusAsync(Microsoft.Data.SqlClient.SqlConnection connection, string jobName, CancellationToken ct = default);
+
+    /// <summary>The last and next runs of the job (no status when it never ran), or null when the job
+    /// does not exist.</summary>
+    Task<(DateTime? lastRun, string? lastStatus, DateTime? nextRun)?> GetJobStatusAsync(Microsoft.Data.SqlClient.SqlConnection connection, string jobName, CancellationToken ct = default);
 }
