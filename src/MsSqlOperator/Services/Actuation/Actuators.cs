@@ -157,12 +157,12 @@ public static class Actuators
     public static Task DeletePodAsync(this ActuationGateway gateway, V1Pod pod, IKubernetesClient client, int gracePeriodSeconds, CancellationToken ct)
         => gateway.RunAsync(pod, Request(pod, ActionType.DeletePod, pod.Metadata.Name,
                 $"delete pod {pod.Metadata.Name} (grace {gracePeriodSeconds}s)", pod.Metadata.Uid ?? pod.Metadata.Name),
-            c => client.DeletePodAsync(pod.Metadata.Name, pod.Metadata.NamespaceProperty, gracePeriodSeconds, c), ct);
+            c => client.DeletePodAsync(pod.Metadata.Name, pod.Metadata.NamespaceProperty, gracePeriodSeconds, c, pod.Metadata.Uid), ct);
 
     public static Task ForceDeletePodAsync(this ActuationGateway gateway, V1Pod pod, IKubernetesClient client, CancellationToken ct)
         => gateway.RunAsync(pod, Request(pod, ActionType.ForceDeletePod, pod.Metadata.Name,
                 $"force-delete pod {pod.Metadata.Name}", pod.Metadata.Uid ?? pod.Metadata.Name),
-            c => client.ForceDeletePodAsync(pod.Metadata.Name, pod.Metadata.NamespaceProperty, c), ct);
+            c => client.ForceDeletePodAsync(pod.Metadata.Name, pod.Metadata.NamespaceProperty, c, pod.Metadata.Uid), ct);
 
     public static Task ForceDeletePodAsync(this ActuationGateway gateway, V1Pod pod, IFencingDriver driver, CancellationToken ct)
         => gateway.RunAsync(pod, Request(pod, ActionType.ForceDeletePod, pod.Metadata.Name,

@@ -99,6 +99,8 @@ The controller then updates the role and readability labels of the pods, which t
 
 The [`SqlAvailabilityGroupDatabaseController`](../../src/MsSqlOperator/Controllers/SqlAvailabilityGroupDatabaseController.cs) runs alongside, every 15 to 30 seconds, and immediately when the AG state read shows a transition that concerns its database, such as a new primary or a database suspended or resumed. It owns everything that is specific to a database: the initialization backup, the join, seeding, resuming stalled secondaries, re-seeding and log backups.
 
+The reconcile of a [`SqlInstance`](../../src/MsSqlOperator/Controllers/SqlInstanceController.cs) runs every minute and is much shorter. It re-applies the objects that changed, reads the state of the engine on one connection (build, memory in use, full-text populations, date of the service master key), and opens a second one, to the pod, only to write: to set the memory, or to back up a service master key that changed. The key backup is also checked after the pod was replaced, and once an hour.
+
 ## Status, events, metrics and view API
 
 Early versions stored per-target, per-database and per-procedure results in `status`, along with rotation history and job history. Two problems followed. A `SqlTdeCertificate` reconciled for an hour accumulated a 1.6 MB `status.rotation.history`, beyond the etcd object size limit, and could no longer save its status at all. And since each status write rewrites the whole object in etcd, large statuses combined with frequent reconciles produced a heavy write load.

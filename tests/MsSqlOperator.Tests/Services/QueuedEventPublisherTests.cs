@@ -39,6 +39,51 @@ public class QueuedEventPublisherTests
     }
 
     [Fact]
+    public async Task ARepeat_TakesNoSecondPlace_AndTheLatestMessageIsWritten()
+    {
+        using var publisher = new QueuedEventPublisher(new EventPublisher(_k8s), capacity: 2);
+
+        await publisher.PublishAsync(Owner, "W", "3 replicas down", "Warning");
+        await publisher.PublishAsync(Owner, "W", "3 replicas down", "Warning");
+        await publisher.PublishAsync(Owner, "W", "2 replicas down", "Warning");
+        Assert.Equal(1, publisher.Pending);
+        await publisher.PublishAsync(Owner, "Promoted", "sql-1 is the primary", "Warning");
+        await publisher.DrainAsync(CancellationToken.None);
+
+        Assert.Equal(["2 replicas down", "sql-1 is the primary"], _k8s.Created<Eventsv1Event>().Select(e => e.Note));
+        Assert.Equal(0, publisher.Pending);
+    }
+
+    [Fact]
+    public async Task AnEventJustWritten_IsNotQueuedAgain_UntilItsTtl()
+    {
+        var clock = new FakeTimeProvider();
+        using var publisher = new QueuedEventPublisher(new EventPublisher(_k8s, clock));
+        await publisher.PublishAsync(Owner, "W", "down", "Warning");
+        await publisher.DrainAsync(CancellationToken.None);
+
+        await publisher.PublishAsync(Owner, "W", "down", "Warning");
+        Assert.Equal(0, publisher.Pending);
+
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await publisher.PublishAsync(Owner, "W", "down", "Warning");
+        Assert.Equal(1, publisher.Pending);
+    }
+
+    [Fact]
+    public async Task TheSameReason_OnTwoResources_IsTwoEvents()
+    {
+        using var publisher = new QueuedEventPublisher(new EventPublisher(_k8s));
+        var other = new SqlInstance { Metadata = new V1ObjectMeta { Name = "sql-2", NamespaceProperty = "default", Uid = "u2" } };
+
+        await publisher.PublishAsync(Owner, "W", "down", "Warning");
+        await publisher.PublishAsync(other, "W", "down", "Warning");
+        await publisher.DrainAsync(CancellationToken.None);
+
+        Assert.Equal(["u", "u2"], _k8s.Created<Eventsv1Event>().Select(e => e.Regarding.Uid));
+    }
+
+    [Fact]
     public void TokenBucket_RefillsAtItsRate()
     {
         var clock = new FakeTimeProvider();

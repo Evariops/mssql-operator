@@ -83,11 +83,12 @@ public static class StatefulSetRecreation
     /// still there after the wait, throws <see cref="StatefulSetNameNotReleasedException"/>: applying
     /// on top of the dying object fails with a 422, the caller requeues instead.
     /// </summary>
-    public static async Task OrphanDeleteAsync(IKubernetesClient client, string name, string ns, string reason, CancellationToken ct)
+    public static async Task OrphanDeleteAsync(IKubernetesClient client, string name, string ns, string reason, CancellationToken ct,
+        TimeProvider? clock = null)
     {
         await client.DeleteStatefulSetOrphanAsync(name, ns, ct);
         for (var i = 0; i < 20 && await client.GetAsync<V1StatefulSet>(name, ns, ct) != null; i++)
-            await Task.Delay(500, ct);
+            await Task.Delay(TimeSpan.FromMilliseconds(500), clock ?? TimeProvider.System, ct);
         if (await client.GetAsync<V1StatefulSet>(name, ns, ct) != null)
             throw new StatefulSetNameNotReleasedException(
                 $"StatefulSet {ns}/{name} is still terminating after {reason}; retrying shortly.");

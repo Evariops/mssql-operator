@@ -1,4 +1,3 @@
-using k8s;
 using k8s.Models;
 using MsSqlOperator.Operator.Client;
 using Microsoft.Extensions.Logging;
@@ -42,26 +41,31 @@ public class VolumeAttachmentFencingDriver(
         var ns = pod.Metadata.NamespaceProperty;
 
         logger.LogWarning("Force-deleting pod {PodName} in namespace {Namespace} with gracePeriod=0", podName, ns);
-        await kubernetesClient.ForceDeletePodAsync(podName, ns, ct);
+        await kubernetesClient.ForceDeletePodAsync(podName, ns, ct, pod.Metadata.Uid);
 
         // Fencing is only acquired when the pod is actually gone from etcd.
-        if (!await WaitGoneAsync<V1Pod>(podName, ns, ct))
+        if (!await WaitGoneAsync(pod, ct))
             throw new FencingNotConfirmedException(
                 $"Pod {ns}/{podName} still present {ConfirmTimeout.TotalSeconds}s after force deletion; fencing not confirmed.");
 
         logger.LogInformation("Pod {PodName} force-deleted (confirmed gone)", podName);
     }
 
-    private async Task<bool> WaitGoneAsync<T>(string name, string? ns, CancellationToken ct)
-        where T : class, IKubernetesObject<V1ObjectMeta>
+    /// <summary>Waits for this very pod to leave etcd. Its StatefulSet recreates one under the same
+    /// name at once: only the UID tells the two apart.</summary>
+    private async Task<bool> WaitGoneAsync(V1Pod pod, CancellationToken ct)
     {
         var deadline = timeProvider.GetUtcNow() + ConfirmTimeout;
         while (timeProvider.GetUtcNow() < deadline)
         {
-            if (await kubernetesClient.GetAsync<T>(name, ns, ct) is null)
+            if (await IsGoneAsync(pod, ct))
                 return true;
             await Task.Delay(PollInterval, timeProvider, ct);
         }
-        return await kubernetesClient.GetAsync<T>(name, ns, ct) is null;
+        return await IsGoneAsync(pod, ct);
     }
+
+    private async Task<bool> IsGoneAsync(V1Pod pod, CancellationToken ct)
+        => await kubernetesClient.GetAsync<V1Pod>(pod.Metadata.Name, pod.Metadata.NamespaceProperty, ct) is not { } current
+           || (pod.Metadata.Uid is { } uid && current.Metadata.Uid is { } currentUid && currentUid != uid);
 }

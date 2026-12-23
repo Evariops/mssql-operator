@@ -144,6 +144,7 @@ builder.Services.AddSingleton<IMachineKeyManager, MachineKeyManager>();
 builder.Services.AddSingleton<IAgPodManager, AgPodManager>();
 builder.Services.AddSingleton<ISaPasswordConverger, SaPasswordConverger>();
 builder.Services.AddSingleton<IRolloutBudget, RolloutBudget>();
+builder.Services.AddSingleton<SettledChecks>();
 builder.Services.AddSingleton<IVolumeAutoGrower, VolumeAutoGrower>();
 
 // Filters & Health

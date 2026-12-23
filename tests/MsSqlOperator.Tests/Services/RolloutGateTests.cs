@@ -101,6 +101,40 @@ public class RolloutGateTests
     }
 
     [Fact]
+    public async Task ChangesTemplate_WhileItWaits_IsNotComparedAgain_UntilOneOfThemChanges()
+    {
+        var k8s = new FakeKubernetesClient { DryRunApplyResult = _ => StatefulSet("new") };
+        var budget = new RolloutBudget(k8s, new OperatorOptions());
+        V1StatefulSet Live(string version)
+        {
+            var live = StatefulSet("old");
+            live.Metadata.ResourceVersion = version;
+            return live;
+        }
+
+        Assert.True(await budget.ChangesTemplateAsync(StatefulSet("x"), Live("1"), CancellationToken.None));
+        Assert.True(await budget.ChangesTemplateAsync(StatefulSet("x"), Live("1"), CancellationToken.None));
+        Assert.Single(k8s.DryRunApplyCalls);
+
+        Assert.True(await budget.ChangesTemplateAsync(StatefulSet("x"), Live("2"), CancellationToken.None));
+        Assert.True(await budget.ChangesTemplateAsync(StatefulSet("y"), Live("2"), CancellationToken.None));
+        Assert.Equal(3, k8s.DryRunApplyCalls.Count);
+    }
+
+    [Fact]
+    public async Task ChangesTemplate_TheAnswerThatSparesTheBudget_IsNeverReused()
+    {
+        var k8s = new FakeKubernetesClient { DryRunApplyResult = _ => StatefulSet("old") };
+        var budget = new RolloutBudget(k8s, new OperatorOptions());
+        var live = StatefulSet("old");
+        live.Metadata.ResourceVersion = "1";
+
+        Assert.False(await budget.ChangesTemplateAsync(StatefulSet("x"), live, CancellationToken.None));
+        k8s.DryRunApplyResult = _ => StatefulSet("injected by a webhook since");
+        Assert.True(await budget.ChangesTemplateAsync(StatefulSet("x"), live, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task ChangesTemplate_DryRunRejected_CountsAsARestart()
     {
         var k8s = new FakeKubernetesClient

@@ -872,7 +872,10 @@ public class StatefulSetBuilderTests
         var sts = _builder.BuildForAg(ag, null);
 
         Assert.Null(sts.Spec.Template.Spec.TopologySpreadConstraints);
-        Assert.NotNull(sts.Spec.Template.Spec.Affinity!.PodAntiAffinity);
+        // The identity of the AG alone: while a version upgrade rolls, a replica of the new version must
+        // still repel those of the former one.
+        var term = Assert.Single(sts.Spec.Template.Spec.Affinity!.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution);
+        Assert.Equal([new("mssql-operator.evariops.com/ag", "my-ag")], term.LabelSelector.MatchLabels);
     }
 
     [Fact]

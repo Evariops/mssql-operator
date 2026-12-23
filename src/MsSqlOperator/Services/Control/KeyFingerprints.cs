@@ -14,7 +14,8 @@ namespace MsSqlOperator.Services.Control;
 /// no voluntary restart is made: a restarted pod would load it, and its Service Master Key would no
 /// longer decrypt.
 /// </summary>
-public sealed class KeyFingerprints(ControlRegistry registry, Operator.Registration.OperatorOptions options, ILogger<KeyFingerprints> logger)
+public sealed class KeyFingerprints(ControlRegistry registry, Operator.Registration.OperatorOptions options, ILogger<KeyFingerprints> logger,
+    Kubernetes.SettledChecks? settled = null)
 {
     public const string MachineKeyChangedCondition = "MachineKeyChanged";
 
@@ -38,16 +39,26 @@ public sealed class KeyFingerprints(ControlRegistry registry, Operator.Registrat
         }
     }
 
-    /// <summary>Records the fingerprint on first sight; never overwrites one.</summary>
+    /// <summary>How long a record seen with a fingerprint is believed to be there. It outlives its
+    /// resource, but a person can delete it: it is then rebuilt within this time.</summary>
+    private static readonly TimeSpan CheckValidity = TimeSpan.FromMinutes(10);
+
+    /// <summary>Records the fingerprint on first sight; never overwrites one. Every pass comes here
+    /// with the same fingerprint, and once it is recorded there is nothing left to read.</summary>
     public async Task RecordAsync(IKubernetesObject<V1ObjectMeta> owner, string record, string sha256, DateTime now, CancellationToken ct)
     {
         if (!Enabled(owner))
+            return;
+        const string check = "machine-key-recorded";
+        var subject = owner.Metadata.Uid ?? $"{owner.Metadata.NamespaceProperty}/{record}";
+        if (settled?.IsSettled(check, subject, sha256, CheckValidity) == true)
             return;
         try
         {
             var existing = await registry.EnsureAsync(owner, record, null, ct);
             if (existing.Spec.Keys?.MachineKeySha256 is null)
                 await registry.UpdateAsync(existing, spec => spec.Keys = new ControlKeys { MachineKeySha256 = sha256, RecordedAt = now }, ct);
+            settled?.Settle(check, subject, sha256);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {

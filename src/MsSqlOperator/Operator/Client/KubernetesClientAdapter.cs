@@ -374,35 +374,32 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
         }
     }
 
-    public async Task DeletePodAsync(string name, string @namespace, int gracePeriodSeconds, CancellationToken ct = default)
-    {
-        try
-        {
-            await client.CoreV1.DeleteNamespacedPodAsync(
-                name, @namespace,
-                gracePeriodSeconds: gracePeriodSeconds,
-                propagationPolicy: "Background",
-                cancellationToken: ct);
-        }
-        catch (HttpOperationException e) when (e.Response.StatusCode == HttpStatusCode.NotFound)
-        {
-            // already gone — idempotent delete
-        }
-    }
+    public Task DeletePodAsync(string name, string @namespace, int gracePeriodSeconds, CancellationToken ct = default, string? uid = null)
+        => DeletePodCoreAsync(name, @namespace, gracePeriodSeconds, uid, ct);
 
-    public async Task ForceDeletePodAsync(string name, string @namespace, CancellationToken ct = default)
+    public Task ForceDeletePodAsync(string name, string @namespace, CancellationToken ct = default, string? uid = null)
+        => DeletePodCoreAsync(name, @namespace, 0, uid, ct);
+
+    private async Task DeletePodCoreAsync(string name, string @namespace, int gracePeriodSeconds, string? uid, CancellationToken ct)
     {
+        // Every option goes in the body: with a body, the API server ignores the query parameters.
+        var options = new V1DeleteOptions
+        {
+            GracePeriodSeconds = gracePeriodSeconds,
+            PropagationPolicy = "Background",
+            Preconditions = uid is null ? null : new V1Preconditions { Uid = uid },
+        };
         try
         {
-            await client.CoreV1.DeleteNamespacedPodAsync(
-                name, @namespace,
-                gracePeriodSeconds: 0,
-                propagationPolicy: "Background",
-                cancellationToken: ct);
+            await client.CoreV1.DeleteNamespacedPodAsync(name, @namespace, options, cancellationToken: ct);
         }
         catch (HttpOperationException e) when (e.Response.StatusCode == HttpStatusCode.NotFound)
         {
             // already gone — idempotent delete
+        }
+        catch (HttpOperationException e) when (uid is not null && e.Response.StatusCode == HttpStatusCode.Conflict)
+        {
+            // The name belongs to another pod: the one asked for is gone, and its successor stays.
         }
     }
 

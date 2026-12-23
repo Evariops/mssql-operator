@@ -103,7 +103,8 @@ public class MachineKeyManagerTests
     {
         _k8sClient.SetGet<V1Secret>("test-machine-key", "default", null);
         _k8sClient.SetList<V1PersistentVolumeClaim>(
-            [new V1PersistentVolumeClaim { Metadata = new V1ObjectMeta { Name = "data-other-test-0" } }]);
+            [.. new[] { "data-other-test-0", "data-test-0-copy", "data-test-", "data-test-x", "cache-test-0" }
+                .Select(claim => new V1PersistentVolumeClaim { Metadata = new V1ObjectMeta { Name = claim } })]);
 
         var owner = new V1OwnerReference { Name = "test", Uid = "uid-1" };
         await _manager.EnsureMachineKeySecretAsync("test", "default", owner, null, null, CancellationToken.None);

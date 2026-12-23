@@ -112,6 +112,8 @@ public class StatefulSetBuilder(
                         DnsConfig = SqlDnsConfig(),
                         Containers = [container],
                         Volumes = volumes.Count > 0 ? volumes : null,
+                        // A single pod has no other replica to repel: its self rule keeps the labels it was
+                        // created with, since a change would restart the instance for nothing.
                         Affinity = antiAffinityBuilder.Build(spec.AntiAffinity, labels, spec.Pool, spec.TopologySpread?.PoolAntiAffinity),
                         TopologySpreadConstraints = topologySpreadBuilder.Build(spec.TopologySpread, spec.Pool, identityLabels),
                         NodeSelector = WithArchConstraint(spec.NodeSelector),
@@ -253,7 +255,9 @@ public class StatefulSetBuilder(
                         Volumes = volumes.Count > 0 ? volumes : null,
                         // Co-located replicas would lose quorum on a single node failure: default to a
                         // preferred node+zone self-spread, overridable via topologySpread/antiAffinity.
-                        Affinity = antiAffinityBuilder.Build(ag.Spec.AntiAffinity, labels, ag.Spec.Pool, ag.Spec.TopologySpread?.PoolAntiAffinity),
+                        // Both match the identity label alone: with the version among them, the replicas of
+                        // an AG being upgraded no longer repelled each other.
+                        Affinity = antiAffinityBuilder.Build(ag.Spec.AntiAffinity, identityLabels, ag.Spec.Pool, ag.Spec.TopologySpread?.PoolAntiAffinity),
                         TopologySpreadConstraints = topologySpreadBuilder.Build(topologySpread, ag.Spec.Pool, identityLabels),
                         NodeSelector = WithArchConstraint(tmpl.NodeSelector),
                         Tolerations = tmpl.Tolerations,
@@ -505,7 +509,7 @@ public class StatefulSetBuilder(
     /// ends, and the shutdown goes on as a secondary's. Each round is bounded (2 s login, 2 s query).
     /// Any failure ends the wait: it never holds a stop longer than the marker.
     /// </summary>
-    internal static string PreStopHandoffShell =>
+    internal static readonly string PreStopHandoffShell =
         // The subshell takes the whole sqlcmd sequence: only digits come out, whatever sqlcmd prints.
         $"w=$( ( {SqlcmdShell("-l 2 -t 2 -h -1 -W", PreStopHandoffQuery)} ) 2>/dev/null | tr -dc 0-9 | cut -c1-4); " +
         "end=$(( $(date +%s) + ${w:-0} )); " +

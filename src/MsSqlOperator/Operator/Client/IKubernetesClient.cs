@@ -73,14 +73,18 @@ public interface IKubernetesClient
     /// Immediately deletes a pod (gracePeriodSeconds=0, background propagation). The
     /// generic delete carries no options, so the previous "force" deletes were ordinary deletes
     /// — a stuck Terminating pod on a dead node never actually left etcd.
+    /// With <paramref name="uid"/>, only the pod of that UID is deleted: a StatefulSet gives the
+    /// replacement of a pod the same name, and a deletion decided for the old one must never reach the
+    /// new one. A pod of another UID counts as already gone.
     /// </summary>
     [MsSqlOperator.Services.Actuation.Destructive(MsSqlOperator.Services.Actuation.ActionType.ForceDeletePod)]
-    Task ForceDeletePodAsync(string name, string @namespace, CancellationToken ct = default);
+    Task ForceDeletePodAsync(string name, string @namespace, CancellationToken ct = default, string? uid = null);
 
     /// <summary>Deletes a pod gracefully, with a grace period shorter than its own: the
-    /// kubelet still runs the preStop hook and confirms the kill.</summary>
+    /// kubelet still runs the preStop hook and confirms the kill. <paramref name="uid"/> as in
+    /// <see cref="ForceDeletePodAsync"/>.</summary>
     [MsSqlOperator.Services.Actuation.Destructive(MsSqlOperator.Services.Actuation.ActionType.DeletePod)]
-    Task DeletePodAsync(string name, string @namespace, int gracePeriodSeconds, CancellationToken ct = default);
+    Task DeletePodAsync(string name, string @namespace, int gracePeriodSeconds, CancellationToken ct = default, string? uid = null);
 
     /// <summary>
     /// Deletes a StatefulSet WITHOUT deleting its pods (propagationPolicy=Orphan).

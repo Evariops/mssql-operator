@@ -122,6 +122,8 @@ public sealed class RolloutBudget(IKubernetesClient kubernetesClient, OperatorOp
                     logger?.LogWarning(ex, "Rollout slot of {StatefulSet} could not be reserved; the rollout waits", self);
                     return new RolloutDecision(false, $"the {SlotsLeaseName} Lease (reservation not written)", []);
                 }
+                // Not at the same moment as the pass that won, which may be about to write again.
+                await Task.Delay(TimeSpan.FromMilliseconds(System.Security.Cryptography.RandomNumberGenerator.GetInt32(50, 250)), timeProvider ?? TimeProvider.System, ct);
             }
         }
     }
@@ -181,15 +183,29 @@ public sealed class RolloutBudget(IKubernetesClient kubernetesClient, OperatorOp
             await kubernetesClient.PatchMetadataAsync(lease, new Dictionary<string, string?> { [SlotsAnnotation] = json }, ct);
     }
 
+    /// <summary>The StatefulSets found to restart, by the change asked for and the version it was compared
+    /// with: a rollout that waits for the budget is not compared again on every pass. The answer that
+    /// spares the budget is never kept.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Desired, string LiveVersion)> _restarting = new();
+
     public async Task<bool> ChangesTemplateAsync(V1StatefulSet desired, V1StatefulSet live, CancellationToken ct)
     {
+        var self = $"{live.Metadata.NamespaceProperty}/{live.Metadata.Name}";
+        var compared = live.Metadata.ResourceVersion is { } version ? (TemplateHash(desired), version) : default;
+        if (compared != default && _restarting.TryGetValue(self, out var known) && known == compared)
+            return true;
         // Both templates come back from the API server (defaulted, merged with the fields of other
         // managers), so an unchanged template hashes the same. Without the dry run every StatefulSet
         // of the previous version counted as a restart, and the whole fleet waited on the budget.
         try
         {
             var merged = await kubernetesClient.DryRunApplyAsync(desired, ct);
-            return TemplateHash(merged) != TemplateHash(live);
+            var changes = TemplateHash(merged) != TemplateHash(live);
+            if (changes && compared != default)
+                _restarting[self] = compared;
+            else
+                _restarting.TryRemove(self, out _);
+            return changes;
         }
         catch (Exception e) when (e is k8s.Autorest.HttpOperationException or HttpRequestException)
         {
