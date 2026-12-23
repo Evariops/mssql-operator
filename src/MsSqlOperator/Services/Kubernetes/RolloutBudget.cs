@@ -223,5 +223,5 @@ public sealed class RolloutBudget(IKubernetesClient kubernetesClient, OperatorOp
     /// recognisable without a dry run.</summary>
     public static string TemplateHash(V1StatefulSet sts)
         => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes(sts.Spec?.Template is { } template ? k8s.KubernetesJson.Serialize(template) : string.Empty)))[..16];
+            sts.Spec?.Template is { } template ? Utf8Json.Serialize(template) : []))[..16];
 }

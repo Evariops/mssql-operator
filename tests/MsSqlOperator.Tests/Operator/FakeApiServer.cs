@@ -172,6 +172,14 @@ internal sealed class FakeApiServer : DelegatingHandler
                     : List(path, query, metadataOnly);
 
             var sent = JsonNode.Parse(body!);
+            if (request.Method == "POST")
+            {
+                var created = $"{path}/{sent!["metadata"]!["name"]}";
+                if (_objects.ContainsKey(created))
+                    return Status(HttpStatusCode.Conflict);
+                Store(created, sent.AsObject());
+                return Reply(_objects[created], HttpStatusCode.Created);
+            }
             _objects.TryGetValue(path, out var before);
             if (request.Method == "PATCH" && mediaType == "application/apply-patch+yaml" && path == request.Path)
             {

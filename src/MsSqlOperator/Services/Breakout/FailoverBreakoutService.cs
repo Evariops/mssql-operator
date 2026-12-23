@@ -58,21 +58,26 @@ public class FailoverBreakoutService(
 
         var leaseLock = new LeaseLock(rawClient, opts.BlacklistConfigMapNamespace, opts.LeaseName,
             $"{Environment.MachineName}-{Guid.NewGuid():N}");
-        var config = new LeaderElectionConfig(leaseLock)
-        {
-            LeaseDuration = TimeSpan.FromSeconds(opts.LeaseDurationSeconds),
-            RenewDeadline = TimeSpan.FromSeconds(opts.LeaseRenewDeadlineSeconds),
-            RetryPeriod = TimeSpan.FromSeconds(opts.LeaseRetryPeriodSeconds),
-        };
+        var renewDeadline = TimeSpan.FromSeconds(opts.LeaseRenewDeadlineSeconds);
+        var retryPeriod = TimeSpan.FromSeconds(opts.LeaseRetryPeriodSeconds);
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            // The leadership ends with its renewals, whatever the elector is waiting for. One refused
+            // connection to the API server used to end it, in the middle of the incident it serves.
             using var leaderScope = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            using var elector = new LeaderElector(config);
+            var electionLock = new ElectionLock(leaseLock, renewDeadline, retryPeriod, leaderScope, logger);
+            using var elector = new LeaderElector(new LeaderElectionConfig(electionLock)
+            {
+                LeaseDuration = TimeSpan.FromSeconds(opts.LeaseDurationSeconds),
+                RenewDeadline = renewDeadline,
+                RetryPeriod = retryPeriod,
+            });
 
             var loop = Task.CompletedTask;
             elector.OnStartedLeading += () =>
             {
+                electionLock.Lead();
                 logger.LogInformation("Breakout acquired leadership; starting control loop");
                 loop = RunControlLoopAsync(leaderScope.Token);
             };
@@ -84,11 +89,11 @@ public class FailoverBreakoutService(
 
             try
             {
-                await elector.RunUntilLeadershipLostAsync(stoppingToken);
+                await elector.RunUntilLeadershipLostAsync(leaderScope.Token);
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (leaderScope.IsCancellationRequested)
             {
-                // shutting down
+                // shutting down, or the end of the leadership, which OnStoppedLeading answered
             }
             catch (Exception e) when (!stoppingToken.IsCancellationRequested)
             {
@@ -116,7 +121,7 @@ public class FailoverBreakoutService(
             }
 
             if (!stoppingToken.IsCancellationRequested)
-                await Task.Delay(config.RetryPeriod, timeProvider, stoppingToken);
+                await Task.Delay(retryPeriod, timeProvider, stoppingToken);
         }
 
         logger.LogInformation("Failover Breakout Controller stopped");

@@ -44,7 +44,7 @@ A few behaviours are deliberately left to the user. `SqlConfiguration` options t
 
 The operator watches the whole cluster with a ClusterRole, and there is no namespace-scoped installation.
 
-Scale has not been measured: the test clusters ran a few AGs. The infrastructure part of the AG reconcile was already moved to a one-minute cadence after it was found to slow down the health pass beyond a few dozen AGs. With many AGs, `mssqloperator_workqueue_oldest_age_seconds` and `mssqloperator_ag_last_health_check_timestamp_seconds` show whether the health pass keeps its 10-second cadence.
+Scale has not been measured on a cluster: the test clusters ran a few AGs. A unit test runs the reconcile queue and its default workers in virtual time with 500 AGs, ten of them without a primary, and assumes 100 ms per healthy pass; the health checks keep their cadence, but the API server and the network are not part of it. With many AGs, `mssqloperator_workqueue_oldest_age_seconds` and `mssqloperator_ag_last_health_check_timestamp_seconds` show whether the health pass keeps its 10-second cadence.
 
 ## API
 
