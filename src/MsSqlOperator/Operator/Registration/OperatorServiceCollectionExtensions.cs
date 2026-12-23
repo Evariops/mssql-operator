@@ -79,6 +79,8 @@ public static class OperatorServiceCollectionExtensions
             var config = KubernetesClientConfiguration.IsInCluster()
                 ? KubernetesClientConfiguration.InClusterConfig()
                 : KubernetesClientConfiguration.BuildConfigFromConfigFile();
+            // Every call but the watches.
+            config.HttpClientTimeout = ApiRequest.ObjectTimeout;
             return new Kubernetes(config);
         });
         services.AddSingleton<IKubernetesClient, KubernetesClientAdapter>();
