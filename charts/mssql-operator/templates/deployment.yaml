@@ -87,6 +87,10 @@ spec:
             {{- with .Values.operator }}
             - name: Operator__WorkerCount
               value: {{ .workerCount | quote }}
+            {{- range $kind, $count := .workerCountPerKind }}
+            - name: Operator__WorkerCountPerKind__{{ $kind }}
+              value: {{ $count | quote }}
+            {{- end }}
             - name: Operator__MaxConcurrentRestarts
               value: {{ .maxConcurrentRestarts | quote }}
             - name: Operator__EngineUpgradePolicy

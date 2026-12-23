@@ -25,7 +25,9 @@ if (args.Length > 0 && args[0] == "generate")
 if (args.Length > 0 && args[0] == "refresh-images")
     return await ImageCatalogRefresher.RunAsync(args);
 
-var builder = WebApplication.CreateBuilder(args);
+// The configuration comes from the environment, and the file system of the image is read-only: watching its
+// files for changes only takes an inotify instance, which a node may refuse, and the process did not start.
+var builder = WebApplication.CreateBuilder(["--hostBuilder:reloadConfigOnChange=false", .. args]);
 
 // Built-in console logging. Levels are driven by the `Logging` configuration section
 // (e.g. the env var Logging__LogLevel__Default the Helm chart sets), so verbosity changes without
@@ -94,9 +96,9 @@ if (runsControllers)
         options.LeaderElection = true;
         options.Assemblies = [typeof(Program).Assembly];
 
-        // The worker count (and the per-pass timeout) must be tunable at deploy time — the
+        // The worker counts (and the per-pass timeout) must be tunable at deploy time — the
         // RTO of a failover degrades with fleet size, and 2 hard-coded workers per kind were the ceiling.
-        // Configure via the Operator section (Helm: env Operator__WorkerCount).
+        // Configure via the Operator section (Helm: env Operator__WorkerCount, Operator__WorkerCountPerKind__<kind>).
         builder.Configuration.GetSection("Operator").Bind(options);
     });
 }

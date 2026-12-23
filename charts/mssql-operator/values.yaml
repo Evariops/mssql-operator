@@ -68,8 +68,11 @@ logFormat: simple
 
 # Reconciliation settings (bound to the operator's Operator configuration section).
 operator:
-  # Concurrent reconcile workers per kind.
+  # Concurrent reconcile workers per kind. SqlAvailabilityGroup has at least 16 and
+  # SqlAvailabilityGroupDatabase 8: their passes mostly wait for the replicas.
   workerCount: 2
+  # Workers of one kind, in place of the above, e.g. { SqlAvailabilityGroup: 32 }.
+  workerCountPerKind: {}
   # Managed StatefulSets allowed to be rolling out at once before a further pod-template
   # change (a SQL Server restart) waits. The slots are reserved in the
   # mssql-operator-rollout-slots Lease; one busy for more than 30 min no longer counts (RolloutStuck).

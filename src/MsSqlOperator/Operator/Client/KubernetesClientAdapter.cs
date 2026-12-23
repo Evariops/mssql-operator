@@ -1,8 +1,14 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text.Json;
 using k8s;
 using k8s.Autorest;
 using k8s.Models;
+using MsSqlOperator.Operator.Abstractions;
+using MsSqlOperator.Operator.Runtime;
 
 namespace MsSqlOperator.Operator.Client;
 
@@ -11,16 +17,129 @@ namespace MsSqlOperator.Operator.Client;
 /// CRUD goes through <see cref="GenericClient"/> (resolved by GVK), the status subresource through
 /// the custom-objects API.
 /// </summary>
-public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesClient
+/// <param name="client">The API server.</param>
+/// <param name="cache">The children as the watches see them, for <see cref="EnsureAppliedAsync{T}"/>; without
+/// it, every apply is sent.</param>
+/// <param name="time">Clock of the periodic full apply (injectable for tests).</param>
+public sealed class KubernetesClientAdapter(IKubernetes client, IResourceCache? cache = null, TimeProvider? time = null) : IKubernetesClient
 {
     private readonly ConcurrentDictionary<Type, GenericClient> _generic = new();
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
 
-    // Hash of the last status we wrote per object. Writing status triggers a Modified watch event,
-    // which re-queues a reconcile, which recomputes the (identical) status and writes again — a tight
-    // feedback loop that also amplified status growth. Skipping the PUT when the status is byte-for-byte
-    // unchanged breaks the loop. We are the only writer of the status subresource, so the cache mirrors
-    // the server; after an operator restart it is empty and the first write per object simply goes through.
-    private readonly ConcurrentDictionary<string, string> _statusHashes = new();
+    /// <summary>
+    /// What this process learned of a custom resource from its own calls.
+    /// </summary>
+    private sealed class Known
+    {
+        private readonly Lock _gate = new();
+        private string? _uid;
+        private UInt128? _status;
+        private string? _version;
+        private int _writing;
+        private int _unknownOutcomes;
+        private int _unknownOutcomesRead;
+
+        // Hash of the last status we wrote. Writing status triggers a Modified watch event,
+        // which re-queues a reconcile, which recomputes the (identical) status and writes again — a tight
+        // feedback loop that also amplified status growth. Skipping the PUT when the status is byte-for-byte
+        // unchanged breaks the loop. We are the only writer of the status subresource, so the hash mirrors
+        // the server; after an operator restart there is none and the first write per object simply goes through.
+        // It goes with the UID so a delete/recreate of the same name never inherits the previous object's hash.
+        public UInt128? StatusOf(string? uid)
+        {
+            lock (_gate) return _uid == uid ? _status : null;
+        }
+
+        public void SetStatus(string? uid, UInt128? status)
+        {
+            lock (_gate) (_uid, _status) = (uid, status);
+        }
+
+        /// <summary>A read starts; its token goes to <see cref="Read"/>.</summary>
+        public int Reading()
+        {
+            lock (_gate) return _unknownOutcomes;
+        }
+
+        /// <summary>The read answered: it settles the writes whose outcome was unknown when it started.</summary>
+        public void Read(int token, string? version)
+        {
+            lock (_gate)
+            {
+                _unknownOutcomesRead = Math.Max(_unknownOutcomesRead, token);
+                Saw(version);
+            }
+        }
+
+        public void Writing()
+        {
+            lock (_gate) _writing++;
+        }
+
+        /// <summary>The write ended; null when it does not say at which version it left the object.</summary>
+        public void Wrote(string? version)
+        {
+            lock (_gate)
+            {
+                _writing--;
+                if (version is null)
+                    _unknownOutcomes++;
+                else
+                    Saw(version);
+            }
+        }
+
+        private void Saw(string? version)
+        {
+            if (version is not null && !ResourceVersions.IsAtLeast(_version, version))
+                _version = version;
+        }
+
+        public bool IsUpToDate(string? version)
+        {
+            lock (_gate)
+                return _version is not null && _writing == 0 && _unknownOutcomes == _unknownOutcomesRead
+                       && ResourceVersions.IsAtLeast(version, _version);
+        }
+    }
+
+    private readonly ConcurrentDictionary<(Type Type, string? Namespace, string Name), Known> _known = new();
+
+    /// <summary>Kept for the resources of the operator only: the others are neither served from a watch
+    /// nor given a status here.</summary>
+    private Known? KnownOf<T>(string? @namespace, string name)
+        => typeof(CustomKubernetesEntity).IsAssignableFrom(typeof(T))
+            ? _known.GetOrAdd((typeof(T), @namespace, name), _ => new Known())
+            : null;
+
+    public bool IsUpToDate<T>(T seen) where T : class, IKubernetesObject<V1ObjectMeta>
+        => _known.TryGetValue((typeof(T), seen.Metadata.NamespaceProperty, seen.Metadata.Name), out var known)
+           && known.IsUpToDate(seen.Metadata.ResourceVersion);
+
+    /// <summary>Sends a write of <paramref name="entity"/>, <paramref name="versionOf"/> reading the
+    /// version it left the object at. Failed, timed out or cancelled, it may still have been applied.</summary>
+    private async Task<TResult> WriteAsync<T, TResult>(T entity, Func<Task<TResult>> send, Func<TResult, string?> versionOf)
+        where T : class, IKubernetesObject<V1ObjectMeta>
+    {
+        var known = KnownOf<T>(entity.Metadata?.NamespaceProperty, entity.Metadata?.Name ?? "");
+        if (known is null)
+            return await send();
+        string? version = null;
+        known.Writing();
+        try
+        {
+            var result = await send();
+            version = versionOf(result);
+            return result;
+        }
+        finally
+        {
+            known.Wrote(version);
+        }
+    }
+
+    private Task<T> WriteAsync<T>(T entity, Func<Task<T>> send) where T : class, IKubernetesObject<V1ObjectMeta>
+        => WriteAsync(entity, send, written => written.Metadata.ResourceVersion);
 
     private GenericClient Generic<T>()
         => _generic.GetOrAdd(typeof(T), t =>
@@ -35,11 +154,15 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
         where T : class, IKubernetesObject<V1ObjectMeta>
     {
         var gc = Generic<T>();
+        var known = KnownOf<T>(@namespace, name);
+        var token = known?.Reading() ?? 0;
         try
         {
-            return string.IsNullOrEmpty(@namespace)
+            var read = string.IsNullOrEmpty(@namespace)
                 ? await gc.ReadAsync<T>(name, ct)
                 : await gc.ReadNamespacedAsync<T>(@namespace, name, ct);
+            known?.Read(token, read.Metadata.ResourceVersion);
+            return read;
         }
         catch (HttpOperationException e) when (e.Response.StatusCode == HttpStatusCode.NotFound)
         {
@@ -51,10 +174,28 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
         where T : class, IKubernetesObject<V1ObjectMeta>
     {
         var gc = Generic<T>();
-        var list = string.IsNullOrEmpty(@namespace)
-            ? await gc.ListAsync<EntityList<T>>(labelSelector, null, null, null, ct)
-            : await gc.ListNamespacedAsync<EntityList<T>>(@namespace, labelSelector, null, null, null, ct);
-        return list.Items ?? [];
+        Task<EntityList<T>> Page(int? limit, string? next) => string.IsNullOrEmpty(@namespace)
+            ? gc.ListAsync<EntityList<T>>(labelSelector, null, limit, next, ct)
+            : gc.ListNamespacedAsync<EntityList<T>>(@namespace, labelSelector, null, limit, next, ct);
+
+        // Every page comes from the snapshot of the first.
+        var page = await Page(ResourceStream.PageSize, null);
+        var items = page.Items ?? [];
+        while (page.Metadata?.ContinueProperty is { Length: > 0 } next)
+        {
+            try
+            {
+                page = await Page(ResourceStream.PageSize, next);
+            }
+            catch (HttpOperationException e) when (e.Response.StatusCode == HttpStatusCode.Gone)
+            {
+                // The snapshot was compacted between two pages: the caller gets a whole one, not a part.
+                return (await Page(null, null)).Items ?? [];
+            }
+            foreach (var item in page.Items ?? [])
+                items.Add(item);
+        }
+        return items;
     }
 
     public async Task<T> CreateAsync<T>(T entity, CancellationToken ct = default)
@@ -63,9 +204,9 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
         SetGvk(entity);
         var gc = Generic<T>();
         var ns = entity.Metadata?.NamespaceProperty;
-        return string.IsNullOrEmpty(ns)
-            ? await gc.CreateAsync(entity, ct)
-            : await gc.CreateNamespacedAsync(entity, ns, ct);
+        return await WriteAsync(entity, () => string.IsNullOrEmpty(ns)
+            ? gc.CreateAsync(entity, ct)
+            : gc.CreateNamespacedAsync(entity, ns, ct));
     }
 
     public async Task<T> UpdateAsync<T>(T entity, CancellationToken ct = default)
@@ -77,9 +218,9 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
         var gc = Generic<T>();
         var ns = entity.Metadata.NamespaceProperty;
         var name = entity.Metadata.Name;
-        return string.IsNullOrEmpty(ns)
-            ? await gc.ReplaceAsync(entity, name, ct)
-            : await gc.ReplaceNamespacedAsync(entity, ns, name, ct);
+        return await WriteAsync(entity, () => string.IsNullOrEmpty(ns)
+            ? gc.ReplaceAsync(entity, name, ct)
+            : gc.ReplaceNamespacedAsync(entity, ns, name, ct));
     }
 
     public async Task<T> UpdateStatusAsync<T>(T entity, CancellationToken ct = default)
@@ -90,25 +231,25 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
         if (MsSqlOperator.Operator.Failpoint.IsArmed(MsSqlOperator.Operator.Failpoint.Names.Status409))
             await MsSqlOperator.Operator.Failpoint.HitAsync(MsSqlOperator.Operator.Failpoint.Names.Status409, ct);
         SetGvk(entity);
-        var gvk = GroupVersionKind.Of<T>();
         var ns = entity.Metadata.NamespaceProperty;
         var name = entity.Metadata.Name;
 
-        // Skip the write when the status is unchanged (see _statusHashes) to avoid the
+        // Skip the write when the status is unchanged (see Known.StatusOf) to avoid the
         // self-reconcile loop. Relies on controllers producing a stable status — conditions must
         // keep their lastTransitionTime when the state does not change (see ConditionOps).
-        // The key includes the UID so a delete/recreate of the same name never
-        // inherits the previous object's hash.
-        var key = $"{gvk.Group}/{gvk.PluralName}/{ns}/{name}/{entity.Metadata.Uid}";
+        var known = _known.GetOrAdd((typeof(T), ns, name), _ => new Known());
         var hash = StatusHash(entity);
-        if (hash is not null && _statusHashes.TryGetValue(key, out var prev) && prev == hash)
+        if (hash is not null && known.StatusOf(entity.Metadata.Uid) == hash)
             return entity;
 
-        object updated;
         try
         {
-            updated = await client.CustomObjects.ReplaceNamespacedCustomObjectStatusAsync(
-                entity, gvk.Group, gvk.Version, ns, gvk.PluralName, name, cancellationToken: ct);
+            using var written = await PutStatusAsync(entity, ct);
+            known.SetStatus(entity.Metadata.Uid, hash);
+            // The object of the answer is the one sent, at a new version: the resourceVersion of the
+            // request says nobody changed it in between.
+            entity.Metadata.ResourceVersion = VersionOf(written);
+            return entity;
         }
         catch (HttpOperationException e) when (e.Response.StatusCode == HttpStatusCode.Conflict)
         {
@@ -116,25 +257,40 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
             // still the one this process last wrote: nobody else wrote it, and the status of the pass
             // is written over the new version. The whole pass used to be lost — what it observed and
             // recorded with it.
-            if (!await StatusUnchangedSinceOurWriteAsync(entity, key, ct))
+            if (!await StatusUnchangedSinceOurWriteAsync(entity, known, ct))
                 throw;
-            updated = await client.CustomObjects.ReplaceNamespacedCustomObjectStatusAsync(
-                entity, gvk.Group, gvk.Version, ns, gvk.PluralName, name, cancellationToken: ct);
+            using var written = await PutStatusAsync(entity, ct);
+            known.SetStatus(entity.Metadata.Uid, hash);
+            return KubernetesJson.Deserialize<T>(written.RootElement);
         }
+    }
 
-        if (hash is not null)
-            _statusHashes[key] = hash;
+    private Task<JsonDocument> PutStatusAsync<T>(T entity, CancellationToken ct) where T : class, IKubernetesObject<V1ObjectMeta>
+        => WriteAsync(entity, () => ApiRequest.ReadAsync(client, HttpMethod.Put, $"{PathOf(entity)}/status",
+            Body(Utf8Json.Serialize(entity), ApiRequest.Json), ApiRequest.Json,
+            $"Status update of {entity.Kind} {entity.Metadata.NamespaceProperty}/{entity.Metadata.Name}", ApiRequest.ObjectTimeout, ct), VersionOf);
 
-        // The custom-objects API returns the object as a loosely typed JSON document; round-trip it.
-        return KubernetesJson.Deserialize<T>(KubernetesJson.Serialize(updated));
+    private static string? VersionOf(JsonDocument answer)
+        => answer.RootElement.GetProperty("metadata").GetProperty("resourceVersion").GetString();
+
+    private static ByteArrayContent Body(byte[] json, string mediaType)
+        => new(json) { Headers = { ContentType = new MediaTypeHeaderValue(mediaType) } };
+
+    private static string PathOf<T>(T entity) where T : class, IKubernetesObject<V1ObjectMeta>
+    {
+        var gvk = GroupVersionKind.Of<T>();
+        var ns = entity.Metadata.NamespaceProperty;
+        var api = gvk.IsCoreGroup ? $"api/{gvk.Version}" : $"apis/{gvk.Group}/{gvk.Version}";
+        var scope = string.IsNullOrEmpty(ns) ? "" : $"namespaces/{Uri.EscapeDataString(ns)}/";
+        return $"{api}/{scope}{gvk.PluralName}/{Uri.EscapeDataString(entity.Metadata.Name)}";
     }
 
     /// <summary>True when the stored status is the one this process last wrote; the entity then takes
     /// the stored resourceVersion. False when unknown (nothing written since the start) or changed.</summary>
-    private async Task<bool> StatusUnchangedSinceOurWriteAsync<T>(T entity, string key, CancellationToken ct)
+    private async Task<bool> StatusUnchangedSinceOurWriteAsync<T>(T entity, Known known, CancellationToken ct)
         where T : class, IKubernetesObject<V1ObjectMeta>
     {
-        if (!_statusHashes.TryGetValue(key, out var written))
+        if (known.StatusOf(entity.Metadata.Uid) is not { } written)
             return false;
         var stored = await GetAsync<T>(entity.Metadata.Name, entity.Metadata.NamespaceProperty, ct);
         if (stored is null || stored.Metadata.Uid != entity.Metadata.Uid || StatusHash(stored) != written)
@@ -155,14 +311,13 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
         if (!string.IsNullOrEmpty(entity.Metadata.ResourceVersion))
             metadata["resourceVersion"] = entity.Metadata.ResourceVersion;
         var body = new Dictionary<string, object?> { ["metadata"] = metadata, ["status"] = statusPatch };
-        var updated = await client.CustomObjects.PatchNamespacedCustomObjectStatusAsync(
+        var result = await WriteAsync(entity, async () => Typed<T>(await client.CustomObjects.PatchNamespacedCustomObjectStatusAsync(
             new V1Patch(KubernetesJson.Serialize(body), V1Patch.PatchType.MergePatch),
-            gvk.Group, gvk.Version, ns, gvk.PluralName, name, cancellationToken: ct);
-        var result = KubernetesJson.Deserialize<T>(KubernetesJson.Serialize(updated));
+            gvk.Group, gvk.Version, ns, gvk.PluralName, name, cancellationToken: ct)));
 
         entity.Metadata.ResourceVersion = result.Metadata.ResourceVersion;
         // The stored status changed behind the hash cache: the next full write must not be skipped.
-        _statusHashes.TryRemove($"{gvk.Group}/{gvk.PluralName}/{ns}/{name}/{entity.Metadata.Uid}", out _);
+        KnownOf<T>(ns, name)?.SetStatus(entity.Metadata.Uid, null);
         return result;
     }
 
@@ -193,9 +348,9 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
         var gc = Generic<T>();
         var patch = new V1Patch(KubernetesJson.Serialize(operations), V1Patch.PatchType.JsonPatch);
         var ns = entity.Metadata.NamespaceProperty;
-        var result = string.IsNullOrEmpty(ns)
-            ? await gc.PatchAsync<T>(patch, entity.Metadata.Name, ct)
-            : await gc.PatchNamespacedAsync<T>(patch, ns, entity.Metadata.Name, ct);
+        var result = await WriteAsync(entity, () => string.IsNullOrEmpty(ns)
+            ? gc.PatchAsync<T>(patch, entity.Metadata.Name, ct)
+            : gc.PatchNamespacedAsync<T>(patch, ns, entity.Metadata.Name, ct));
         entity.Metadata.ResourceVersion = result.Metadata.ResourceVersion;
         return result;
     }
@@ -214,15 +369,17 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
             ["metadata"] = new Dictionary<string, object?> { ["name"] = name, ["namespace"] = ns },
             ["status"] = status,
         };
-        var updated = await client.CustomObjects.PatchNamespacedCustomObjectStatusAsync(
+        var result = await WriteAsync(entity, async () => Typed<T>(await client.CustomObjects.PatchNamespacedCustomObjectStatusAsync(
             new V1Patch(KubernetesJson.Serialize(body), V1Patch.PatchType.ApplyPatch),
-            gvk.Group, gvk.Version, ns, gvk.PluralName, name, fieldManager: fieldManager, force: true, cancellationToken: ct);
-        var result = KubernetesJson.Deserialize<T>(KubernetesJson.Serialize(updated));
+            gvk.Group, gvk.Version, ns, gvk.PluralName, name, fieldManager: fieldManager, force: true, cancellationToken: ct)));
         entity.Metadata.ResourceVersion = result.Metadata.ResourceVersion;
         // The stored status changed behind the hash cache of the other writers.
-        _statusHashes.TryRemove($"{gvk.Group}/{gvk.PluralName}/{ns}/{name}/{entity.Metadata.Uid}", out _);
+        KnownOf<T>(ns, name)?.SetStatus(entity.Metadata.Uid, null);
         return result;
     }
+
+    /// <summary>The custom-objects API returns the object as a loosely typed JSON document.</summary>
+    private static T Typed<T>(object answer) => KubernetesJson.Deserialize<T>((JsonElement)answer);
 
     /// <summary>The JSON Patch operations: the resourceVersion test, then one operation per key
     /// (RFC 6901 escaping: ~ as ~0, / as ~1 — annotation keys carry a /).</summary>
@@ -257,26 +414,30 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
         return ops;
     }
 
-    /// <summary>Drops cached status hashes for a deleted object, so a future
+    /// <summary>Drops what is known of a deleted object, so a future
     /// object reusing the name starts clean. Called by the runtime on deletion.</summary>
     public void ForgetStatusHashes(string? ns, string name)
     {
-        var suffix = $"/{ns}/{name}/";
-        foreach (var key in _statusHashes.Keys.Where(k => k.Contains(suffix, StringComparison.Ordinal)))
-            _statusHashes.TryRemove(key, out _);
+        foreach (var key in _known.Keys.Where(k => k.Name == name && k.Namespace == ns))
+            _known.TryRemove(key, out _);
     }
 
     // Cache the Status property lookup per closed type (it ran on every status write).
     private static readonly ConcurrentDictionary<Type, System.Reflection.PropertyInfo?> _statusProps = new();
 
-    private static string? StatusHash<T>(T entity)
+    private static UInt128? StatusHash<T>(T entity)
     {
         var statusProp = _statusProps.GetOrAdd(typeof(T), t => t.GetProperty("Status"));
         var status = statusProp?.GetValue(entity);
-        if (status is null) return null;
-        var bytes = System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes(KubernetesJson.Serialize(status)));
-        return Convert.ToHexStringLower(bytes);
+        return status is null ? null : Hash(Utf8Json.Serialize(status));
+    }
+
+    /// <summary>Half of a SHA-256: enough to tell two documents apart for ever.</summary>
+    private static UInt128 Hash(byte[] json)
+    {
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        SHA256.HashData(json, hash);
+        return BinaryPrimitives.ReadUInt128LittleEndian(hash);
     }
 
     public async Task DeleteAsync<T>(T entity, CancellationToken ct = default)
@@ -287,10 +448,10 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
         var name = entity.Metadata.Name;
         try
         {
-            if (string.IsNullOrEmpty(ns))
-                await gc.DeleteAsync<T>(name, ct);
-            else
-                await gc.DeleteNamespacedAsync<T>(ns, name, ct);
+            // With a finalizer the object stays, at a version the answer does not always give.
+            await WriteAsync(entity, () => string.IsNullOrEmpty(ns)
+                ? gc.DeleteAsync<T>(name, ct)
+                : gc.DeleteNamespacedAsync<T>(ns, name, ct), _ => null);
         }
         catch (HttpOperationException e) when (e.Response.StatusCode == HttpStatusCode.NotFound)
         {
@@ -298,52 +459,75 @@ public sealed class KubernetesClientAdapter(IKubernetes client) : IKubernetesCli
         }
     }
 
-    public Task<T> ApplyAsync<T>(T entity, CancellationToken ct = default)
-        where T : class, IKubernetesObject<V1ObjectMeta>
-        => SendApplyAsync(entity, dryRun: false, ct);
-
-    public Task<T> DryRunApplyAsync<T>(T entity, CancellationToken ct = default)
-        where T : class, IKubernetesObject<V1ObjectMeta>
-        => SendApplyAsync(entity, dryRun: true, ct);
-
-    private async Task<T> SendApplyAsync<T>(T entity, bool dryRun, CancellationToken ct)
+    public async Task<T> ApplyAsync<T>(T entity, CancellationToken ct = default)
         where T : class, IKubernetesObject<V1ObjectMeta>
     {
-        SetGvk(entity);
-        var gvk = GroupVersionKind.Of<T>();
-        var ns = entity.Metadata.NamespaceProperty;
-        var name = entity.Metadata.Name;
+        using var applied = await WriteAsync(entity, () => SendApplyAsync(entity, Desired(entity), dryRun: false, ct), VersionOf);
+        return KubernetesJson.Deserialize<T>(applied.RootElement);
+    }
 
-        // SSA rejects resourceVersion/managedFields in the applied configuration.
+    public async Task<T> DryRunApplyAsync<T>(T entity, CancellationToken ct = default)
+        where T : class, IKubernetesObject<V1ObjectMeta>
+    {
+        using var merged = await SendApplyAsync(entity, Desired(entity), dryRun: true, ct);
+        return KubernetesJson.Deserialize<T>(merged.RootElement);
+    }
+
+    /// <summary>The last apply of <see cref="EnsureAppliedAsync{T}"/>: what was asked, and the object and
+    /// version it left.</summary>
+    private sealed record Applied(UInt128 Desired, string? Uid, string Version, DateTimeOffset Until);
+
+    private readonly ConcurrentDictionary<(string ApiVersion, string Kind, string? Namespace, string Name), Applied> _applied = new();
+
+    /// <summary>How long an unchanged child goes without a full apply, within 20 %, drawn for each apply:
+    /// the children of a fleet do not all come back together.</summary>
+    private static readonly TimeSpan FullApplyInterval = TimeSpan.FromMinutes(12.5);
+
+    public async Task EnsureAppliedAsync<T>(T entity, CancellationToken ct = default)
+        where T : class, IKubernetesObject<V1ObjectMeta>
+    {
+        var body = Desired(entity);
+        var desired = Hash(body);
+        var key = (entity.ApiVersion, entity.Kind, entity.Metadata.NamespaceProperty, entity.Metadata.Name);
+        // Equality, not "at least": any version but ours means that someone wrote the object since, or that
+        // the watch does not show our own write yet.
+        if (_applied.TryGetValue(key, out var last)
+            && last.Desired == desired
+            && _time.GetUtcNow() < last.Until
+            && cache is not null
+            && cache.TryGetChild(entity.Kind, entity.Metadata.NamespaceProperty, entity.Metadata.Name, out var live)
+            && live is { Deleting: false }
+            && live.Uid == last.Uid
+            && live.ResourceVersion == last.Version)
+            return;
+
+        _applied.TryRemove(key, out _);
+        using var applied = await WriteAsync(entity, () => SendApplyAsync(entity, body, dryRun: false, ct), VersionOf);
+        if (cache is null || VersionOf(applied) is not { } version)
+            return;
+        var now = _time.GetUtcNow();
+        // A child applied no more (deleted, renamed) leaves here.
+        foreach (var (overdue, _) in _applied.Where(a => a.Value.Until < now - FullApplyInterval))
+            _applied.TryRemove(overdue, out _);
+        _applied[key] = new Applied(desired, applied.RootElement.GetProperty("metadata").GetProperty("uid").GetString(), version,
+            now + Jitter.Around(FullApplyInterval, 0.2));
+    }
+
+    /// <summary>The applied configuration: server-side apply rejects resourceVersion and managedFields.</summary>
+    private static byte[] Desired<T>(T entity) where T : class, IKubernetesObject<V1ObjectMeta>
+    {
+        SetGvk(entity);
         entity.Metadata.ResourceVersion = null;
         entity.Metadata.ManagedFields = null;
-
-        var basePath = gvk.IsCoreGroup ? $"api/{gvk.Version}" : $"apis/{gvk.Group}/{gvk.Version}";
-        var path = string.IsNullOrEmpty(ns)
-            ? $"{basePath}/{gvk.PluralName}/{Uri.EscapeDataString(name)}"
-            : $"{basePath}/namespaces/{Uri.EscapeDataString(ns)}/{gvk.PluralName}/{Uri.EscapeDataString(name)}";
-
-        var typed = (Kubernetes)client;
-        var uri = new Uri(typed.BaseUri, $"{path}?fieldManager=mssql-operator&force=true{(dryRun ? "&dryRun=All" : "")}");
-
-        using var request = new HttpRequestMessage(HttpMethod.Patch, uri)
-        {
-            Content = new StringContent(KubernetesJson.Serialize(entity),
-                System.Text.Encoding.UTF8, "application/apply-patch+yaml"),
-        };
-        if (typed.Credentials != null)
-            await typed.Credentials.ProcessHttpRequestAsync(request, ct);
-
-        using var response = await typed.HttpClient.SendAsync(request, ct);
-        var body = await response.Content.ReadAsStringAsync(ct);
-        if (!response.IsSuccessStatusCode)
-            throw new HttpOperationException($"Server-side apply of {gvk.Kind} {ns}/{name} failed: {(int)response.StatusCode} {body}")
-            {
-                Response = new HttpResponseMessageWrapper(response, body),
-            };
-
-        return KubernetesJson.Deserialize<T>(body);
+        return Utf8Json.Serialize(entity);
     }
+
+    private Task<JsonDocument> SendApplyAsync<T>(T entity, byte[] desired, bool dryRun, CancellationToken ct)
+        where T : class, IKubernetesObject<V1ObjectMeta>
+        => ApiRequest.ReadAsync(client, HttpMethod.Patch,
+            $"{PathOf(entity)}?fieldManager=mssql-operator&force=true{(dryRun ? "&dryRun=All" : "")}",
+            Body(desired, "application/apply-patch+yaml"), ApiRequest.Json,
+            $"Server-side apply of {entity.Kind} {entity.Metadata.NamespaceProperty}/{entity.Metadata.Name}", ApiRequest.ObjectTimeout, ct);
 
     public async Task PatchPodLabelsAsync(string name, string @namespace, IReadOnlyDictionary<string, string> labels, CancellationToken ct = default)
     {

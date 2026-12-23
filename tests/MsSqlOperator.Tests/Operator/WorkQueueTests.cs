@@ -105,6 +105,51 @@ public class WorkQueueTests
 
     // ── ────────────────────────────────────────────
 
+    private static async Task<string> ServeAsync(WorkQueue q)
+        => await q.GetAsync(TestContext.Current.CancellationToken);
+
+    [Fact]
+    public async Task TheRetryOfAnUrgentPass_IsUrgent_UntilOneSucceeds()
+    {
+        var time = new MsSqlOperator.Tests.Fakes.FakeTimeProvider();
+        using var q = new WorkQueue(time, maxBackoff: TimeSpan.FromSeconds(10));
+        q.Add("ns/ag", urgent: true);
+        Assert.Equal("ns/ag", await ServeAsync(q));
+        Assert.True(q.IsUrgent("ns/ag"));
+
+        for (var i = 0; i < 6; i++)
+        {
+            q.Done("ns/ag", resetBackoff: false);
+            q.AddWithBackoff("ns/ag");
+            q.Add("ns/steady");
+            // Never later than the longest backoff, and ahead of what was waiting.
+            time.Advance(TimeSpan.FromSeconds(10));
+            Assert.Equal("ns/ag", await ServeAsync(q));
+            Assert.Equal("ns/steady", await ServeAsync(q));
+            q.Done("ns/steady", resetBackoff: true);
+        }
+
+        q.Done("ns/ag", resetBackoff: true);
+        Assert.False(q.IsUrgent("ns/ag"));
+        q.Add("ns/steady");
+        q.Add("ns/ag");
+        Assert.Equal("ns/steady", await ServeAsync(q));
+    }
+
+    [Fact]
+    public async Task AnUrgentAddAfter_LaterThanAPendingOne_StillMakesItUrgent()
+    {
+        var time = new MsSqlOperator.Tests.Fakes.FakeTimeProvider();
+        using var q = new WorkQueue(time);
+        q.AddAfter("ns/ag", TimeSpan.FromSeconds(1));
+        q.AddAfter("ns/ag", TimeSpan.FromSeconds(5), urgent: true);
+        q.Add("ns/steady");
+
+        time.Advance(TimeSpan.FromSeconds(1));
+
+        Assert.Equal("ns/ag", await ServeAsync(q));
+    }
+
     [Fact]
     public async Task AddAfter_HugeDelay_IsClampedInsteadOfThrowing()
     {

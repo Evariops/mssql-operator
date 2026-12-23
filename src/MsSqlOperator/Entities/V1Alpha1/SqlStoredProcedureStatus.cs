@@ -1,4 +1,5 @@
 using MsSqlOperator.Entities.Common;
+using MsSqlOperator.Operator.Abstractions;
 
 namespace MsSqlOperator.Entities.V1Alpha1;
 
@@ -7,7 +8,7 @@ namespace MsSqlOperator.Entities.V1Alpha1;
 /// per-database deployment detail is no longer stored here — it is served live by the aggregated
 /// APIService (<c>storedproceduredeployments</c>), emitted as Events, and counted via metrics.
 /// </summary>
-public class SqlStoredProcedureStatus
+public class SqlStoredProcedureStatus : IHasConditions
 {
     public string Phase { get; set; } = Phases.Pending;
     public long ObservedGeneration { get; set; }

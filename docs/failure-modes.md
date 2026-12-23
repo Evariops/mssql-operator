@@ -295,11 +295,11 @@ No other component promotes a replica, so nothing fails over while the operator 
 
 ### Repeated operator restarts
 
-Each restart elects a new leader that re-reads the whole state, and no action is taken from cached data. Five deletions of the leader, 20 seconds apart, under load, caused no failover and no failed write.
+Each restart elects a new leader that re-reads the whole state, and its first pass on each resource starts from the API server. Five deletions of the leader, 20 seconds apart, under load, caused no failover and no failed write.
 
 ### Operator cut off from the API server
 
-The leader cannot renew its Lease, so it exits within seconds (`Lost leadership … another writer may be active`), since another pod may already be leading. Kubernetes restarts it and it rejoins the election. Writes were not affected, and the Lease was taken again within 3 seconds once the API server was reachable.
+A short cut has no consequence: the leader retries every 2 seconds and goes on as soon as one renewal succeeds. If none has succeeded 22 seconds after the last one, it exits (`Lost leadership … another writer may be active`), since another pod can take the Lease 30 seconds after that renewal. Kubernetes restarts it and it rejoins the election. The standby pod does not exit: it waits for the API server, and takes the Lease once it has expired. Writes to SQL Server are not affected.
 
 ### Operator cut off from every SQL Server, or from DNS
 

@@ -22,6 +22,9 @@ public sealed class WorkQueue : IDisposable
     private readonly SemaphoreSlim _available = new(0);
     private readonly HashSet<string> _urgentKeys = [];
 
+    /// <summary>The keys last served as urgent, whose passes are not known to have succeeded.</summary>
+    private readonly HashSet<string> _servedUrgent = [];
+
     private readonly object _gate = new();
     private readonly HashSet<string> _dirty = [];
     private readonly HashSet<string> _processing = [];
@@ -142,8 +145,14 @@ public sealed class WorkQueue : IDisposable
             var due = _time.GetUtcNow() + delay;
             if (_scheduled.TryGetValue(key, out var existing))
             {
+                // Whichever deadline is kept, the key stays urgent when one of the two was.
+                urgent |= existing.Urgent;
                 if (existing.Due <= due)
-                    return; // an earlier (or equal) deadline is already pending
+                {
+                    // An earlier (or equal) deadline is already pending.
+                    _scheduled[key] = existing with { Urgent = urgent };
+                    return;
+                }
                 existing.Timer.Dispose();
             }
 
@@ -174,17 +183,27 @@ public sealed class WorkQueue : IDisposable
         Add(key, urgent);
     }
 
-    /// <summary>Re-queue a key after an exponential backoff based on its consecutive failure count.</summary>
+    /// <summary>Re-queue a key after an exponential backoff based on its consecutive failure count. The
+    /// retry of an urgent pass is urgent: an AG losing its primary whose pass failed used to wait behind
+    /// every steady one of its kind.</summary>
     public void AddWithBackoff(string key)
     {
         int failures;
+        bool urgent;
         lock (_gate)
         {
             failures = _failures[key] = _failures.GetValueOrDefault(key) + 1;
+            urgent = _servedUrgent.Contains(key);
         }
 
         var seconds = Math.Min(_maxBackoff.TotalSeconds, Math.Pow(2, Math.Min(failures, 8)));
-        AddAfter(key, TimeSpan.FromSeconds(seconds));
+        AddAfter(key, TimeSpan.FromSeconds(seconds), urgent);
+    }
+
+    /// <summary>Whether the key was last served as urgent.</summary>
+    public bool IsUrgent(string key)
+    {
+        lock (_gate) return _servedUrgent.Contains(key);
     }
 
     /// <summary>Awaits the next key ready for processing and marks it in-flight.</summary>
@@ -200,7 +219,9 @@ public sealed class WorkQueue : IDisposable
                     continue;
                 if (!_dirty.Remove(key))
                     continue; // stale entry (a key moved ahead is in both queues)
-                _urgentKeys.Remove(key);
+                // A key that fails stays urgent until a pass succeeds, even served by an ordinary event.
+                if (_urgentKeys.Remove(key))
+                    _servedUrgent.Add(key);
                 _enqueuedAt.Remove(key);
                 _processing.Add(key);
                 _processingSince[key] = _time.GetUtcNow();
@@ -220,7 +241,10 @@ public sealed class WorkQueue : IDisposable
             _processing.Remove(key);
             _processingSince.Remove(key);
             if (resetBackoff)
+            {
                 _failures.Remove(key);
+                _servedUrgent.Remove(key);
+            }
 
             // Re-queued while processing → make it ready again.
             if (_dirty.Contains(key))
@@ -244,6 +268,7 @@ public sealed class WorkQueue : IDisposable
         lock (_gate)
         {
             _failures.Remove(key);
+            _servedUrgent.Remove(key);
             // The pending periodic resync of a deleted object is useless; a re-created object is
             // enqueued by its watch event and schedules its own.
             if (_scheduled.Remove(key, out var entry))

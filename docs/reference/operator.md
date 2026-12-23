@@ -15,7 +15,8 @@ This page lists the main Helm values, the view API resources and the metrics. Al
 | `topologySpreadConstraints` | zone spread | Empty: the replicas are spread over `topology.kubernetes.io/zone`, without ever staying Pending (`ScheduleAnyway`). A list replaces that default. |
 | `resources` | 100m / 256Mi requested, 512Mi limit | No CPU limit: throttling would freeze the webhooks and the Lease renewal with the rest. If a policy requires one, use 1 CPU or more. |
 | `logLevel` / `logFormat` | `Information` / `simple` | `json` for log pipelines. |
-| `operator.workerCount` | `2` | Concurrent reconciles per resource kind. |
+| `operator.workerCount` | `2` | Concurrent reconciles per resource kind. `SqlAvailabilityGroup` has at least 16 and `SqlAvailabilityGroupDatabase` 8. |
+| `operator.workerCountPerKind` | `{}` | Concurrent reconciles of one kind, in place of the above, for example `SqlAvailabilityGroup: 32`. |
 | `operator.maxConcurrentRestarts` | `1` | SQL Server restarts allowed at the same time across the cluster; others report `RestartDeferred`. |
 | `operator.engineUpgradePolicy` | `Approval` | A new default CU brought by an operator upgrade waits for `approve-engine-upgrade`. `Automatic` applies it. |
 | `operator.allowedImageRegistries` | `[]` | Registries allowed for SQL Server images in addition to `mcr.microsoft.com/`. `"*"` removes the restriction. |

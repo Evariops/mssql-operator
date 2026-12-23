@@ -1,4 +1,5 @@
 using MsSqlOperator.Entities.Common;
+using MsSqlOperator.Operator.Abstractions;
 
 namespace MsSqlOperator.Entities.V1Alpha1;
 
@@ -7,7 +8,7 @@ namespace MsSqlOperator.Entities.V1Alpha1;
 /// per-replica login and per-database user/role detail is no longer stored here — it is served live by
 /// the aggregated APIService (<c>sqlusertargets</c>), emitted as Events, and counted via metrics.
 /// </summary>
-public class SqlUserStatus
+public class SqlUserStatus : IHasConditions
 {
     /// <summary>The login name last applied in SQL: when the spec name differs,
     /// the controller renames the login (SID preserved) instead of orphaning the old one.</summary>

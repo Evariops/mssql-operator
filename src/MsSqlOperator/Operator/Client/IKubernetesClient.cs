@@ -93,6 +93,13 @@ public interface IKubernetesClient
     /// </summary>
     Task DeleteStatefulSetOrphanAsync(string name, string @namespace, CancellationToken ct = default);
 
+    /// <summary>
+    /// True when <paramref name="seen"/>, delivered by a watch, is at least as recent as everything this
+    /// client read or wrote of that object. False when it is older, and when a write may have changed the
+    /// object without saying to what (an error, a timeout, one still in flight): read the API server.
+    /// </summary>
+    bool IsUpToDate<T>(T seen) where T : class, IKubernetesObject<V1ObjectMeta> => false;
+
     /// <summary>Drops cached status hashes for a deleted object.</summary>
     void ForgetStatusHashes(string? @namespace, string name);
 
