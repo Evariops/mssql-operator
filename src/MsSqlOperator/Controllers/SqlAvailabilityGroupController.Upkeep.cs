@@ -65,6 +65,7 @@ public partial class SqlAvailabilityGroupController
     {
         public string Pod { get; } = pod;
         public EndpointKeyUnusableException? KeyUnusable { get; set; }
+        public bool KeyBackedUp { get; set; }
         public string? BackupError { get; set; }
         public bool MemoryAligned { get; set; }
         public bool MemoryChanged { get; set; }
@@ -75,9 +76,9 @@ public partial class SqlAvailabilityGroupController
     }
 
     /// <summary>What every visit of a pass compares the replicas with. Without <c>MasterKeyPassword</c>
-    /// (its Secret is missing) the endpoint key is not checked; without <c>BackupPassword</c>, the Service
-    /// Master Key is not backed up.</summary>
-    private sealed record ReplicaExpectations(ReplicaChecks Checks, string EndpointName, string? MasterKeyPassword, string? BackupPassword,
+    /// (its Secret is missing) the endpoint key is not checked. <c>BackupPassword</c> is read by the first
+    /// replica that has a key to back up; nearly every visit finds none.</summary>
+    private sealed record ReplicaExpectations(ReplicaChecks Checks, string EndpointName, string? MasterKeyPassword, Lazy<Task<string?>> BackupPassword,
         int SqlMaxMb, int SqlMinMb, string? Handoff);
 
     /// <summary>Per AG and pod: the handoff marker last seen or written there, and on which pod instance.</summary>
@@ -101,8 +102,7 @@ public partial class SqlAvailabilityGroupController
             (entity.Spec.Endpoint ?? new AgEndpointSpec()).Name,
             !checks.HasFlag(ReplicaChecks.EndpointKey) ? null
                 : entity.Spec.MasterKeyPasswordSecretRef is { } mkRef ? await ResolveSecretAsync(mkRef, ns, ct) : saPassword,
-            !checks.HasFlag(ReplicaChecks.ServiceMasterKey) ? null
-                : await KeyMaterialSecrets.GetOrCreateSmkBackupPasswordAsync(kubernetesClient, entity, entity.Spec.SmkBackupPasswordSecretRef, ns, logger, ct),
+            new(() => KeyMaterialSecrets.GetOrCreateSmkBackupPasswordAsync(kubernetesClient, entity, entity.Spec.SmkBackupPasswordSecretRef, ns, logger, ct)),
             // Same runtimeClassName-aware calculation as the env var — diverging values
             // under Kata made the Aligned status oscillate.
             memory is null ? 0 : MemoryCalculator.CalculateSqlMaxMemoryMb(memory, entity.Spec.InstanceTemplate?.RuntimeClassName),
@@ -119,7 +119,7 @@ public partial class SqlAvailabilityGroupController
         var conditions = (entity.Status ??= new SqlAvailabilityGroupStatus()).Conditions ??= [];
         if (expected.MasterKeyPassword is not null)
             ReportEndpointKeys(conditions, visits);
-        if (expected.BackupPassword is not null)
+        if (checks.HasFlag(ReplicaChecks.ServiceMasterKey))
             ReportServiceMasterKeyBackups(conditions, visits);
         if (checks.HasFlag(ReplicaChecks.Memory))
             entity.Status.Memory = await ReportMemoryAsync(entity, memory!, expected, visits, ct);
@@ -149,8 +149,8 @@ public partial class SqlAvailabilityGroupController
         {
             if (expected.MasterKeyPassword is { } masterKeyPassword)
                 await CheckEndpointKeyAsync(entity, connection, visit, expected.EndpointName, masterKeyPassword, ct);
-            if (expected.BackupPassword is { } backupPassword)
-                await BackUpServiceMasterKeyAsync(entity, connection, visit, pod, backupPassword, ns, ct);
+            if (expected.Checks.HasFlag(ReplicaChecks.ServiceMasterKey))
+                await BackUpServiceMasterKeyAsync(entity, connection, visit, pod, expected.BackupPassword, ns, ct);
             if (expected.Checks.HasFlag(ReplicaChecks.Memory))
                 await AlignMemoryAsync(connection, visit, expected, ct);
             if (expected.Checks.HasFlag(ReplicaChecks.HandoffMarker))
@@ -212,19 +212,32 @@ public partial class SqlAvailabilityGroupController
     /// Backs up the Service Master Key of a replica into its <c>{pod}-smk-backup</c> Secret — in the
     /// upkeep too, not only at initialization: a key that changed since (a machine key lost, a manual
     /// regeneration) gets a new version, next to the earlier ones. A failure is a condition, no longer
-    /// only a log line.
+    /// only a log line. The Secret, which holds every version of the key, is read again when the pod or
+    /// the key changed, and once an hour.
     /// </summary>
     private async Task BackUpServiceMasterKeyAsync(SqlAvailabilityGroup entity, SqlConnection connection, ReplicaVisit visit, V1Pod? pod,
-        string password, string ns, CancellationToken ct)
+        Lazy<Task<string?>> backupPassword, string ns, CancellationToken ct)
     {
         var secretName = $"{visit.Pod}-smk-backup";
         try
         {
-            var keyVolumeMounted = pod is not null
-                ? pod.Spec?.Volumes?.Any(v => v.Name == StatefulSetBuilder.KeyVolumeName) == true
-                : await SmkBackups.PodMountsKeyVolumeAsync(kubernetesClient, visit.Pod, ns, ct);
+            var subject = $"{MemoryKey(entity)}/{visit.Pod}";
+            var podUid = pod?.Metadata.Uid;
+            var modifiedAt = podUid is null || settledChecks is null ? null : await smkManager.GetSmkModifyDateAsync(connection, ct);
+            if (SmkBackups.IsSettled(settledChecks, subject, podUid, modifiedAt))
+            {
+                visit.KeyBackedUp = true;
+                return;
+            }
+            if (await backupPassword.Value is not { } password)
+                return;
             var result = await SmkBackups.EnsureAsync(connection, secretName, ns, entity, password, smkManager, kubernetesClient,
-                timeProvider, logger, ct, keyVolumeMounted);
+                timeProvider, logger, async () => pod is not null
+                    ? pod.Spec?.Volumes?.Any(v => v.Name == StatefulSetBuilder.KeyVolumeName) == true
+                    : await SmkBackups.PodMountsKeyVolumeAsync(kubernetesClient, visit.Pod, ns, ct), ct);
+            // The date read before the backup: a key changed in between is not settled.
+            SmkBackups.Settle(settledChecks, subject, podUid, modifiedAt);
+            visit.KeyBackedUp = true;
             if (result.Replaced)
                 await eventPublisher.PublishAsync(entity, "SmkBackupStale",
                     $"The service master key of {visit.Pod} changed after its latest backup: added version {result.Key} to secret " +
@@ -243,7 +256,7 @@ public partial class SqlAvailabilityGroupController
         if (failed.Count > 0)
             ConditionOps.Set(conditions, "SmkBackupSucceeded", "False", "BackupFailed",
                 $"The service master key could not be backed up on {string.Join("; ", failed.Select(v => $"{v.Pod}: {v.BackupError}"))}");
-        else
+        else if (visits.Any(v => v.KeyBackedUp))
             ConditionOps.Set(conditions, "SmkBackupSucceeded", "True", "BackedUp",
                 "The service master key of each replica reached is backed up to its {pod}-smk-backup secret");
     }

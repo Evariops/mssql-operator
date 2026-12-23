@@ -298,6 +298,8 @@ public sealed class FakeKubernetesClient : FakeBase, IKubernetesClient
         where T : class, IKubernetesObject<V1ObjectMeta>
         => Reply([typeof(T).Name, entity], () =>
         {
+            if (_applyFailures.TryGetValue(typeof(T).Name, out var failure))
+                throw failure();
             EnsureAppliedCalls.Add(entity);
             ApplyCalls.Add(entity);
         }, ct);

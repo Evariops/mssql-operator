@@ -6,6 +6,7 @@ using MsSqlOperator.Entities.V1Alpha1;
 using MsSqlOperator.Operator.Abstractions;
 using MsSqlOperator.Services.ConnectionFactory;
 using MsSqlOperator.Services.Health;
+using MsSqlOperator.Services.Kubernetes;
 using MsSqlOperator.Services.SqlServer;
 using MsSqlOperator.Tests.Fakes;
 
@@ -59,7 +60,7 @@ public class SqlAvailabilityGroupPassTests
             _events, new FakeCiliumNetworkPolicyBuilder(), new FakeMssqlConfBuilder(), new FakeMachineKeyManager(), _connections,
             _ag, _pods, _health, _failover, _rollout, _server, _smk, _sa, new FakeRolloutBudget(), _volumes,
             new MsSqlOperator.Operator.Registration.OperatorOptions(),
-            new MsSqlOperator.Services.Metrics.OperatorMetrics(), _clock, endpointHealth: _endpoints);
+            new MsSqlOperator.Services.Metrics.OperatorMetrics(), _clock, endpointHealth: _endpoints, settledChecks: new SettledChecks(_clock));
 
         _entity = new SqlAvailabilityGroup
         {
@@ -90,7 +91,7 @@ public class SqlAvailabilityGroupPassTests
 
     private V1StatefulSet Owned(V1StatefulSet sts)
     {
-        MsSqlOperator.Services.Kubernetes.ChildOwnershipGuard.StampOwner(sts, _entity);
+        ChildOwnershipGuard.StampOwner(sts, _entity);
         return sts;
     }
 
@@ -144,7 +145,7 @@ public class SqlAvailabilityGroupPassTests
         Assert.Equal(2, _k8s.Count("GetAsync"));
         Assert.Equal(1, _pods.Count("GetAgPodsAsync"));
         Assert.Equal(1, _health.Count("CheckHealthAsync"));
-        Assert.Equal(0, _k8s.Count("ApplyAsync"));
+        Assert.Equal(0, _k8s.Count("EnsureAppliedAsync"));
         Assert.Equal(0, _k8s.Count("ListAsync"));
     }
 
@@ -158,7 +159,7 @@ public class SqlAvailabilityGroupPassTests
         Assert.True(names.IndexOf("SaPasswordConverger.ConvergeAsync") < names.IndexOf("AgHealthChecker.CheckHealthAsync"));
         Assert.True(names.IndexOf("AgHealthChecker.CheckHealthAsync") < failover);
         Assert.True(failover < names.IndexOf("AgPodManager.SetReplicaLabelsAsync"));
-        Assert.True(names.LastIndexOf("AgPodManager.SetReplicaLabelsAsync") < names.IndexOf("KubernetesClient.ApplyAsync"));
+        Assert.True(names.LastIndexOf("AgPodManager.SetReplicaLabelsAsync") < names.IndexOf("KubernetesClient.EnsureAppliedAsync"));
     }
 
     [Fact]
@@ -201,7 +202,7 @@ public class SqlAvailabilityGroupPassTests
     [Fact]
     public async Task AnApplyThatNeverAnswers_HoldsThePassForItsBudget()
     {
-        var gate = _k8s.Hold("ApplyAsync");
+        var gate = _k8s.Hold("EnsureAppliedAsync");
         var pass = PassAsync();
         await gate.WaitForAsync(1);
         Assert.Equal(1, _failover.Count("ReconcileFailoverAsync"));
@@ -225,7 +226,7 @@ public class SqlAvailabilityGroupPassTests
             ag.Status!.PrimaryUnreachableCount = 1;
             ag.Status.PrimaryUnreachableSince ??= _clock.GetUtcNow().UtcDateTime;
         };
-        var gate = _k8s.Hold("ApplyAsync");
+        var gate = _k8s.Hold("EnsureAppliedAsync");
         var pass = PassAsync();
         await gate.WaitForAsync(1);
         _clock.Advance(TimeSpan.FromSeconds(4));
@@ -241,7 +242,7 @@ public class SqlAvailabilityGroupPassTests
         // A headless Service deleted meanwhile is still repaired.
         _clock.Advance(TimeSpan.FromSeconds(10));
         await PassAsync();
-        Assert.NotEqual(0, _k8s.Count("ApplyAsync"));
+        Assert.NotEqual(0, _k8s.Count("EnsureAppliedAsync"));
         Assert.Empty(_connections.Calls);
     }
 
@@ -253,7 +254,7 @@ public class SqlAvailabilityGroupPassTests
 
         await PassAsync();
 
-        Assert.Contains(_journal.Calls, c => c.Name == "KubernetesClient.ApplyAsync" && c.Args[1] is V1StatefulSet);
+        Assert.Contains(_journal.Calls, c => c.Name == "KubernetesClient.EnsureAppliedAsync" && c.Args[1] is V1StatefulSet);
     }
 
     [Fact]
@@ -266,14 +267,14 @@ public class SqlAvailabilityGroupPassTests
 
         Assert.Equal(1, _failover.Count("ReconcileFailoverAsync"));
         // Unreadable is not absent: nothing is applied blindly.
-        Assert.Equal(0, _k8s.Count("ApplyAsync"));
+        Assert.Equal(0, _k8s.Count("EnsureAppliedAsync"));
     }
 
     [Fact]
     public async Task AStatefulSetOfAnotherResource_StopsThePass_BeforeAnythingIsProbedOrLabelled()
     {
         var foreign = StatefulSet();
-        MsSqlOperator.Services.Kubernetes.ChildOwnershipGuard.StampOwner(foreign, new SqlInstance
+        ChildOwnershipGuard.StampOwner(foreign, new SqlInstance
         {
             Metadata = new V1ObjectMeta { Name = "ag", NamespaceProperty = "db", Uid = "uid-instance" },
         });
@@ -284,14 +285,14 @@ public class SqlAvailabilityGroupPassTests
         Assert.Equal("ForeignChildResource", Condition("Ready")!.Reason);
         Assert.Equal(0, _health.Count("CheckHealthAsync"));
         Assert.Equal(0, _pods.Count("SetReplicaLabelsAsync"));
-        Assert.Equal(0, _k8s.Count("ApplyAsync"));
+        Assert.Equal(0, _k8s.Count("EnsureAppliedAsync"));
     }
 
     [Fact]
     public async Task AnotherChildOfAnotherResource_StopsTheNextPasses_BeforeTheHealthCheck()
     {
         var conf = new V1ConfigMap { Metadata = new V1ObjectMeta { Name = "ag-mssql-conf", NamespaceProperty = "db" } };
-        MsSqlOperator.Services.Kubernetes.ChildOwnershipGuard.StampOwner(conf, new SqlInstance
+        ChildOwnershipGuard.StampOwner(conf, new SqlInstance
         {
             Metadata = new V1ObjectMeta { Name = "ag", NamespaceProperty = "db", Uid = "uid-instance" },
         });
@@ -322,9 +323,32 @@ public class SqlAvailabilityGroupPassTests
         Assert.Equal(3, _connections.Calls.Count);
         Assert.All(_connections.Calls, c => Assert.Equal(SqlProfile.Hadr, c.Profile));
         Assert.Equal(3, _ag.Count("EnsureEndpointKeyUsableAsync"));
-        Assert.Equal(3, _smk.Count("GetSmkModifyDateAsync"));
+        Assert.Equal(3, _k8s.CreateCalls.OfType<V1Secret>().Count(s => s.Metadata.Name.EndsWith("-smk-backup", StringComparison.Ordinal)));
         Assert.Equal(3, _server.Count("GetCurrentConfigAsync"));
         Assert.True(_entity.Status!.Memory!.Aligned);
+    }
+
+    [Fact]
+    public async Task ABackupSeenUpToDate_IsNotReadAgainForAnHour_UnlessThePodOrTheKeyChanged()
+    {
+        async Task<int> BackupsReadAfterAsync(TimeSpan elapsed)
+        {
+            _clock.Advance(elapsed);
+            await PassAsync();
+            Assert.Equal("True", Condition("SmkBackupSucceeded")!.Status);
+            return _k8s.GetCalls.TakeLast(_k8s.Count("GetAsync")).Count(c => c.Type == nameof(V1Secret) && c.Name.EndsWith("-smk-backup", StringComparison.Ordinal));
+        }
+
+        _smk.SmkModifyDate = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        Assert.Equal(3, await BackupsReadAfterAsync(TimeSpan.Zero));
+        Assert.Equal(0, await BackupsReadAfterAsync(TimeSpan.FromMinutes(1)));
+
+        _pods.AgPods[1].Metadata.Uid = "uid-recreated";
+        Assert.Equal(1, await BackupsReadAfterAsync(TimeSpan.FromMinutes(1)));
+
+        _smk.SmkModifyDate = new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc);
+        Assert.Equal(3, await BackupsReadAfterAsync(TimeSpan.FromMinutes(1)));
+        Assert.Equal(3, await BackupsReadAfterAsync(TimeSpan.FromMinutes(61)));
     }
 
     [Fact]
@@ -524,6 +548,6 @@ public class SqlAvailabilityGroupPassTests
         await _sut.DeletedAsync(_entity, Ct);
         await PassAsync();
 
-        Assert.NotEqual(0, _k8s.Count("ApplyAsync"));
+        Assert.NotEqual(0, _k8s.Count("EnsureAppliedAsync"));
     }
 }

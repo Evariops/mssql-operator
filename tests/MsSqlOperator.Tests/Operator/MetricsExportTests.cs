@@ -75,6 +75,7 @@ public sealed partial class MetricsExportTests : IAsyncLifetime
         _metrics.ActuationDecision("Destructive", "RequiresApproval");
         _metrics.WriteDropped("Event", "Normal");
         _metrics.RecordAgHealthCheckDuration(_ns, "ag", 0.12);
+        _metrics.RecordFailoverWritePause(_ns, "ag", "PlannedFailover", 1.5);
         _metrics.SetAgReplicaGauges(_ns, "ag", 3, 2, 1, 1);
         _metrics.SetRollingUpdateInProgress(_ns, "ag", true);
         _metrics.SetNeedsAttention("SqlAvailabilityGroup", _ns, "ag", required: true);
@@ -124,7 +125,8 @@ public sealed partial class MetricsExportTests : IAsyncLifetime
         // The counters and the histograms are cumulative by nature, and no alert reads their age.
         var left = (await ScrapeAsync()).Split('\n').Where(l => l.Contains($"\"{_ns}\"")
             && !l.StartsWith("mssqloperator_ag_heartbeat", StringComparison.Ordinal)
-            && !l.StartsWith("mssqloperator_ag_health_check_duration", StringComparison.Ordinal));
+            && !l.StartsWith("mssqloperator_ag_health_check_duration", StringComparison.Ordinal)
+            && !l.StartsWith("mssqloperator_ag_failover_write_pause", StringComparison.Ordinal));
         Assert.Empty(left);
     }
 

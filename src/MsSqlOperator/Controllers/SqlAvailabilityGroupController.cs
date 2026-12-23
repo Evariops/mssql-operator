@@ -53,7 +53,8 @@ public partial class SqlAvailabilityGroupController(
     Services.ConnectionFactory.TargetLimiter? targetLimiter = null,
     Services.Maintenance.MaintenanceObserver? maintenanceObserver = null,
     Services.Maintenance.EvictionVerdictPublisher? evictionVerdicts = null,
-    Operator.Runtime.IResourceCache? resourceCache = null) : IEntityController<SqlAvailabilityGroup>
+    Operator.Runtime.IResourceCache? resourceCache = null,
+    SettledChecks? settledChecks = null) : IEntityController<SqlAvailabilityGroup>
 {
     /// <summary>The way to a disruptive or destructive action.</summary>
     private MsSqlOperator.Services.Actuation.ActuationGateway Gateway => gateway ?? MsSqlOperator.Services.Actuation.ActuationGateway.Default;
@@ -260,7 +261,7 @@ public partial class SqlAvailabilityGroupController(
         // 1. The configuration that provides mssql.conf: configurationRef, or the single
         //    SqlConfiguration selecting this AG by labels.
         var (sqlConfig, ambiguity) = await SqlConfigurationResolver.ResolveAsync(
-            kubernetesClient, ns, tmpl.ConfigurationRef, entity.Metadata.Labels, ct);
+            kubernetesClient, ns, tmpl.ConfigurationRef, entity.Metadata.Labels, ct, resourceCache);
         entity.Status ??= new SqlAvailabilityGroupStatus();
         ConditionOps.Set(entity.Status.Conditions ??= [], "StartupConfigurationResolved", ambiguity is null ? "True" : "False",
             ambiguity is null ? "Resolved" : "Ambiguous",
@@ -301,7 +302,8 @@ public partial class SqlAvailabilityGroupController(
             // Override to OnDelete for AG-aware rolling updates
             sts.Spec.UpdateStrategy = new V1StatefulSetUpdateStrategy { Type = "OnDelete" };
             ChildOwnershipGuard.StampOwner(sts, entity);
-            await OwnedChildren.GuardExistingDataVolumesAsync(kubernetesClient, eventPublisher, logger, entity, sts, entity.Spec.Replicas.Count, ct);
+            await OwnedChildren.GuardExistingDataVolumesAsync(kubernetesClient, eventPublisher, logger, entity, sts, entity.Spec.Replicas.Count, ct,
+                cache: resourceCache);
             // Read once for the guards below. A StatefulSet of that name may belong to a SqlInstance:
             // nothing is written into it.
             existing ??= await kubernetesClient.GetAsync<V1StatefulSet>(name, ns, ct);
@@ -312,7 +314,7 @@ public partial class SqlAvailabilityGroupController(
             // pointing masterdatafile/errorlogfile at a volume the refused StatefulSet never mounted
             // was read at the next restart (crash, or a blank master on a writable root).
             if (await ApplyStatefulSetAsync(sts, existing, entity, ct))
-                await OwnedChildren.ApplyMssqlConfAsync(kubernetesClient, entity, OperatorLabels.Ag, confContent, ct);
+                await OwnedChildren.ApplyMssqlConfAsync(kubernetesClient, entity, OperatorLabels.Ag, confContent, ct, resourceCache);
         }
 
         // 2b. PodDisruptionBudget: never let a drain evict more than one AG replica at a time.
@@ -1322,6 +1324,7 @@ public partial class SqlAvailabilityGroupController(
         // the process, and the state store kept serving the last snapshot of a deleted AG.
         ResurrectionSettled.TryRemove(MemoryKey(entity), out _);
         HandoffMarked.TryRemove(MemoryKey(entity), out _);
+        settledChecks?.Forget(MemoryKey(entity));
         agHealthChecker.Forget(entity.Metadata.NamespaceProperty, entity.Metadata.Name);
         failoverOrchestrator.Forget(entity.Metadata.NamespaceProperty, entity.Metadata.Name);
         QuorumConverging.TryRemove(entity.Metadata.Uid ?? entity.Metadata.Name, out _);
@@ -2351,8 +2354,13 @@ public partial class SqlAvailabilityGroupController(
             .Distinct()
             .ToList();
 
+        // An hour: the class of a volume is another team's object, and the event repeats no more often.
+        const string check = "reclaim-policy";
         foreach (var storageClassName in classNames)
         {
+            var subject = $"{MemoryKey(entity)}/{storageClassName}";
+            if (settledChecks?.IsSettled(check, subject, validity: TimeSpan.FromHours(1)) == true)
+                continue;
             try
             {
                 var sc = await kubernetesClient.GetAsync<V1StorageClass>(storageClassName!, null, ct);
@@ -2362,6 +2370,7 @@ public partial class SqlAvailabilityGroupController(
                         $"StorageClass '{storageClassName}' has reclaimPolicy '{sc.ReclaimPolicy}': deleting a PVC will destroy AG data. Use reclaimPolicy=Retain for AG storage.",
                         "Warning", ct);
                 }
+                settledChecks?.Settle(check, subject);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
@@ -2396,7 +2405,7 @@ public partial class SqlAvailabilityGroupController(
         if (existing != null && await StatefulSetRecreation.ExpandVolumeClaimsAsync(kubernetesClient, logger, existing, sts, ct))
         {
             await StatefulSetRecreation.OrphanDeleteAsync(kubernetesClient, sts.Metadata.Name, sts.Metadata.NamespaceProperty,
-                "the storage expansion", ct);
+                "the storage expansion", ct, timeProvider);
             await kubernetesClient.ApplyAsync(sts, ct);
         }
         // The selector is immutable. A StatefulSet built with the former selector (version
@@ -2405,7 +2414,7 @@ public partial class SqlAvailabilityGroupController(
         else if (existing != null && StatefulSetRecreation.SelectorChanged(existing, sts))
         {
             await StatefulSetRecreation.OrphanDeleteAsync(kubernetesClient, sts.Metadata.Name, sts.Metadata.NamespaceProperty,
-                "the selector migration", ct);
+                "the selector migration", ct, timeProvider);
             await eventPublisher.PublishAsync(owner, "StatefulSetRecreated",
                 "The StatefulSet was recreated around its pods to carry the identity-only selector; the replicas kept running.", ct: ct);
             await kubernetesClient.ApplyAsync(sts, ct);
@@ -2419,7 +2428,7 @@ public partial class SqlAvailabilityGroupController(
             try
             {
                 await StatefulSetRecreation.OrphanDeleteAsync(kubernetesClient, sts.Metadata.Name, sts.Metadata.NamespaceProperty,
-                    "the pod management policy", ct);
+                    "the pod management policy", ct, timeProvider);
                 await kubernetesClient.ApplyAsync(sts, ct);
             }
             finally
