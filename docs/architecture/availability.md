@@ -134,8 +134,10 @@ The chaos campaigns measured the longest interval between two acknowledged commi
 | planned failover | 1.6–3.8 s | none |
 | primary pod deleted, graceful or forced (restarts as primary before the detection window ends) | 12.7–16.6 s | none |
 | `sqlservr` killed | 17.5–18.0 s | none |
-| primary frozen (`SIGSTOP`) | 96.8–104.3 s | none |
+| primary frozen (`SIGSTOP`) | 50–59 s | none |
 | primary isolated from everything | 83.0–120.4 s | none |
+
+The frozen primary was measured again (three runs, on a bench of three containers on one machine) after the failover path was shortened. The other rows come from the campaigns run before that; the isolated primary follows the same path and should gain as much, but was not measured again.
 
 For hard failures, the time goes to detection (at least 20 seconds, usually about 30), to fencing (the graceful deletion of a frozen pod, or the volume detachment), and to the role change.
 

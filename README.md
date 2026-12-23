@@ -50,7 +50,7 @@ These behaviours were tested in chaos campaigns on a real cluster, with a client
 
 The API is `mssql-operator.evariops.com/v1alpha1` and can still change. Releases are published on [GitHub](https://github.com/Evariops/mssql-operator/releases).
 
-The operator does not schedule full or differential backups, does not span several Kubernetes clusters, and connects to SQL Server as `sa`. A failover after a hard failure of the primary takes about a minute and a half. Safety level 2 is not safe to enforce yet. The complete list is in [Limitations](docs/limitations.md).
+The operator does not schedule full or differential backups, does not span several Kubernetes clusters, and connects to SQL Server as `sa`. A failover after a hard failure of the primary takes about a minute. Safety level 2 is not safe to enforce yet. The complete list is in [Limitations](docs/limitations.md).
 
 ## Install
 

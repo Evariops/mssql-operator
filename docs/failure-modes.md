@@ -57,7 +57,7 @@ A frozen process (`SIGSTOP`, a blocked kernel call, a node swapping heavily) kee
 
 After three passes and at least 20 seconds, with the secondaries reporting that they are disconnected, the operator fences the primary. It deletes the pod with a grace period capped at 10 seconds, since a frozen process answers neither the `preStop` hook nor `SIGTERM`, waits for the kubelet to confirm that the containers are stopped, and promotes the most advanced secondary. The old primary is demoted when its pod comes back.
 
-The events are `PrimaryUnreachable` (with the pass count), `AutoFailoverStarted`, `FencingInProgress`, `ReplicaFenced`, `FailoverCompleted`, then `ResurrectedPrimaryDemoted`. Writes stopped for 96.8 to 104.3 seconds, with no data loss, and all replicas were synchronized again about 45 seconds after the promotion.
+The events are `PrimaryUnreachable` (with the pass count), `AutoFailoverStarted`, `FencingInProgress`, `ReplicaFenced`, `FailoverCompleted`, then `ResurrectedPrimaryDemoted`. On a bench of three containers, writes stopped for 50 to 59 seconds, with no data loss, and all replicas were synchronized again about 45 seconds after the promotion.
 
 ### Primary isolated from everything
 

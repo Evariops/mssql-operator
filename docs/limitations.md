@@ -4,7 +4,7 @@ This page describes what the operator does not do, does only partially, or has n
 
 ## High availability
 
-The duration of a failover is dominated by detection. The operator considers a primary lost only after three consecutive health passes and at least 20 seconds without an answer, so that a short network interruption or a slow probe does not trigger a promotion. This 20-second floor cannot be lowered. Fencing and the role change come on top of it, which put failovers after a hard failure of the primary (frozen process, network isolation) at 80 to 120 seconds in the chaos campaigns.
+The duration of a failover is dominated by detection. The operator considers a primary lost only after three consecutive health passes and at least 20 seconds without an answer, so that a short network interruption or a slow probe does not trigger a promotion. This 20-second floor cannot be lowered. Fencing and the role change come on top of it, which puts the failover of a frozen primary at 50 to 59 seconds on a bench of three containers.
 
 Synchronous commit has a cost that the operator cannot remove. When a synchronous secondary disappears without closing its connection, SQL Server holds every commit until the session timeout expires, 10 seconds by default. The rolling update avoids this pause by suspending the data movement of a secondary before deleting its pod, but a secondary that crashes or is cut off from the network causes it every time.
 

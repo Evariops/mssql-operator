@@ -100,7 +100,7 @@ The operator starts a failover when no replica answers as primary for three heal
 2. It promotes the secondary with the highest hardened LSN, provided it can establish that this secondary holds every acknowledged commit.
 3. It moves the writer label, so that the listener follows the new primary.
 
-After a hard failure of the primary (frozen process, network isolation), writes stop for about 80 to 120 seconds. A primary pod that simply restarts usually comes back as primary within 15 to 20 seconds, before any failover is started. When the old primary returns after a failover, the operator demotes it to secondary (`ResurrectedPrimaryDemoted`).
+After a hard failure of the primary (frozen process, network isolation), writes stop for about a minute (50 to 59 seconds measured with a frozen process). A primary pod that simply restarts usually comes back as primary within 15 to 20 seconds, before any failover is started. When the old primary returns after a failover, the operator demotes it to secondary (`ResurrectedPrimaryDemoted`).
 
 When the operator cannot establish that a promotion is lossless, it does not promote and raises `NeedsAttention` with reason `NoLosslessFailoverTarget`. The message states the missing condition. A primary that is unreachable from the operator and its secondaries may still be serving its clients, so the message should be checked before forcing a failover. Each case is described in [Failure modes](../failure-modes.md#the-primary).
 
