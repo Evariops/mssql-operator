@@ -193,7 +193,7 @@ public class SqlStoredProcedureController(
         // otherwise re-checked at its sync interval.
         if (_deferredProcedures > 0)
             // Soon, but not in step with the session that holds the lock.
-            return ReconciliationResult<SqlStoredProcedure>.Success(entity, SqlExecution.Backoff(3));
+            return ReconciliationResult<SqlStoredProcedure>.Success(entity, LockedProcedureRetryDelay);
         return failedTargets > 0 || nothingDeployed
             ? ReconciliationResult<SqlStoredProcedure>.Success(entity, TimeSpan.FromSeconds(30))
             : entity.Spec.GitHub != null
@@ -202,6 +202,9 @@ public class SqlStoredProcedureController(
     }
 
     /// <summary>How often a GitHub source is re-resolved (sync.intervalMinutes used to be ignored).</summary>
+    private static TimeSpan LockedProcedureRetryDelay
+        => TimeSpan.FromMilliseconds(System.Security.Cryptography.RandomNumberGenerator.GetInt32(1600, 2400));
+
     private static TimeSpan SyncInterval(SqlStoredProcedure entity)
         => TimeSpan.FromMinutes(Math.Max(1, entity.Spec.Sync?.IntervalMinutes ?? 30));
 

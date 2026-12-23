@@ -38,11 +38,18 @@ public class SqlStoredProcedureFinalizer(
         var owner = $"{ns}/{entity.Metadata.Name}";
         var resolvedTargets = await targetResolver.ResolveAsync(entity.Spec.Target, ns, ct);
 
+        var busy = new List<string>();
+
         foreach (var target in resolvedTargets)
         {
             try
             {
-                await using var slot = await targetLimiter.ForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+                await using var slot = await targetLimiter.TryForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+                if (slot is null)
+                {
+                    busy.Add($"{target.Kind}/{target.Name}");
+                    continue;
+                }
                 Microsoft.Data.SqlClient.SqlConnection? conn;
                 if (target.IsAvailabilityGroup)
                 {
@@ -84,6 +91,8 @@ public class SqlStoredProcedureFinalizer(
             }
         }
 
-        return ReconciliationResult<SqlStoredProcedure>.Success(entity);
+        return busy.Count == 0
+            ? ReconciliationResult<SqlStoredProcedure>.Success(entity)
+            : ReconciliationResult<SqlStoredProcedure>.Failure(entity, $"Finalization waits for {string.Join(", ", busy)}, busy with other resources");
     }
 }

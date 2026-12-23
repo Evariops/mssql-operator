@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
 using MsSqlOperator.Finalizers;
+using MsSqlOperator.Services.ConnectionFactory;
 using MsSqlOperator.Tests.Fakes;
 
 namespace MsSqlOperator.Tests.Finalizers;
@@ -14,12 +15,13 @@ public class SqlAgentJobFinalizerTests
     private readonly FakeSqlAgentManager _agentManager = new();
     private readonly FakeTargetResolver _targetResolver = new();
     private readonly FakeEventPublisher _events = new();
+    private readonly TargetLimiter _limiter = new();
     private readonly SqlAgentJobFinalizer _finalizer;
 
     public SqlAgentJobFinalizerTests()
     {
         _finalizer = new SqlAgentJobFinalizer(
-            NullLogger<SqlAgentJobFinalizer>.Instance, _k8s, _connFactory, _agentManager, _targetResolver, _events);
+            NullLogger<SqlAgentJobFinalizer>.Instance, _k8s, _connFactory, _agentManager, _targetResolver, _events, targetLimiter: _limiter);
         _targetResolver.Resolved = [new(TargetKinds.AvailabilityGroup, "ag", "default", "", 1433, "pw", 3)];
         _k8s.SetGet("ag", "default", new SqlAvailabilityGroup
         {
@@ -99,5 +101,18 @@ public class SqlAgentJobFinalizerTests
         Assert.True(result.IsSuccess);
         Assert.Empty(_agentManager.DeleteJobCalls);
         Assert.Single(_events.Calls, c => c.Reason == "CleanupSkippedNotOwned");
+    }
+
+    [Fact]
+    public async Task BusyTarget_IsLeftForLater()
+    {
+        await using var one = await _limiter.ForTargetAsync(TargetKinds.AvailabilityGroup, "default", "ag", CancellationToken.None);
+        await using var two = await _limiter.ForTargetAsync(TargetKinds.AvailabilityGroup, "default", "ag", CancellationToken.None);
+
+        var result = await _finalizer.FinalizeAsync(Job(), CancellationToken.None);
+
+        Assert.False(result.IsSuccess);
+        Assert.Empty(_connFactory.Calls);
+        Assert.Empty(_agentManager.DeleteJobCalls);
     }
 }

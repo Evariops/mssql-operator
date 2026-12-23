@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using MsSqlOperator.Entities.Common;
 using MsSqlOperator.Entities.V1Alpha1;
 using MsSqlOperator.Finalizers;
+using MsSqlOperator.Services.ConnectionFactory;
 using MsSqlOperator.Services.SqlServer;
 using MsSqlOperator.Tests.Fakes;
 
@@ -14,13 +15,14 @@ public class SqlStoredProcedureFinalizerTests
     private readonly FakeSqlStoredProcedureManager _procManager = new();
     private readonly FakeSqlServerManager _sqlServerManager = new();
     private readonly FakeTargetResolver _targetResolver = new();
+    private readonly TargetLimiter _limiter = new();
     private readonly SqlStoredProcedureFinalizer _finalizer;
 
     public SqlStoredProcedureFinalizerTests()
     {
         _finalizer = new SqlStoredProcedureFinalizer(
             NullLogger<SqlStoredProcedureFinalizer>.Instance, _connFactory, _procManager,
-            _sqlServerManager, _targetResolver);
+            _sqlServerManager, _targetResolver, targetLimiter: _limiter);
     }
 
     private static string Marker(string owner) => ProcedureMarker.Prefix(owner, "sha256:x") + "ABCDEF";
@@ -103,5 +105,27 @@ public class SqlStoredProcedureFinalizerTests
         var result = await _finalizer.FinalizeAsync(entity, CancellationToken.None);
 
         Assert.Equal(released, result.IsSuccess);
+    }
+
+    [Fact]
+    public async Task FinalizeAsync_BusyTarget_IsLeftForLater_AndDoesNotHoldBackTheOthers()
+    {
+        var entity = new SqlStoredProcedure
+        {
+            Metadata = new V1ObjectMeta { Name = "test-procs", NamespaceProperty = "default" },
+            Spec = new SqlStoredProcedureSpec { Target = new TargetSelector { Instances = ["busy", "free"] } },
+        };
+        _targetResolver.Resolved =
+        [
+            new(TargetKinds.Instance, "busy", "default", "busy.default.svc.cluster.local", 1433, "P@ss!", null),
+            new(TargetKinds.Instance, "free", "default", "free.default.svc.cluster.local", 1433, "P@ss!", null),
+        ];
+        await using var one = await _limiter.ForTargetAsync(TargetKinds.Instance, "default", "busy", CancellationToken.None);
+        await using var two = await _limiter.ForTargetAsync(TargetKinds.Instance, "default", "busy", CancellationToken.None);
+
+        var result = await _finalizer.FinalizeAsync(entity, CancellationToken.None);
+
+        Assert.False(result.IsSuccess);
+        Assert.StartsWith("free.", Assert.Single(_connFactory.Calls).Host);
     }
 }

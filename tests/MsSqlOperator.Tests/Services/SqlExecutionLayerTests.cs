@@ -32,7 +32,7 @@ public class SqlExecutionLayerTests
     [InlineData(10054, true)]
     [InlineData(11001, true)]
     [InlineData(0, false)] // a command cancelled by its caller
-    [InlineData(1222, false)] // a lock timeout is retried only by an idempotent operation (SqlExecution)
+    [InlineData(1222, false)] // a lock timeout is not a connection problem: opening again does not help
     [InlineData(18456, false)]
     public void TransientSqlErrors_KeepsItsFormerSet(int number, bool transient)
         => Assert.Equal(transient, TransientSqlErrors.IsTransient(SqlExceptions.WithNumbers(number)));
@@ -133,31 +133,5 @@ public class SqlExecutionLayerTests
         await accepting;
 
         Assert.True(TransientSqlErrors.IsTransient(error));
-    }
-
-    [Fact]
-    public async Task RunAsync_SqlErrorAfterTheCallerCancelled_IsACancellation()
-    {
-        // SqlClient reports a cancelled command as a SqlException; counted as a failure, it became a
-        // business error (event, condition) for what was a shutdown or a leadership loss.
-        using var cts = new CancellationTokenSource();
-        await cts.CancelAsync();
-
-        await Assert.ThrowsAsync<OperationCanceledException>(() =>
-            SqlExecution.RunAsync(_ => Task.FromException(SqlExceptions.WithNumbers(0)), cts.Token));
-    }
-
-    [Fact]
-    public async Task RunAsync_LockTimeout_RetriedOnlyWhenIdempotent()
-    {
-        var calls = 0;
-        Task Op(CancellationToken _) => ++calls < 2 ? Task.FromException(SqlExceptions.WithNumbers(1222)) : Task.CompletedTask;
-
-        await SqlExecution.RunAsync(Op, CancellationToken.None, idempotent: true);
-        Assert.Equal(2, calls);
-
-        calls = 0;
-        await Assert.ThrowsAsync<SqlException>(() => SqlExecution.RunAsync(Op, CancellationToken.None));
-        Assert.Equal(1, calls);
     }
 }

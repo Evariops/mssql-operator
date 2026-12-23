@@ -37,11 +37,18 @@ public class SqlAgentJobFinalizer(
         var ns = entity.Metadata.NamespaceProperty;
         var resolvedTargets = await targetResolver.ResolveAsync(entity.Spec.Target, ns, ct);
 
+        var busy = new List<string>();
+
         foreach (var target in resolvedTargets)
         {
             try
             {
-                await using var slot = await targetLimiter.ForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+                await using var slot = await targetLimiter.TryForTargetAsync(target.Kind, target.Namespace, target.Name, ct);
+                if (slot is null)
+                {
+                    busy.Add($"{target.Kind}/{target.Name}");
+                    continue;
+                }
                 if (target.IsAvailabilityGroup)
                 {
                     // The job lives in the msdb of every replica (it is not replicated). A
@@ -92,7 +99,9 @@ public class SqlAgentJobFinalizer(
             }
         }
 
-        return ReconciliationResult<SqlAgentJob>.Success(entity);
+        return busy.Count == 0
+            ? ReconciliationResult<SqlAgentJob>.Success(entity)
+            : ReconciliationResult<SqlAgentJob>.Failure(entity, $"Finalization waits for {string.Join(", ", busy)}, busy with other resources");
     }
 
     private async Task<(string? Replica, Microsoft.Data.SqlClient.SqlConnection? Connection, string? Error)> OpenReplicaAsync(
