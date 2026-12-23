@@ -303,12 +303,12 @@ A configuration applies to every `SqlInstance` whose `spec.configurationRef.name
 | `traceFlags.startup` | Startup trace flags, written to `mssql.conf` and applied at the next restart. |
 | `tempDb` | Number and size of tempdb data files. Files are added, never removed. |
 | `serverSettings.defaultDataPath` / `defaultLogPath` / `defaultBackupPath` | Written to `mssql.conf` and applied at the next restart. |
-| `databaseMail` | Profiles and SMTP accounts, with passwords from Secrets. Requires an egress rule when a network policy is enabled. |
-| `agentOperators[]` | SQL Agent operators, used by job notifications. |
+| `databaseMail` | Profiles and SMTP accounts, with passwords from Secrets. A Secret that cannot be read leaves the password of the server as it is. Requires an egress rule when a network policy is enabled. |
+| `agentOperators[]` | SQL Agent operators, used by job notifications. Pager hours are written `HHmmss` or `HH:mm`; giving the weekday or Saturday hours puts the operator on duty on these days. |
 
 ### Status
 
-`status.phase` is one of `Pending`, `Applied`, `PartiallyApplied` or `Failed`. `PendingRestart` lists the options waiting for a restart; the operator does not restart SQL Server to apply them. Deleting the configuration, or no longer targeting a server, restores the previous values.
+`status.phase` is one of `Pending`, `Applied`, `PartiallyApplied` or `Failed`. `PendingRestart` lists the options waiting for a restart, with the servers concerned, until the restart takes place; the operator does not restart SQL Server to apply them. Deleting the configuration, or no longer targeting a server, restores the previous values.
 
 ## SqlAgentJob
 

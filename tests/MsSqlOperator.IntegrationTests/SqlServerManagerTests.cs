@@ -93,17 +93,6 @@ public class SqlServerManagerTests(SqlServerFixture fixture)
     }
 
     [Fact]
-    public async Task IsHealthy_ReturnsTrue()
-    {
-        await using var connection = await fixture.CreateConnectionAsync();
-        var manager = new SqlServerManager();
-
-        var healthy = await manager.IsHealthyAsync(connection);
-
-        Assert.True(healthy);
-    }
-
-    [Fact]
     public async Task TraceFlags_EnableAndDisable()
     {
         await using var connection = await fixture.CreateConnectionAsync();
@@ -119,13 +108,52 @@ public class SqlServerManagerTests(SqlServerFixture fixture)
     }
 
     [Fact]
-    public async Task GetTempDbFileCount_ReturnsPositive()
+    public async Task GetConfig_ReadsTheNamedOptions_WithWhatIsConfiguredAndInUse()
     {
         await using var connection = await fixture.CreateConnectionAsync();
         var manager = new SqlServerManager();
 
-        var count = await manager.GetTempDbFileCountAsync(connection);
+        var config = await manager.GetConfigAsync(connection, ["fill factor (%)", "Clr Enabled"], TestContext.Current.CancellationToken);
 
-        Assert.True(count > 0);
+        Assert.Equal(["clr enabled", "fill factor (%)"], config.Keys.Order(StringComparer.Ordinal));
+        Assert.False(config["fill factor (%)"].Dynamic);
+        Assert.True(config["clr enabled"].Dynamic);
+
+        await manager.ApplyConfigurationAsync(connection, new Dictionary<string, int> { ["fill factor (%)"] = 90 }, TestContext.Current.CancellationToken);
+        try
+        {
+            var armed = (await manager.GetConfigAsync(connection, ct: TestContext.Current.CancellationToken))["fill factor (%)"];
+            Assert.Equal(new ConfigValue(90, 0, false), armed);
+            Assert.False(SpConfigure.Differs("fill factor (%)", armed, 90));
+        }
+        finally
+        {
+            await manager.ApplyConfigurationAsync(connection, new Dictionary<string, int> { ["fill factor (%)"] = 0 }, CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task TempDbFiles_AreAddedInOneStatement_AndReadBack()
+    {
+        await using var connection = await fixture.CreateConnectionAsync();
+        var manager = new SqlServerManager();
+        var ct = TestContext.Current.CancellationToken;
+        var before = await manager.GetTempDbFilesAsync(connection, ct);
+        Assert.Contains(before, f => f.IsData);
+        Assert.Contains(before, f => !f.IsData);
+
+        await manager.AddTempDbFilesAsync(connection, ["it_extra1", "it_extra2"], 8, 64, "/var/opt/mssql/data", ct);
+        try
+        {
+            var added = (await manager.GetTempDbFilesAsync(connection, ct)).Except(before).ToList();
+            Assert.Equal([new TempDbFile("it_extra1", "/var/opt/mssql/data/it_extra1.ndf", true),
+                new TempDbFile("it_extra2", "/var/opt/mssql/data/it_extra2.ndf", true)], added);
+        }
+        finally
+        {
+            await using var remove = connection.CreateCommand();
+            remove.CommandText = "ALTER DATABASE tempdb REMOVE FILE it_extra1; ALTER DATABASE tempdb REMOVE FILE it_extra2;";
+            await remove.ExecuteNonQueryAsync(CancellationToken.None);
+        }
     }
 }

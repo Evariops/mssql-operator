@@ -22,6 +22,7 @@ public sealed class TargetProgress(TimeProvider? clock = null)
     {
         public bool Incomplete { get; set; }
         public Dictionary<string, (string Fingerprint, DateTimeOffset At)> Done { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> Failed { get; } = new(StringComparer.Ordinal);
     }
 
     private readonly ConcurrentDictionary<string, Passes> _byResource = new(StringComparer.Ordinal);
@@ -46,7 +47,29 @@ public sealed class TargetProgress(TimeProvider? clock = null)
             return;
         var passes = _byResource.GetOrAdd(uid, static _ => new Passes());
         lock (passes)
+        {
             passes.Done[target] = (fingerprint, Clock.GetUtcNow());
+            passes.Failed.Remove(target);
+        }
+    }
+
+    /// <summary><paramref name="target"/> failed: the next pass goes to it last, so that a pass that runs
+    /// out of time on dead targets does not always leave the same healthy ones behind.</summary>
+    public void Failed(string? uid, string target)
+    {
+        if (uid is null)
+            return;
+        var passes = _byResource.GetOrAdd(uid, static _ => new Passes());
+        lock (passes)
+            passes.Failed.Add(target);
+    }
+
+    public bool FailedLately(string? uid, string target)
+    {
+        if (uid is null || !_byResource.TryGetValue(uid, out var passes))
+            return false;
+        lock (passes)
+            return passes.Failed.Contains(target);
     }
 
     /// <summary>The end of a pass; <paramref name="complete"/> when no target was left behind.</summary>

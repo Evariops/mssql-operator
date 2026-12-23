@@ -17,14 +17,19 @@ public class SqlServerManager : ISqlServerManager
         return config;
     }
 
-    public async Task<Dictionary<string, int>> GetConfiguredValuesAsync(SqlConnection connection, CancellationToken ct = default)
+    public async Task<Dictionary<string, ConfigValue>> GetConfigAsync(SqlConnection connection, IReadOnlyCollection<string>? names = null, CancellationToken ct = default)
     {
-        var config = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var config = new Dictionary<string, ConfigValue>(StringComparer.OrdinalIgnoreCase);
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT name, CAST(value AS INT) FROM sys.configurations";
+        cmd.CommandText = "SELECT name, CAST(value AS int), CAST(value_in_use AS int), is_dynamic FROM sys.configurations";
+        if (names is not null)
+        {
+            cmd.CommandText += " WHERE name IN (SELECT value FROM STRING_SPLIT(@names, N'|'))";
+            cmd.AddMaxText("@names", string.Join('|', names));
+        }
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
-            config[reader.GetString(0)] = reader.GetInt32(1);
+            config[reader.GetString(0)] = new ConfigValue(reader.GetInt32(1), reader.GetInt32(2), reader.GetBoolean(3));
         return config;
     }
 
@@ -104,41 +109,33 @@ public class SqlServerManager : ISqlServerManager
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    public async Task<int> GetTempDbFileCountAsync(SqlConnection connection, CancellationToken ct = default)
+    public async Task<List<TempDbFile>> GetTempDbFilesAsync(SqlConnection connection, CancellationToken ct = default)
     {
+        var files = new List<TempDbFile>();
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM tempdb.sys.database_files WHERE type = 0";
-        var result = await cmd.ExecuteScalarAsync(ct);
-        return Convert.ToInt32(result);
+        // Not tempdb.sys.database_files: a file that was moved must show where it goes, not where it still is.
+        cmd.CommandText = "SELECT name, physical_name, type FROM sys.master_files WHERE database_id = DB_ID(N'tempdb') ORDER BY file_id";
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            files.Add(new TempDbFile(reader.GetString(0), reader.GetString(1), reader.GetByte(2) == 0));
+        return files;
     }
 
-    public async Task AddTempDbFileAsync(SqlConnection connection, int initialSizeMb, int autoGrowthMb, string tempDbPath = "/var/opt/mssql/data", CancellationToken ct = default)
+    public async Task AddTempDbFilesAsync(SqlConnection connection, IReadOnlyCollection<string> names, int initialSizeMb, int autoGrowthMb,
+        string tempDbPath, CancellationToken ct = default)
     {
-        var fileCount = await GetTempDbFileCountAsync(connection, ct);
-        var fileName = $"tempdev{fileCount}";
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = $"""
-            ALTER DATABASE tempdb ADD FILE (
-                NAME = {SqlQuoting.QuoteIdentifier(fileName)},
-                FILENAME = {SqlQuoting.QuoteStringLiteral($"{tempDbPath}/{fileName}.ndf")},
+        cmd.CommandText = "ALTER DATABASE tempdb ADD FILE " + string.Join(", ", names.Select(name => $"""
+            (
+                NAME = {SqlQuoting.QuoteIdentifier(name)},
+                FILENAME = {SqlQuoting.QuoteStringLiteral($"{tempDbPath}/{name}.ndf")},
                 SIZE = {initialSizeMb}MB,
                 FILEGROWTH = {autoGrowthMb}MB
             )
-            """;
+            """));
+        // Each file is allocated in turn.
+        cmd.CommandTimeout *= names.Count;
         await cmd.ExecuteNonQueryAsync(ct);
-    }
-
-    public async Task<List<(string Name, string FileName)>> GetTempDbFileLocationsAsync(SqlConnection connection, CancellationToken ct = default)
-    {
-        var files = new List<(string Name, string FileName)>();
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT name, physical_name FROM tempdb.sys.database_files";
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-        {
-            files.Add((reader.GetString(0), reader.GetString(1)));
-        }
-        return files;
     }
 
     public async Task RelocateTempDbFileAsync(SqlConnection connection, string logicalName, string newFilePath, CancellationToken ct = default)
@@ -151,23 +148,6 @@ public class SqlServerManager : ISqlServerManager
             )
             """;
         await cmd.ExecuteNonQueryAsync(ct);
-    }
-
-    public async Task<bool> IsHealthyAsync(SqlConnection connection, CancellationToken ct = default)
-    {
-        try
-        {
-            await using var cmd = connection.CreateCommand();
-            cmd.CommandText = "SELECT 1";
-            cmd.CommandTimeout = 5;
-            var result = await cmd.ExecuteScalarAsync(ct);
-            return Convert.ToInt32(result) == 1;
-        }
-        // A SQL or connection-state error means "not responding"; a cancellation is not one.
-        catch (Exception e) when (e is SqlException or InvalidOperationException)
-        {
-            return false;
-        }
     }
 
     public async Task<List<string>> GetDatabaseNamesAsync(SqlConnection connection, CancellationToken ct = default)

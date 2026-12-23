@@ -28,7 +28,19 @@ public sealed class ReconfigureBlockedException(IReadOnlyList<string> pending)
 /// </summary>
 public static class SpConfigure
 {
+    public const string DatabaseMail = "Database Mail XPs";
     private const string AdvancedOptions = "show advanced options";
+    private const string MinServerMemory = "min server memory (MB)";
+
+    /// <summary>
+    /// Whether <paramref name="name"/> must be set to reach <paramref name="wanted"/>. An option that needs
+    /// a restart keeps its old value in use until then, and the engine runs 'min server memory (MB)' at 16
+    /// when it is configured below: for these, what is configured is what counts. Set again at every pass,
+    /// they cost a RECONFIGURE each time.
+    /// </summary>
+    public static bool Differs(string name, ConfigValue current, int wanted)
+        => (current.Dynamic && !(wanted < 16 && current.InUse == 16 && name.Equals(MinServerMemory, StringComparison.OrdinalIgnoreCase))
+            ? current.InUse : current.Value) != wanted;
 
     public static async Task ApplyAsync(SqlConnection connection, IReadOnlyDictionary<string, int> values, CancellationToken ct)
     {
@@ -61,7 +73,7 @@ public static class SpConfigure
         foreach (var (name, value) in values)
         {
             sql.AppendLine($"EXEC sp_configure @name{i}, @value{i};");
-            cmd.Parameters.AddWithValue($"@name{i}", name);
+            cmd.AddSysname($"@name{i}", name);
             cmd.Parameters.AddWithValue($"@value{i}", value);
             i++;
         }
@@ -69,7 +81,7 @@ public static class SpConfigure
             sql.AppendLine("IF @advanced = 0 EXEC sp_configure N'show advanced options', 0;");
         sql.AppendLine("RECONFIGURE;");
         cmd.CommandText = sql.ToString();
-        cmd.Parameters.AddWithValue("@ours", string.Join('|', values.Keys));
+        cmd.AddMaxText("@ours", string.Join('|', values.Keys));
         try
         {
             await cmd.ExecuteNonQueryAsync(ct);
